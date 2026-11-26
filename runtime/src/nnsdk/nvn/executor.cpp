@@ -2408,7 +2408,6 @@ private:
     std::condition_variable async_cv_;
     std::deque<PipelineTask> async_queue_;
     std::once_flag pipeline_workers_once_;
-    std::atomic<size_t> pipeline_jobs_live_{0};
     PipelineFuture enqueue_pipeline(PipelineTask task, bool first_use);
     bool async_pipelines_ = true;                           // read_flags
     bool serial_pipelines_ = false;                         // init: PowerVR (o single_thread_pipelines), todo en este hilo
@@ -3631,7 +3630,6 @@ bool Executor::record_overlay_readbacks() {
 bool Executor::run(const std::vector<const CommandList*>& lists) {
     std::lock_guard lock(g_mutex);
     if (!ready_ && !init()) return false;
-    if (pipeline_jobs_live_.load(std::memory_order_acquire) == 0) destroy_retired_program_modules();
     if (deferred_failed_.load(std::memory_order_acquire) && !publish_virtual_pool(nullptr)) return false;
     if (frame_ == trace_frame_ && !retire_fence_copy(true)) return false;
     cpu_publication_ok_ = true;
@@ -11631,7 +11629,6 @@ Executor::PipelineFuture Executor::enqueue_pipeline(PipelineTask task, bool firs
         std::lock_guard lock(async_mutex_);
         if (first_use) async_queue_.push_front(std::move(task));
         else async_queue_.push_back(std::move(task));
-        pipeline_jobs_live_.fetch_add(1, std::memory_order_relaxed);
     }
     async_cv_.notify_one();
     return result;
@@ -11650,7 +11647,6 @@ void Executor::async_loop() {
             async_queue_.pop_front();
         }
         job();
-        pipeline_jobs_live_.fetch_sub(1, std::memory_order_release);
     }
 }
 
