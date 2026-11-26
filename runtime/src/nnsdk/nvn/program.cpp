@@ -1158,9 +1158,18 @@ void nvn::dump_stage_code(const ProgramStage& stage, const std::string& name) {
     if (stage.control) dump_code(reinterpret_cast<uint64_t>(stage.control), name + "_ctrl");
 }
 
+// Finalization, shader replacement and collection are serialized by executor_mutex().
+static std::vector<VkShaderModule> retired_program_modules;
+
+void nvn::destroy_retired_program_modules() {
+    for (VkShaderModule module : retired_program_modules)
+        vkDestroyShaderModule(vk()->device, module, nullptr);
+    retired_program_modules.clear();
+}
+
 static void release_program_stages(nvn::Program& program) {
     auto release = [](VkShaderModule module) {
-        if (module) vkDestroyShaderModule(nvn::vk()->device, module, nullptr);
+        if (module) retired_program_modules.push_back(module);
     };
     for (const auto& stage : program.stages) {
         release(stage.module);
