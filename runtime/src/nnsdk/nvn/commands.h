@@ -306,6 +306,10 @@ PicturePath blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage sw
                        VkCommandBuffer cmd);
 // Se presentó un frame (window.cpp): las texturas que escribe la CPU se revisan una vez por frame.
 void next_frame();
+struct HuntPresentTimes {
+    uint64_t previous_present_ns = 0, pacing_sleep_ns = 0, show_or_post_ns = 0;
+};
+void record_hunt_frame(const HuntPresentTimes* times);
 // Para la resolución dinámica (window.cpp): la GPU del último frame del juego que ya se leyó (sus timestamps de
 // ReportCounter), con un número que sube con cada uno (true si hay uno más nuevo que `serial`), y el ejecutor del último
 // frame presentado (la suma de sus envíos).

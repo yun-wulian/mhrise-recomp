@@ -763,7 +763,15 @@ AsyncPresenter g_presenter_thread;
 void nvn::present(Window& w, int index) {
     VkContext* c = vk();
     if (!c || index < 0 || index >= static_cast<int>(w.textures.size())) return;
+    using HuntClock = std::chrono::steady_clock;
+    const bool hunt = NVN_FLAG("hunt_pace");
+    HuntPresentTimes times;
+    auto started = hunt ? HuntClock::now() : HuntClock::time_point{};
+    auto elapsed_ns = [](HuntClock::time_point since) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(HuntClock::now() - since).count();
+    };
     g_presenter_thread.wait_idle();  // (the last frame's present, with asynchronous presentation: done first)
+    if (hunt) times.previous_present_ns = elapsed_ns(started);
     ResourceRef<Texture> t;
     {
         std::lock_guard present_lock(g_present_mutex);
@@ -798,23 +806,30 @@ void nvn::present(Window& w, int index) {
         // 16,7 ms le cuenta al juego como uno entero y lo aceleraría un poco.
         const auto early = std::chrono::milliseconds(period_ns > 20'000'000 ? 2 : 0);
         auto now = clock::now();
-        if (now < next - early) std::this_thread::sleep_until(next - early);
+        if (now < next - early) {
+            std::this_thread::sleep_until(next - early);
+            if (hunt) times.pacing_sleep_ns = elapsed_ns(now);
+        }
         next = std::max(next + period, clock::now() + period / 2);
     }
     capture_loading_present(w.swapchain ? t : nullptr, w.crop);
     if (!w.swapchain) {  // sin ventana (en segundo plano): el juego sigue a su ritmo, sin presentar
         std::lock_guard executor_lock(executor_mutex());
+        record_hunt_frame(nullptr);
         next_frame();
         return;
     }
+    if (hunt) started = HuntClock::now();
     if (NVN_FLAG("async_present")) {
         g_presenter_thread.post(w, t);
     } else {
         show(w, t);
     }
+    if (hunt) times.show_or_post_ns = elapsed_ns(started);
     {
         std::lock_guard executor_lock(executor_mutex());  // el frame del ejecutor y sus volcados
         debug_dump_frame(t);
+        record_hunt_frame(hunt ? &times : nullptr);
         next_frame();
     }
     log_pace(w);

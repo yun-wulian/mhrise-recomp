@@ -229,6 +229,11 @@ bool indirect_indices(Program& paint, const cmd::SetRenderTargets& target, void*
             draw_column(6);
             write(args + 1, &gpu_count, 1);  // restore one active draw
             draw_column(7);
+            // This word is guest-owned, adjacent to an index written by the GPU.
+            list.commands.emplace_back(cmd::ClearBuffer{uintptr_t(indices + first + 1), 4, 0});
+            draw_column(8);  // degenerate triangle
+            list.commands.emplace_back(cmd::ClearBuffer{uintptr_t(indices + first + 1), 4, 1});
+            draw_column(9);
         }
     }
     list.commands.emplace_back(cmd::SetRenderTargets{});
@@ -240,7 +245,7 @@ bool indirect_indices(Program& paint, const cmd::SetRenderTargets& target, void*
     if (pool_bytes) nvnMemoryPoolFinalize(&pool_key);
     unsigned errors = 0;
     for (unsigned i = 0; i < pixels.size(); ++i)
-        errors += pixels[i] != (i % 16 < 6 || i % 16 == 7 ? color : Words{});
+        errors += pixels[i] != (i % 16 < 6 || i % 16 == 7 || i % 16 == 9 ? color : Words{});
     printf("partial GPU index writes, pool %zu bytes, firstIndex %u: %u incorrect pixels\n",
            pool_bytes, prefix + first, errors);
     return errors == 0;
@@ -434,7 +439,9 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
         large_bad += large_dst[i] != (i < 64 ? (123u ^ 0x13579bdfu) : 123u);
     printf("large mixed-source copy: %u incorrect words\n", large_bad);
     bad += large_bad;
-    alignas(256) static std::array<uint32_t, (2 << 20) / 4> small{};
+    // Four GPU-driven draws share this bounded pool. Their combined windows exceed
+    // a staging chunk and each draw observes a different mix of guest and GPU bytes.
+    alignas(256) static std::array<uint32_t, (6 << 20) / 4> small{};
     alignas(256) static std::array<uint32_t, (26 << 20) / 4> large_index_pool{};
     alignas(256) static std::array<uint32_t, 2048> raw{};
     return indirect_indices(paint, target, texture, reader, small.data(), sizeof(small), 0) &&

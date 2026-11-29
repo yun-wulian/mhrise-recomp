@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cerrno>
 #include <cmath>
@@ -652,7 +653,7 @@ public:
 
 // Cuatro cadenas independientes (como xxh64): la CPU las solapa en vez de esperar cada multiplicación. Mira los
 // mismos bytes que antes; se calcula cada envío para cada malla cacheada (~1 ms por frame en la fábrica).
-uint64_t range_hash(const uint8_t* p, size_t size) {
+uint64_t range_hash(const uint8_t* p, size_t size, bool all_bytes = false) {
     constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL, kP2 = 0xC2B2AE3D27D4EB4FULL;
     uint64_t v[4] = {size ^ kP1, size + kP2, size, size - kP1};
     auto round = [](uint64_t acc, uint64_t w) {
@@ -675,7 +676,7 @@ uint64_t range_hash(const uint8_t* p, size_t size) {
         }
         for (; k < n; k++) tail = (tail ^ q[k]) * 1099511628211ULL;  // la cola (rangos de 4 bytes: contadores)
     };
-    if (size <= 16 * 1024) {
+    if (all_bytes || size <= 16 * 1024) {
         mix(p, size);
     } else {
         // Como content_hash: las muestras de más adelante, pedidas antes (las dos líneas: la dirección no va alineada).
@@ -1969,6 +1970,7 @@ private:
         // lo escribió, la GPU lo copia a readback) y el último que se devolvió a la memoria del juego.
         uint64_t written = 0, readback_submit = 0, written_back = 0;
         uint64_t device_update = 0;  // includes copies and patches that do not request guest writeback
+        uint64_t revision = 0;  // distinguishes writes even within one Vulkan submission
         VkBuffer readback = VK_NULL_HANDLE;
         VkDeviceSize readback_offset = 0;
         uint8_t* readback_data = nullptr;
@@ -2044,6 +2046,7 @@ private:
         if (address >= it->first + it->second.size) return;
         it->second.written = submitted_.load(std::memory_order_relaxed) + 1;
         it->second.device_update = it->second.written;
+        it->second.revision = ++overlay_revision_;
         it->second.writers |= writer;
         note_gpu_write_vs_mirrors(it->first, it->second.size, writer == kWrittenByCompute ? "SSBO de compute" : "SSBO de un draw");
         if (vigilar_nan_) {  // DEPURACIÓN
@@ -2074,6 +2077,7 @@ private:
         uint64_t size = 0;
         std::vector<uint64_t> pages;  // hash de cada página (vacío: sin subir), o las claves de la vigilancia
         bool watched = false;         // con vigilancia de escrituras (nnsdk/watch.h): sin hashes
+        bool hash_all_bytes = false;  // a changed index anywhere can affect geometry
         uint64_t checked = 0;         // submit_index_ de la última revisión
         uint64_t used_frame = 0, used_submit = 0;  // último frame y envío de Vulkan que lo usaron (para soltarlo)
         bool unread = false;  // revisado por preload_mirrors y sin leer aún en este envío (ver cpu_wrote_mirrors)
@@ -2192,7 +2196,8 @@ private:
     void return_linear_textures();
     uint64_t mirror_bytes_ = 0, prof_mirror_bytes_ = 0, prof_mirrors_direct_ = 0, prof_direct_bytes_ = 0;
     // may_upload = false (con el render pass ya empezado): solo uno revisado en este envío.
-    const Mirror* mirror(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_upload = true);
+    const Mirror* mirror(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_upload = true,
+                         bool recheck = false);
     // Los espejos del último frame, revisados al empezar cada envío (ver preload_mirrors); <datos>/no_mirrors_at_start: no.
     void preload_mirrors();
     // La CPU escribe [address, address + size) al reproducir (ClearBuffer, UpdateBuffer, CopyBuffer): un espejo que
@@ -2213,7 +2218,15 @@ private:
     // bloque de 8 MB de la dirección y sigue 24 MB (o hasta el final del pool): todos los de un bloque la comparten.
     static constexpr uint64_t kIndexWindowAlign = 8ull << 20, kIndexWindow = 24ull << 20;
     BufferRange indirect_index_window(const cmd::Draw& draw, uint64_t args_size);
-    uint64_t mixed_index_bytes_ = 0;  // speculative snapshots charged to this guest submission
+    // GPU-only destination, shared by bounded mixed index reads in this command buffer.
+    Staging::Alloc mixed_indices_{};
+    uint64_t mixed_indices_capacity_ = 0;
+    uint64_t overlay_revision_ = 0;
+    struct MixedRead {
+        Staging::Alloc allocation{};
+        std::vector<uint64_t> pages, overlays;
+    };
+    std::map<std::pair<uint64_t, uint64_t>, MixedRead> mixed_reads_;
     uint64_t index_params_visible_ = 0;  // last submission synchronized for host reads of indirect arguments
     bool materialize_index_parameters(cmd::Draw& draw, size_t bytes, std::vector<uint32_t>& args,
                                       uint32_t& count, BufferRange& indices);
@@ -2363,9 +2376,11 @@ private:
     enum class BufferCopySource { Guest, Snapshot, Copied, Error };
     BufferCopySource copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size, std::vector<uint8_t>& snapshot);
     Staging::Alloc alloc_read_snapshot(uint64_t address, uint64_t size);
-    bool read_vertex_stream(BufferRange range, bool allow_mirror, VkBuffer& buffer, VkDeviceSize& offset, bool& gpu_vertices);
+    bool read_vertex_stream(BufferRange range, bool allow_mirror, VkBuffer& buffer, VkDeviceSize& offset, bool& gpu_vertices,
+                            bool reuse_snapshot);
     // Called outside the pass. A null buffer on success means the CPU owns the entire range.
-    bool gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host = nullptr);
+    bool gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset,
+                         const uint8_t** host = nullptr, const BufferRange* index_window = nullptr, bool reuse_snapshot = false);
     uint64_t submit_index_ = 0;  // envíos ejecutados: la caché de vértices revisa una vez por envío
     std::vector<Texture*> frame_targets_, frame_uploads_;  // para los volcados de depuración
     void dump(Texture& t, const std::string& name, uint32_t layer = 0, int forced_mip = -1);
@@ -2505,6 +2520,9 @@ private:
         VkDescriptorSet set = VK_NULL_HANDLE;
     };
     std::array<BindlessMemo, 256> bindless_memo_{};
+    cmd::SetRenderTargets bindless_targets_{};
+    uint64_t bindless_targets_hash_ = 0;
+    uint64_t bindless_attachment_hash(const cmd::SetRenderTargets& targets);
     uint64_t texture_events_ = 0;
     uint64_t prof_bindless_memo_ = 0;
     // Perfil fino (con registro, en los frames medidos como prof_mark; por frame medido en "perfil fino"): lo que los tramos
@@ -2563,12 +2581,14 @@ private:
     // periodo ("perfil cargas").
     enum LoadKind {
         kLdUpload, kLdDeswizzle, kLdImage, kLdView, kLdMirrorNew, kLdMirrorCheck, kLdMirrorCopy, kLdShader, kLdPipeline,
-        kLdWarm, kLdBindless, kLdOverlay, kLdFramebuffer, kLdSampler, kLdReap, kLdGpuWait, kLdSubmit, kLdKinds
+        kLdWarm, kLdBindless, kLdOverlay, kLdFramebuffer, kLdSampler, kLdReap, kLdGpuWait, kLdSubmit,
+        kLdMixedSnapshot, kLdIndexWait, kLdQueueLock, kLdKinds
     };
     static constexpr const char* kLoadNames[kLdKinds] = {
         "subidas de texturas (sin el deswizzle)", "deswizzle", "imágenes nuevas", "vistas nuevas", "espejos nuevos",
         "revisión de espejos", "copia a espejos", "shaders traducidos", "pipelines del driver", "precalentado (tomar)",
-        "bindless", "overlays", "framebuffers", "samplers", "liberar lo retirado", "espera a la GPU", "vkQueueSubmit"};
+        "bindless", "overlays", "framebuffers", "samplers", "liberar lo retirado", "espera a la GPU", "vkQueueSubmit",
+        "mixed buffer snapshot", "indirect index readback", "queue mutex wait"};
     static constexpr double kSlowRunMs = 50;
     struct LoadProf {
         uint64_t ns[kLdKinds] = {}, n[kLdKinds] = {}, bytes[kLdKinds] = {};
@@ -2580,6 +2600,18 @@ private:
         }
     };
     LoadProf load_run_, load_period_;
+    struct HuntWindow {
+        uint64_t start_ns = 0, last_ns = 0, first_frame = 0, gpu_serial = 0;
+        uint64_t over20 = 0, over33 = 0, max_gap = 0, gap_frame = 0;
+        uint64_t run = 0, cpu = 0, max_run = 0, run_frame = 0, gpu = 0, gpu_samples = 0;
+        uint64_t worst_submit = 0, submit_frame = 0, first_draw = 0, first_dispatch = 0;
+        uint64_t merged_indices = 0, wait_no_pool = 0, wait_large_pool = 0, wait_bounded = 0;
+        uint64_t mixed_hits = 0, mixed_builds = 0, mixed_saved_bytes = 0, mixed_guest_bytes = 0;
+        LoadProf costs{}, worst_costs{};
+        HuntPresentTimes present{};
+    } hunt_;
+    void hunt_mirror(const char* action, uint64_t base, const Mirror& mirror, uint64_t requested = 0,
+                     uint64_t requested_size = 0) const;
     uint64_t load_period_runs_ = 0, load_period_slow_ = 0, load_period_run_ns_ = 0, load_period_worst_ns_ = 0;
     struct LoadTimer {
         Executor& e;
@@ -2606,6 +2638,7 @@ private:
     std::string load_summary(const LoadProf& p, uint64_t total_ns) const;
 
 public:
+    void hunt_frame(const HuntPresentTimes* times);
     uint64_t frame_ = 0;
     uint64_t frame_run_ns_ = 0;  // los envíos de este frame (para g_drop_stats al presentar)
     int64_t game_gpu_ns() const { return frame_gpu_ns_.load(std::memory_order_relaxed); }
@@ -2768,6 +2801,9 @@ void Executor::begin() {
         wait_slot(f);  // su staging y sus descriptores ya no los lee la GPU
     }
     const size_t used_chunks = f.staging.used_chunks();
+    mixed_indices_ = {};
+    mixed_indices_capacity_ = 0;
+    mixed_reads_.clear();  // its immutable slices belong to the previous command buffer's staging
     f.staging.reset();
     f.staging.trim(std::max<size_t>(used_chunks, 1), kStagingChunk);
     const bool unused_fence_copy = f.fence_copy.data != nullptr;
@@ -2875,8 +2911,12 @@ void Executor::finish(bool wait) {
     }
     VkResult r;
     {
+        std::unique_lock qlock(vk_queue_mutex(), std::defer_lock);
+        {
+            LoadTimer timer(*this, kLdQueueLock);
+            qlock.lock();
+        }
         LoadTimer timer(*this, kLdSubmit);
-        std::lock_guard qlock(vk_queue_mutex());
         r = vkQueueSubmit(c->queue, 1, &si, f.fence);
     }
     recording_ = false;
@@ -3015,6 +3055,7 @@ void Executor::compact_overlays() {
         const VkDeviceSize skew = k.address & 255;
         memcpy(a.data + skew, k.bytes.data(), k.bytes.size());
         Overlay& o = overlays_[k.address];
+        o.revision = ++overlay_revision_;
         o.buffer = a.buffer;
         o.offset = a.offset + skew;
         o.data = a.data + skew;
@@ -3647,7 +3688,6 @@ bool Executor::run(const std::vector<const CommandList*>& lists) {
     rusage ru0{};
     getrusage(RUSAGE_THREAD, &ru0);
     submit_index_++;
-    mixed_index_bytes_ = 0;
     // Interruptores, una vez por envío del juego. no_generations cambia la caché en el siguiente punto seguro
     // (entre draws o al terminar un envío de Vulkan).
     split_ = !NVN_FLAG("single_submit");
@@ -3714,6 +3754,17 @@ bool Executor::run(const std::vector<const CommandList*>& lists) {
         if (run_ns > g_drop_stats.slow_ns) {
             g_drop_stats.slow_ns = run_ns;
             g_drop_stats.slow_summary = load_summary(p, run_ns);
+        }
+    }
+    if (hunt_.start_ns) {
+        timespec cpu{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) == 0)
+            hunt_.cpu += (cpu.tv_sec - cpu0.tv_sec) * 1'000'000'000LL + cpu.tv_nsec - cpu0.tv_nsec;
+        hunt_.costs.add(p);
+        if (run_ns > hunt_.worst_submit) {
+            hunt_.worst_submit = run_ns;
+            hunt_.submit_frame = frame_;
+            hunt_.worst_costs = p;
         }
     }
     load_period_.add(p);
@@ -6657,6 +6708,28 @@ const std::vector<Executor::HandleRun>* Executor::handle_runs(uintptr_t address,
     return &table.runs;
 }
 
+// Recorded references carry the slot generation. Retirement and mapping changes
+// are checked separately by the descriptor memo. Ignore color slots beyond count.
+uint64_t Executor::bindless_attachment_hash(const cmd::SetRenderTargets& targets) {
+    const auto count = std::clamp(targets.count, 0, static_cast<int>(std::size(targets.colors)));
+    const auto color_bytes = count * sizeof(targets.colors[0]);
+    const auto view_bytes = count * sizeof(targets.color_views[0]);
+    const auto& last = bindless_targets_;
+    if (bindless_targets_hash_ && targets.count == last.count &&
+        !memcmp(&targets.depth, &last.depth, sizeof(last.depth)) &&
+        !memcmp(&targets.depth_view, &last.depth_view, sizeof(last.depth_view)) &&
+        !memcmp(targets.colors, last.colors, color_bytes) &&
+        !memcmp(targets.color_views, last.color_views, view_bytes))
+        return bindless_targets_hash_;
+
+    uint64_t h = hash_bytes(targets.colors, color_bytes, targets.count);
+    h = hash_bytes(targets.color_views, view_bytes, h);
+    h = hash_bytes(&targets.depth, sizeof(targets.depth), h);
+    bindless_targets_hash_ = hash_bytes(&targets.depth_view, sizeof(targets.depth_view), h);
+    bindless_targets_ = targets;
+    return bindless_targets_hash_;
+}
+
 // El set 1 de este draw o dispatch: cada elemento i de cada array con la textura cuyo handle está en el uniform buffer del
 // juego, en cbuf_offset + (i << size_shift), y la de reserva de su tipo donde no hay nada (fuera del buffer, 0xffffffff, un
 // índice que no está en el pool o de otro tipo). Cache the actual views and samplers: a pool entry, a mip range or
@@ -6702,15 +6775,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         mix(ResourceSlots<Texture>::retirements());
         mix(ResourceSlots<Sampler>::retirements());
         mix(submit_index_);  // watched CPU writes are collected once per NVN submit
-        if (attachments) {
-            mix(static_cast<uint64_t>(attachments->count));
-            for (int i = 0; i < attachments->count; i++) {
-                mix(reinterpret_cast<uint64_t>(attachments->colors[i].get()));
-                mix(hash_bytes(&attachments->color_views[i], sizeof attachments->color_views[i]));
-            }
-            mix(reinterpret_cast<uint64_t>(attachments->depth.get()));
-            mix(hash_bytes(&attachments->depth_view, sizeof attachments->depth_view));
-        }
+        if (attachments) mix(bindless_attachment_hash(*attachments));
         for (int s = 0; s < kStages; s++) {
             if (!stages[s] || !stages[s]->shader.has_bindless_set) continue;
             for (const Resource& r : stages[s]->shader.resources) {
@@ -6727,12 +6792,16 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
                 if (bindless_ && u.address && u.size >= first_end) {
                     const uint64_t last = r.size_shift < 64 ? (u.size - first_end) >> r.size_shift : 0;
                     const uint32_t readable = static_cast<uint32_t>(std::min<uint64_t>(r.count, last + 1));
-                    for (uint32_t k = 0; k < readable; k++) {
+                    auto handle_word = [&](uint32_t k) {
                         uint32_t word;
                         memcpy(&word, reinterpret_cast<const void*>(u.address + r.cbuf_offset + (uint64_t{k} << (r.size_shift & 63))),
                                sizeof word);
-                        mix(word);
-                    }
+                        return word;
+                    };
+                    uint32_t k = 0;
+                    for (; readable - k >= 2; k += 2)
+                        mix(uint64_t{handle_word(k)} | (uint64_t{handle_word(k + 1)} << 32));
+                    if (k < readable) mix(handle_word(k));
                 }
             }
         }
@@ -8208,7 +8277,8 @@ void Executor::draw(const cmd::Draw& in) {
             if (!before_guest_access(d.index_address, index_bytes)) { cpu_publication_ok_ = false; return; }
             if (const Overlay* o = find_overlay(d.index_address, index_bytes, &gpu_index_offset)) {
                 gpu_index = o->buffer;
-            } else if (!gather_overlays(d.index_address, index_bytes, &gpu_index, &gpu_index_offset)) {
+            } else if (!gather_overlays(d.index_address, index_bytes, &gpu_index, &gpu_index_offset, nullptr,
+                                        gpu_args && exact_args.empty() ? &window : nullptr, !writes_storage)) {
                 skip_draw(11);
                 return;
             }
@@ -8340,7 +8410,7 @@ void Executor::draw(const cmd::Draw& in) {
                     range.size = last * stream.stride + tail;
             }
             bool from_gpu = false;
-            if (!read_vertex_stream(range, !known, source.buffer, source.offset, from_gpu)) {
+            if (!read_vertex_stream(range, !known, source.buffer, source.offset, from_gpu, !writes_storage)) {
                 skip_draw(10);
                 return;
             }
@@ -9188,6 +9258,7 @@ Executor::BufferCopySource Executor::copy_from_overlay(uint64_t src, uint64_t ds
     if (auto it = overlays_.upper_bound(dst); it != overlays_.begin() && dst < std::prev(it)->first + std::prev(it)->second.size) {
         auto& target = std::prev(it)->second;
         target.device_update = submitted_.load(std::memory_order_relaxed) + 1;
+        target.revision = ++overlay_revision_;
         if (keep_gpu_overlays_) target.writers |= kWrittenByCopy;
     }
     // A copy for the CPU to read (readback_copies_): returned to the game's memory once this submit finishes.
@@ -9230,7 +9301,17 @@ void Executor::note_gpu_write_vs_mirrors(uint64_t address, uint64_t size, const 
 
 // El espejo de [address, address + size) al día para este envío del juego, o nullptr (pequeño, sin memoria o sin
 // alinear: se copia como siempre). Puede cerrar el render pass para subir páginas.
-const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_upload) {
+void Executor::hunt_mirror(const char* action, uint64_t base, const Mirror& m, uint64_t requested,
+                           uint64_t requested_size) const {
+    if (!hunt_.start_ns || m.size < (16ull << 20)) return;
+    NVN_LOG("hunt mirror frame=%llu action=%s base=%#llx bytes=%llu last_used_frame=%llu "
+            "request=%#llx request_bytes=%llu resident_bytes=%llu\n",
+            (unsigned long long)frame_, action, (unsigned long long)base, (unsigned long long)m.size,
+            (unsigned long long)m.used_frame, (unsigned long long)requested, (unsigned long long)requested_size,
+            (unsigned long long)mirror_bytes_);
+}
+
+const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_upload, bool recheck) {
     if (size < kMirrorMin || !address) return nullptr;
     VkContext* c = vk();
     if (size > c->props.limits.maxStorageBufferRange) return nullptr;
@@ -9244,6 +9325,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
     if (!may_upload && (!m || m->checked != submit_index_)) return nullptr;
     if (!m) {
         if (auto it = mirrors_.find(address); it != mirrors_.end()) {  // más pequeño que esto: se sustituye
+            hunt_mirror("resize", it->first, it->second, address, size);
             mirror_bytes_ -= it->second.size * (it->second.direct ? Mirror::kVersions : 1);
             retired_mirrors_.push_back(std::move(it->second));
             mirrors_.erase(it);
@@ -9257,6 +9339,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
                 if (it->second.used_frame + 1 < frame_ && (oldest == mirrors_.end() || it->second.used_frame < oldest->second.used_frame))
                     oldest = it;
             if (oldest == mirrors_.end()) break;
+            hunt_mirror("budget", oldest->first, oldest->second, address, size);
             mirror_bytes_ -= oldest->second.size * (oldest->second.direct ? Mirror::kVersions : 1);
             retired_mirrors_.push_back(std::move(oldest->second));  // (destroyed once its last submit is done)
             mirrors_.erase(oldest);
@@ -9270,7 +9353,8 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         Mirror fresh;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = size;
-        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                   VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
         if (vkCreateBuffer(c->device, &bi, nullptr, &fresh.buffer) != VK_SUCCESS) return nullptr;
         VkMemoryRequirements req;
@@ -9286,6 +9370,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         fresh.size = size;
         fresh.watched = nnsdk::watch::watchable(address, size);
         mirror_bytes_ += size;
+        hunt_mirror("create", address, fresh, address, size);
         NVN_LOG("espejo nuevo %#llx+%llu KB%s (%llu MB en espejos)\n", static_cast<unsigned long long>(address),
                 static_cast<unsigned long long>(size >> 10), fresh.watched ? " vigilado" : "",
                 static_cast<unsigned long long>(mirror_bytes_ >> 20));
@@ -9309,8 +9394,10 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
     *offset = address - base;
     m->unread = mirror_batch_;
     if (m->direct) m->version_submit[m->cur] = m->used_submit;
-    if (m->checked == submit_index_) return m;
+    if (!recheck && m->checked == submit_index_) return m;
     if (!before_guest_access(base, m->size)) { cpu_publication_ok_ = false; return nullptr; }
+    std::unique_lock guest_read(wb_mutex_, std::defer_lock);
+    if (recheck) guest_read.lock();
     // Revisión: las páginas que cambiaron (todas la primera vez), en tramos seguidos, por el staging. Vigilado, lo
     // dicen las escrituras que saltaron (y las páginas quedan cerradas antes de copiarlas); si no, el hash.
     std::vector<std::pair<size_t, size_t>> byte_runs;  // (offset, bytes)
@@ -9319,13 +9406,17 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
     if (m->watched) {
         nnsdk::watch::collect(base, m->size, m->pages, &byte_runs);
     } else {
+        if (recheck && !m->hash_all_bytes) {
+            m->hash_all_bytes = true;
+            m->pages.clear();
+        }
         const size_t n = static_cast<size_t>((m->size + kMirrorPage - 1) / kMirrorPage);
         const bool first = m->pages.size() != n;
         if (first) m->pages.assign(n, 0);
         for (size_t k = 0; k < n; k++) {
             const uint64_t at = uint64_t{k} * kMirrorPage;
             const uint64_t len = std::min(kMirrorPage, m->size - at);
-            const uint64_t h = range_hash(reinterpret_cast<const uint8_t*>(base + at), static_cast<size_t>(len));
+            const uint64_t h = range_hash(reinterpret_cast<const uint8_t*>(base + at), static_cast<size_t>(len), m->hash_all_bytes);
             if (!first && h == m->pages[k]) continue;
             m->pages[k] = h;
             if (!byte_runs.empty() && byte_runs.back().first + byte_runs.back().second == at)
@@ -9353,12 +9444,21 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
             if (v != m->cur && m->version_submit[v] <= done) pick = v;
         }
         if (pick < 0) {
+            if (recheck) {
+                // The caller can snapshot the guest bytes without waiting for a version.
+                m->pages.clear();
+                m->checked = 0;
+                return nullptr;
+            }
             int oldest = (m->cur + 1) % Mirror::kVersions;
             for (int v = 0; v < Mirror::kVersions; v++)
                 if (v != m->cur && m->version_submit[v] < m->version_submit[oldest]) oldest = v;
             if (m->version_submit[oldest] > submitted_.load(std::memory_order_relaxed) ||
-                !wait_submit_fence(m->version_submit[oldest], 250'000'000))
+                !wait_submit_fence(m->version_submit[oldest], 250'000'000)) {
+                m->pages.clear();
+                m->checked = 0;
                 return m;  // (nothing to write into: this submit reads the last copy, as a late upload would)
+            }
             pick = oldest;
         }
         std::optional<LoadTimer> copy_timer2;
@@ -9389,6 +9489,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
             at += len;
         }
     m->checked = submit_index_;
+    if (guest_read.owns_lock()) guest_read.unlock();
     if (!copies.empty() && mirror_batch_) {  // preload_mirrors: fuera de todo pase, la barrera de antes una vez para todos
         if (!mirror_batch_barrier_) full_barrier(), mirror_batch_barrier_ = true;
         note_gpu_work();
@@ -9467,9 +9568,11 @@ BufferRange Executor::indirect_index_window(const cmd::Draw& draw, uint64_t args
     const uint64_t address = draw.index_address;
     uint64_t start = 0, pool_size = 0;
     if (!pool_range(address, &start, &pool_size)) return {};
-    const uint64_t base = draw.draw_count ? std::max(start, address & ~(kIndexWindowAlign - 1)) : address;
+    const uint64_t tail = pool_size - (address - start);
+    if (tail > kIndexWindow) return {};
+    const uint64_t aligned = std::max(start, address & ~(kIndexWindowAlign - 1));
+    const uint64_t base = pool_size - (aligned - start) <= kIndexWindow ? aligned : address;
     const uint64_t size = pool_size - (base - start);
-    if (size > kIndexWindow) return {};
     const uint64_t remaining = size - (address - base);
     if (remaining >= kMirrorMin) {
         const auto it = first_overlay_touching(address);
@@ -9477,17 +9580,14 @@ BufferRange Executor::indirect_index_window(const cmd::Draw& draw, uint64_t args
             (it->first > address || it->second.size - (address - it->first) < remaining)) {
             // Prefer an exact range when its parameters are already on the host. Otherwise
             // let the GPU assemble the bounded mixed window and consume its own arguments.
-            // Limit speculative copies to one staging chunk across all draws in this job.
             auto needs_readback = [&](uint64_t addr, uint64_t len) {
                 const auto part = first_overlay_touching(addr);
                 if (part == overlays_.end() || part->first >= addr + len) return false;
                 return part->second.device_update > index_params_visible_ || part->first > addr ||
                        part->second.size - (addr - part->first) < len;
             };
-            if (remaining > kStagingChunk - mixed_index_bytes_ ||
-                !(needs_readback(draw.indirect, args_size) || (draw.draw_count && needs_readback(draw.draw_count, 4))))
+            if (!(needs_readback(draw.indirect, args_size) || (draw.draw_count && needs_readback(draw.draw_count, 4))))
                 return {};
-            mixed_index_bytes_ += remaining;
         }
     }
     return {base, size};
@@ -9513,6 +9613,14 @@ bool Executor::materialize_index_parameters(cmd::Draw& draw, size_t bytes, std::
     if (!source(draw.indirect, bytes, records) || (draw.draw_count && !source(draw.draw_count, 4, draws))) return false;
     bool ok = true;
     if (needs_wait) {
+        std::optional<LoadTimer> diagnostic;
+        if (hunt_.start_ns) {
+            uint64_t base = 0, size = 0;
+            if (!pool_range(draw.index_address, &base, &size)) ++hunt_.wait_no_pool;
+            else if (size - (draw.index_address - base) > kIndexWindow) ++hunt_.wait_large_pool;
+            else ++hunt_.wait_bounded;
+            diagnostic.emplace(*this, kLdIndexWait);
+        }
         barrier();
         VkMemoryBarrier visibility{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         visibility.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -9598,7 +9706,8 @@ bool Executor::promote_mirror(Mirror& m) {
     for (int v = 0; v < Mirror::kVersions; v++) {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = m.size;
-        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                   VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
         VkMemoryRequirements req;
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -9660,6 +9769,7 @@ void Executor::reap_mirrors() {
         }
     for (auto it = mirrors_.begin(); it != mirrors_.end();)
         if (it->second.used_frame + 300 < frame_ && it->second.used_submit <= done) {
+            hunt_mirror("idle", it->first, it->second);
             mirror_bytes_ -= it->second.size * (it->second.direct ? Mirror::kVersions : 1);
             destroy_mirror(it->second);
             it = mirrors_.erase(it);
@@ -9680,7 +9790,8 @@ Staging::Alloc Executor::alloc_read_snapshot(uint64_t address, uint64_t size) {
     return staging_->alloc_contiguous(size, 16);
 }
 
-bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host) {
+bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset,
+                               const uint8_t** host, const BufferRange* index_window, bool reuse_snapshot) {
     *buffer = VK_NULL_HANDLE;
     if (!size || overlays_.empty()) return true;
     if (size <= 65536 && !overlay_maybe_in(address, size)) return true;
@@ -9702,11 +9813,87 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
         ++it;
     }
     if (parts.empty()) return true;
+    std::optional<LoadTimer> diagnostic;
+    if (hunt_.start_ns) diagnostic.emplace(*this, kLdMixedSnapshot, size);
+    if (index_window && size >= kMirrorMin) {
+        // Keep the guest mirror pristine. Fill the scratch from disjoint sources so a later
+        // draw can use different overlays over the same guest bytes, in command order.
+        VkDeviceSize guest_offset = 0;
+        if (const Mirror* guest = mirror(index_window->address, index_window->size, &guest_offset, true, true)) {
+            if (size > mixed_indices_capacity_) {
+                const uint64_t capacity = std::min(kIndexWindow, std::bit_ceil(size));
+                auto next = staging_->alloc_contiguous(capacity, 16);
+                if (!next.data) return false;
+                mixed_indices_ = next;
+                mixed_indices_capacity_ = capacity;
+            }
+            split_why_ = "mixed indirect indices";
+            barrier();
+            // A previous draw can still be fetching indices from this scratch.
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 0, nullptr);
+            guest_offset += address - index_window->address;
+            auto copy = [&](VkBuffer src, VkDeviceSize src_offset, uint64_t from, uint64_t to) {
+                if (from == to) return;
+                VkBufferCopy region{src_offset, mixed_indices_.offset + (from - address), to - from};
+                vkCmdCopyBuffer(cmd_, src, mixed_indices_.buffer, 1, &region);
+            };
+            uint64_t at = address;
+            const uint64_t end = address + size;
+            note_gpu_work();
+            for (auto [o, start] : parts) {
+                const uint64_t from = std::max(address, start), to = std::min(end, start + o->size);
+                copy(guest->buffer, guest_offset + (at - address), at, from);
+                copy(o->buffer, o->offset + (from - start), from, to);
+                at = to;
+            }
+            copy(guest->buffer, guest_offset + (at - address), at, end);
+            barrier();
+            *buffer = mixed_indices_.buffer;
+            *offset = mixed_indices_.offset;
+            if (hunt_.start_ns) ++hunt_.merged_indices;
+            return true;
+        }
+        if (!cpu_publication_ok_) return false;
+    }
+    MixedRead* cached = nullptr;
+    if (reuse_snapshot && !host && size >= kMirrorPage && size <= kStagingChunk &&
+        nnsdk::watch::watchable(address, size)) {
+        cached = &mixed_reads_[{address, size}];
+        std::vector<std::pair<size_t, size_t>> changed;
+        std::lock_guard guest_lock(wb_mutex_);
+        nnsdk::watch::collect(address, size, cached->pages, &changed);
+        if (cached->allocation.data && changed.empty() && cached->overlays.size() == parts.size() &&
+            std::equal(parts.begin(), parts.end(), cached->overlays.begin(),
+                       [](const auto& part, uint64_t revision) { return part.first->revision == revision; })) {
+            *buffer = cached->allocation.buffer;
+            *offset = cached->allocation.offset;
+            if (hunt_.start_ns) { ++hunt_.mixed_hits; hunt_.mixed_saved_bytes += size; }
+            return true;
+        }
+        // collect advanced the page versions. A failed allocation must not validate the old slice on retry.
+        cached->allocation = {};
+    }
     Staging::Alloc al = alloc_read_snapshot(address, size);
     if (!al.data) return false;
+    uint64_t guest_bytes = 0;
+    auto copy_guest = [&](uint64_t from, uint64_t to) {
+        if (from >= to) return;
+        memcpy(al.data + (from - address), reinterpret_cast<const void*>(from), to - from);
+        guest_bytes += to - from;
+    };
     {
-        std::lock_guard lock(wb_mutex_);
-        memcpy(al.data, reinterpret_cast<const void*>(address), size);
+        std::lock_guard guest_lock(wb_mutex_);
+        uint64_t at = address;
+        // A host reader may inspect the pre-transfer contents. Vertex and index fetches
+        // only see the final GPU snapshot, so initialize just the gaps between overlays.
+        if (!host) {
+            for (auto [o, start] : parts) {
+                copy_guest(at, std::max(address, start));
+                at = std::max(at, std::min(address + size, start + o->size));
+            }
+        }
+        copy_guest(at, address + size);
     }
     split_why_ = "unión de rangos de lectura";
     barrier();
@@ -9720,15 +9907,21 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
     *buffer = al.buffer;
     *offset = al.offset;
     if (host) *host = al.data;
+    if (cached) {
+        cached->overlays.clear();
+        for (auto [o, start] : parts) cached->overlays.push_back(o->revision);
+        cached->allocation = al;
+    }
+    if (hunt_.start_ns) { ++hunt_.mixed_builds; hunt_.mixed_guest_bytes += guest_bytes; }
     return true;
 }
 
 bool Executor::read_vertex_stream(BufferRange range, bool allow_mirror, VkBuffer& buffer, VkDeviceSize& offset,
-                                  bool& gpu_vertices) {
+                                  bool& gpu_vertices, bool reuse_snapshot) {
     note_read(0, range.address, range.size);
     if (const Overlay* o = find_overlay(range.address, range.size, &offset)) {
         buffer = o->buffer;
-    } else if (!gather_overlays(range.address, range.size, &buffer, &offset)) {
+    } else if (!gather_overlays(range.address, range.size, &buffer, &offset, nullptr, nullptr, reuse_snapshot)) {
         return false;
     }
     if (buffer) {
@@ -9903,6 +10096,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         std::unique_lock wb_lock(wb_mutex_);
         memcpy(pa.data + pskew, reinterpret_cast<const void*>(pc.start), pc.size);
         Overlay& po = overlays_[pc.start];
+        po.revision = ++overlay_revision_;
         po.buffer = pa.buffer;
         po.offset = pa.offset + pskew;
         po.data = pa.data + pskew;
@@ -9932,6 +10126,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         memcpy(a.data + skew, reinterpret_cast<const void*>(address), size);
         if (size <= kWriteBackMax && write_back_on_) wb_reference(address, size);  // lo de la CPU al crearlo
         Overlay& o = overlays_[address];
+        o.revision = ++overlay_revision_;
         o.buffer = a.buffer;
         o.offset = a.offset + skew;
         o.data = a.data + skew;
@@ -10028,6 +10223,7 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
     // devolución apagada no se devuelven hasta que se rehagan.
     if (size <= kWriteBackMax && write_back_on_) wb_reference(address, size);  // lo de la CPU al crearlo
     Overlay& o = overlays_[address];
+    o.revision = ++overlay_revision_;
     o.buffer = a.buffer;
     o.offset = a.offset + skew;
     o.data = a.data + skew;
@@ -10528,6 +10724,7 @@ std::map<uint64_t, Executor::Overlay>::iterator Executor::overlay_containing(uin
 
 void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t address, uint64_t size) {
     Overlay& o = it->second;
+    o.revision = ++overlay_revision_;
     o.device_update = submitted_.load(std::memory_order_relaxed) + 1;
     const uint64_t start = it->first;
     split_why_ = "parche de overlay (escritura de la CPU)";
@@ -13014,6 +13211,69 @@ SubmitQueue g_submit_queue;
 void execute(const std::vector<const CommandList*>& lists) { g_submit_queue.submit(lists); }
 void queue_present(Window& w, int index) { g_submit_queue.present(w, index); }
 void release_command_list(CommandList* list) { g_submit_queue.release(list); }
+
+void Executor::hunt_frame(const HuntPresentTimes* times) {
+    if (!times) {
+        if (hunt_.start_ns) hunt_ = {};
+        return;
+    }
+    using namespace std::chrono;
+    const uint64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    auto& h = hunt_;
+    if (h.start_ns) {
+        const uint64_t gap = now - h.last_ns;
+        h.last_ns = now;
+        h.over20 += gap > 20'000'000;
+        h.over33 += gap > 33'333'333;
+        if (gap > h.max_gap) h.max_gap = gap, h.gap_frame = frame_;
+        h.run += frame_run_ns_;
+        if (frame_run_ns_ > h.max_run) h.max_run = frame_run_ns_, h.run_frame = frame_;
+        int64_t gpu_ns = 0;
+        if (game_gpu_frame(h.gpu_serial, gpu_ns) && gpu_ns > 0) {
+            h.gpu += gpu_ns;
+            ++h.gpu_samples;
+        }
+        h.present.previous_present_ns += times->previous_present_ns;
+        h.present.pacing_sleep_ns += times->pacing_sleep_ns;
+        h.present.show_or_post_ns += times->show_or_post_ns;
+        const uint64_t elapsed = now - h.start_ns;
+        if (elapsed < 1'000'000'000) return;
+        const uint64_t frames = frame_ - h.first_frame + 1;
+        const double ms_per_frame = 1e-6 / frames;
+        NVN_LOG("hunt pace t_ms=%llu frames=%llu..%llu span_ms=%.0f fps=%.1f over20=%llu over33=%llu "
+                "max_gap_ms=%.2f@%llu exec_ms=%.2f exec_cpu_ms=%.2f max_exec_ms=%.2f@%llu gpu_ms=%.2f gpu_samples=%llu "
+                "prev_present_wait_ms=%.2f pacing_sleep_ms=%.2f show_or_post_ms=%.2f draws/frame=%.1f dispatches/frame=%.1f\n",
+                (unsigned long long)(now / 1'000'000), (unsigned long long)h.first_frame, (unsigned long long)frame_,
+                elapsed / 1e6, frames * 1e9 / elapsed, (unsigned long long)h.over20, (unsigned long long)h.over33,
+                h.max_gap / 1e6, (unsigned long long)h.gap_frame, h.run * ms_per_frame, h.cpu * ms_per_frame, h.max_run / 1e6,
+                (unsigned long long)h.run_frame, h.gpu_samples ? h.gpu / 1e6 / h.gpu_samples : 0.,
+                (unsigned long long)h.gpu_samples, h.present.previous_present_ns * ms_per_frame,
+                h.present.pacing_sleep_ns * ms_per_frame, h.present.show_or_post_ns * ms_per_frame,
+                double(draws_ - h.first_draw) / frames, double(dispatches_ - h.first_dispatch) / frames);
+        if (h.merged_indices || h.wait_no_pool || h.wait_large_pool || h.wait_bounded)
+            NVN_LOG("hunt indices end_frame=%llu gpu_merged=%llu wait_no_pool=%llu wait_large_pool=%llu wait_bounded=%llu\n",
+                    (unsigned long long)frame_, (unsigned long long)h.merged_indices, (unsigned long long)h.wait_no_pool,
+                    (unsigned long long)h.wait_large_pool, (unsigned long long)h.wait_bounded);
+        if (h.mixed_hits || h.mixed_builds)
+            NVN_LOG("hunt mixed end_frame=%llu reused=%llu built=%llu reused_bytes=%llu guest_copy_bytes=%llu\n",
+                    (unsigned long long)frame_, (unsigned long long)h.mixed_hits, (unsigned long long)h.mixed_builds,
+                    (unsigned long long)h.mixed_saved_bytes, (unsigned long long)h.mixed_guest_bytes);
+        NVN_LOG("hunt costs end_frame=%llu total_exec_ms=%.2f %s\n", (unsigned long long)frame_,
+                h.run / 1e6, load_summary(h.costs, h.run).c_str());
+        if (h.worst_submit >= 16'666'667)
+            NVN_LOG("hunt slow submit frame=%llu ms=%.2f %s\n", (unsigned long long)h.submit_frame,
+                    h.worst_submit / 1e6, load_summary(h.worst_costs, h.worst_submit).c_str());
+        fflush(stdout);
+    }
+    h = {};
+    h.start_ns = h.last_ns = now;
+    h.first_frame = frame_ + 1;
+    h.first_draw = draws_;
+    h.first_dispatch = dispatches_;
+    h.gpu_serial = g_game_gpu_serial.load(std::memory_order_acquire);
+}
+
+void record_hunt_frame(const HuntPresentTimes* times) { g_executor.hunt_frame(times); }
 
 void next_frame() {
     g_drop_stats.run_ns.fetch_add(g_executor.frame_run_ns_, std::memory_order_relaxed);
