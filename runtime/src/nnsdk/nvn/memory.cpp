@@ -155,6 +155,7 @@ nvn::Boolean nvnMemoryPoolInitialize(void* pool, const MemoryPoolBuilder* b) {
     return 1;
 }
 void nvnMemoryPoolFinalize(void* pool) {
+    nvn::before_buffer_mapping_change();
     auto* current = nvn::g_memory_pools.get(pool);
     if (current && (current->flags & nvn::kPoolFlagPhysical) &&
         !nvn::before_guest_texture_access(current->storage, current->size)) return;
@@ -180,6 +181,7 @@ nvn::Boolean nvnMemoryPoolMapVirtual(void* pool, int count, const MappingRequest
     bool ok = true;
     std::vector<std::pair<size_t, size_t>> changed;
     // A new virtual address can import a physical page last written through a different pool.
+    if (count) nvn::before_buffer_mapping_change();
     std::lock_guard executor(nvn::executor_mutex());
     if (count && !nvn::publish_virtual_pool(nullptr)) return 0;
     // Publish the new pages and their notifications together with respect to GPU-to-guest readback.
@@ -270,8 +272,9 @@ int nvnMemoryPoolGetFlags(const void* pool) {
     nvn::MemoryPool* p = nvn::g_memory_pools.get(pool);
     return p ? p->flags : 0;
 }
-// La GPU lee la memoria del juego al ejecutar los comandos: no hay cachés que sincronizar.
-void nvnMemoryPoolFlushMappedRange(const void*, int64_t, size_t) {}
+void nvnMemoryPoolFlushMappedRange(const void* pool, int64_t offset, size_t size) {
+    if (const auto* p = nvn::g_memory_pools.get(pool)) nvn::flush_mapped_buffer(p->storage, p->size, offset, size);
+}
 void nvnMemoryPoolInvalidateMappedRange(const void* pool, int64_t, size_t size) {
     const auto* p = nvn::g_memory_pools.get(pool);
     if (size && p && (p->reserved || (p->flags & nvn::kPoolFlagPhysical))) nvn::publish_virtual_pool(nullptr);

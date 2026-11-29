@@ -180,7 +180,7 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     if (!add(0, 0, 0) || !add(2, 0, 1) || !add(2, 1, 2)) return false;
     commands.commands.emplace_back(cmd::FenceSync{nullptr, 1}); // make physical pages visible to the host
     const auto before = executor.last_submit();
-    executor.run({&commands});
+    executor.run({&commands}, {});
     if (executor.last_submit() - before != 1 || memcmp(bytes + 10 * tile, expected.data(), expected.size()) ||
         !std::all_of(bytes + 6 * tile, bytes + 7 * tile, [](uint8_t x) { return x == 255; })) return false;
     // The mapping stays pinned if staging cannot hold the first copy. Retrying must publish the pending GPU bytes.
@@ -213,14 +213,14 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     cmd::ClearTexture red{g_textures.get(&handles[0]), {}, {0, 0, 0, 128, 128, 1}, {0x3f800000, 0, 0, 0x3f800000}, 15};
     CommandList fenced;
     fenced.commands = {red, cmd::FenceSync{nullptr, 1}};
-    if (!executor.run({&fenced}) || !executor.virtual_pending_.load() ||
+    if (!executor.run({&fenced}, {}) || !executor.virtual_pending_.load() ||
         !nvnMemoryPoolMapVirtual(&virt, 1, &raw_page) || bytes[0] != 255 || bytes[tile-2] != 0) return false;
-    if (!executor.run({&fenced}) || executor.virtual_pending_.load() || bytes[tile] != 255 || bytes[2*tile-2] != 0) return false;
+    if (!executor.run({&fenced}, {}) || executor.virtual_pending_.load() || bytes[tile] != 255 || bytes[2*tile-2] != 0) return false;
     using Visibility = typename std::remove_reference_t<decltype(executor)>::Visibility;
     const auto cpu_fence = [&] { return executor.publish_virtual_pool(nullptr, nullptr, Visibility::CpuFence); };
     CommandList write;
     write.commands = {red};
-    if (!executor.run({&write}) || !cpu_fence()) return false;
+    if (!executor.run({&write}, {}) || !cpu_fence()) return false;
     auto green = red;
     green.color[0] = 0;
     green.color[1] = 0x3f800000;
@@ -254,7 +254,7 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     for (size_t i = tile; i < 2 * tile; i += 4)
         if (bytes[i] || bytes[i + 1] != 255 || bytes[i + 2] || bytes[i + 3] != 255) return false;
     // A later write supersedes a recorded copy; recycling its slot also invalidates it.
-    if (!stage(green) || !executor.run({&write})) return false;
+    if (!stage(green) || !executor.run({&write}, {})) return false;
     tail = executor.last_submit();
     if (!cpu_fence() || executor.last_submit() <= tail || bytes[tile] != 255 || bytes[tile + 1]) return false;
     if (!stage(green)) return false;
@@ -304,14 +304,14 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     const auto ticket = g_submit_queue.submit({}, &sync_handle);
     g_submit_queue.drain();
     queued = queued && executor.deferred_submit_.load() && !wait_submit(ticket, 0) &&
-             executor.run({&independent}) && unrelated == 135 && bytes[tile] == 255;
+             executor.run({&independent}, {}) && unrelated == 135 && bytes[tile] == 255;
     {
         std::lock_guard lock(gate_mutex);
         release = true;
     }
     gate_cv.notify_all();
     signal.join();
-    const bool ordered = executor.run({&raw_read}) && copied_pixel == 0xff00ff00 &&
+    const bool ordered = executor.run({&raw_read}, {}) && copied_pixel == 0xff00ff00 &&
                          wait_submit(ticket, UINT64_MAX) && !executor.deferred_submit_.load();
     executor.wait_all();
     vkGetFenceStatus = driver_status;
@@ -333,12 +333,12 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
         bytes[tile] != 255 || bytes[tile + 1] || nvnSyncWait(&sync_handle, 0) != 3) return false;
     // Remapping before a CPU fence still publishes into the old physical page.
     if (!stage(green) || !nvnMemoryPoolMapVirtual(&virt, 1, &native_page) ||
-        bytes[tile] || bytes[tile + 1] != 255 || !executor.run({&fenced}) || !executor.virtual_pending_.load()) return false;
+        bytes[tile] || bytes[tile + 1] != 255 || !executor.run({&fenced}, {}) || !executor.virtual_pending_.load()) return false;
     int raw_buffer;
     TestBufferBuilder raw_view{nullptr, &virt, 0, tile};
     if (!nvnBufferInitialize(&raw_buffer, &raw_view) || executor.virtual_pending_.load()) return false;
     const void* exposed = nvnBufferMap(&raw_buffer);
-    if (!exposed || memcmp(exposed, bytes, tile) || !executor.run({&fenced}) || executor.virtual_pending_.load()) return false;
+    if (!exposed || memcmp(exposed, bytes, tile) || !executor.run({&fenced}, {}) || executor.virtual_pending_.load()) return false;
     nvnBufferFinalize(&raw_buffer);
     TestMapping alias_page{&phys, 0, tile, tile, native};
     desc.offset = tile;
@@ -350,11 +350,11 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     for (bool red_last : {true, false}) {
         CommandList aliases;
         aliases.commands = {red_last ? blue : red, red_last ? red : blue, cmd::FenceSync{nullptr, 1}};
-        if (!executor.run({&aliases}) || !executor.virtual_pending_.load() || !publish_virtual_pool(nullptr)) return false;
+        if (!executor.run({&aliases}, {}) || !executor.virtual_pending_.load() || !publish_virtual_pool(nullptr)) return false;
         for (size_t i = 0; i < tile; i += 4)
             if (bytes[i] != (red_last ? 255 : 0) || bytes[i + 2] != (red_last ? 0 : 255)) return false;
     }
-    if (!executor.run({&fenced}) || !executor.virtual_pending_.load() ||
+    if (!executor.run({&fenced}, {}) || !executor.virtual_pending_.load() ||
         !nvnTextureGetTextureAddress(&handles[0]) || executor.virtual_pending_.load()) return false;
     nvnTextureFinalize(&handles[1]);
     nvnTextureFinalize(&handles[0]);

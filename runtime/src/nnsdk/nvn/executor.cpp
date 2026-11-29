@@ -51,6 +51,7 @@
 #include "nnsdk/nvn/queue_state.h"
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/nvn/face_nan_probe.h"
+#include "nnsdk/nvn/hunt_cache_path.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/texture_region.h"
@@ -1031,7 +1032,10 @@ std::atomic<int> g_trace_request{0};          // request_trace: 1 ligera, 2 con 
 
 class Executor {
 public:
-    bool run(const std::vector<const CommandList*>& lists);
+    using FlushedRanges = std::map<uint64_t, uint64_t>;  // start -> exclusive end
+    bool run(const std::vector<const CommandList*>& lists, const FlushedRanges& flushed);
+    void flush_mapped(uint64_t address, uint64_t size);
+    uint64_t mapped_publications_ = 0, published_overlaps_ = 0;
     uint64_t last_submit() const { return submitted_.load(std::memory_order_acquire); }
     // true si el envío ya terminó (o termina antes del plazo). Sin g_mutex: no espera a la reproducción en curso.
     bool wait_submit(uint64_t submit, uint64_t timeout_ns) {
@@ -1962,6 +1966,9 @@ private:
     // reescribe (su huella deja de coincidir). Se alinea como la dirección original (módulo 256) para
     // que un buffer enlazado en una dirección alineada lo siga estando.
     struct Overlay {
+        struct Producer {
+            uint64_t frame = 0, shader = 0, copy_source = 0;
+        } producer;
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;  // dónde está la dirección de inicio dentro de buffer
         uint8_t* data = nullptr;  // la misma memoria, mapeada (DEPURACIÓN: leer lo que escribió la GPU)
@@ -2048,6 +2055,8 @@ private:
         it->second.device_update = it->second.written;
         it->second.revision = ++overlay_revision_;
         it->second.writers |= writer;
+        const ProgramStage* stage = writer == kWrittenByCompute ? st_.compute : st_.stages[static_cast<int>(Stage::Fragment)];
+        it->second.producer = {frame_, stage ? stage->print : 0, 0};
         note_gpu_write_vs_mirrors(it->first, it->second.size, writer == kWrittenByCompute ? "SSBO de compute" : "SSBO de un draw");
         if (vigilar_nan_) {  // DEPURACIÓN
             Provenance& p = provenance_[it->first];
@@ -2977,6 +2986,7 @@ void Executor::compact_overlays() {
         uint64_t address, cpu_hash, checked;
         uint8_t writers;
         std::vector<uint8_t> bytes;
+        Overlay::Producer producer;
     };
     std::vector<Kept> kept;
     std::vector<std::pair<uint64_t, uint64_t>> recent;  // (último uso, dirección), los más recientes primero
@@ -2999,7 +3009,7 @@ void Executor::compact_overlays() {
         }
         small_bytes += o.size;
         small_kept++;
-        kept.push_back({address, o.cpu_hash, o.checked, o.writers, std::vector<uint8_t>(o.data, o.data + o.size)});
+        kept.push_back({address, o.cpu_hash, o.checked, o.writers, std::vector<uint8_t>(o.data, o.data + o.size), o.producer});
     }
     std::sort(recent.begin(), recent.end(), std::greater<>());
     uint64_t bytes = 0;
@@ -3007,7 +3017,7 @@ void Executor::compact_overlays() {
         const Overlay& o = overlays_[address];
         if (bytes + o.size > kKeepBytes) continue;
         bytes += o.size;
-        kept.push_back({address, o.cpu_hash, o.checked, o.writers, std::vector<uint8_t>(o.data, o.data + o.size)});  // memoria coherente
+        kept.push_back({address, o.cpu_hash, o.checked, o.writers, std::vector<uint8_t>(o.data, o.data + o.size), o.producer});  // memoria coherente
     }
     // Lo escrito por la GPU que no está en ningún otro sitio y no se usó en los últimos envíos: rehecho, sale de la memoria
     // del juego y quien lo calculó una sola vez no lo vuelve a escribir (las mallas que un compute calcula al cargar y que
@@ -3029,7 +3039,7 @@ void Executor::compact_overlays() {
             if (keep_gpu_overlays_ && o.size <= kKeepGpu && gpu_bytes + o.size <= kKeepGpuBytes) {
                 gpu_bytes += o.size;
                 gpu_kept++;
-                kept.push_back({address, o.cpu_hash, o.checked, o.writers, std::vector<uint8_t>(o.data, o.data + o.size)});
+                kept.push_back({address, o.cpu_hash, o.checked, o.writers, std::vector<uint8_t>(o.data, o.data + o.size), o.producer});
                 continue;
             }
             gpu_lost++;
@@ -3061,6 +3071,7 @@ void Executor::compact_overlays() {
         o.data = a.data + skew;
         o.size = k.bytes.size();
         o.cpu_hash = k.cpu_hash;
+        o.producer = k.producer;
         o.checked = k.checked;
         o.writers = k.writers;  // sigue siendo estado de la GPU en la próxima compactación
         o.slot_offset = a.offset, o.slot_size = k.bytes.size() + 256, o.slot_data = a.data;
@@ -3668,7 +3679,7 @@ bool Executor::record_overlay_readbacks() {
     return barrier_done;
 }
 
-bool Executor::run(const std::vector<const CommandList*>& lists) {
+bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRanges& flushed) {
     std::lock_guard lock(g_mutex);
     if (!ready_ && !init()) return false;
     if (deferred_failed_.load(std::memory_order_acquire) && !publish_virtual_pool(nullptr)) return false;
@@ -3714,6 +3725,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists) {
     buffer_cache_.prof = prof_timing_ ? &fine_.vtx : nullptr;
     read_flags();
     begin();
+    for (const auto& [start, end] : flushed) flush_mapped(start, end - start);
     apply_astc_results();
     if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
@@ -9257,6 +9269,7 @@ Executor::BufferCopySource Executor::copy_from_overlay(uint64_t src, uint64_t ds
     // devolución sigue como antes).
     if (auto it = overlays_.upper_bound(dst); it != overlays_.begin() && dst < std::prev(it)->first + std::prev(it)->second.size) {
         auto& target = std::prev(it)->second;
+        target.producer = {frame_, 0, src};
         target.device_update = submitted_.load(std::memory_order_relaxed) + 1;
         target.revision = ++overlay_revision_;
         if (keep_gpu_overlays_) target.writers |= kWrittenByCopy;
@@ -10046,6 +10059,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         VkDeviceSize from_offset;
         uint8_t writers;
         uint64_t written;
+        Overlay::Producer producer;
     };
     std::vector<Piece> pieces;
     uint8_t writers = 0;
@@ -10062,9 +10076,9 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
             const uint64_t lo = std::max(it->first, address), hi = std::min(it->first + o.size, end);
             parts.push_back({o.buffer, o.offset + (lo - it->first), lo, hi - lo});
             if (it->first < address)
-                pieces.push_back({it->first, address - it->first, o.buffer, o.offset, o.writers, o.written});
+                pieces.push_back({it->first, address - it->first, o.buffer, o.offset, o.writers, o.written, o.producer});
             if (it->first + o.size > end)
-                pieces.push_back({end, it->first + o.size - end, o.buffer, o.offset + (end - it->first), o.writers, o.written});
+                pieces.push_back({end, it->first + o.size - end, o.buffer, o.offset + (end - it->first), o.writers, o.written, o.producer});
             writers |= o.writers;
             written = std::max(written, o.written);
         }
@@ -10105,6 +10119,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         po.cpu_hash = range_hash(reinterpret_cast<const uint8_t*>(pc.start), pc.size);
         po.checked = submit_index_;
         po.writers = pc.writers;
+        po.producer = pc.producer;
         po.written = pc.written;
         po.device_update = submitted_.load(std::memory_order_relaxed) + 1;
         wb_lock.unlock();
@@ -10357,6 +10372,38 @@ uint32_t Executor::prepare_dispatch_overlays() {
         }
     }
     return snapshot_reads;
+}
+
+// A flush publishes even an identical CPU value. A content hash alone cannot tell
+// a re-upload from an untouched GPU-owned range.
+void Executor::flush_mapped(uint64_t address, uint64_t size) {
+    std::lock_guard lock(g_mutex);
+    ++mapped_publications_;
+    const uint64_t end = address + size;
+    const bool was_recording = recording_;
+    for (auto it = first_overlay_touching(address); it != overlays_.end() && it->first < end;) {
+        ++published_overlaps_;
+        const uint64_t base = it->first, limit = base + it->second.size;
+        if (address <= base && limit <= end) {
+            erase_reason("CPU flushed the entire overlay", address, size);
+            it = erase_overlay(it);
+            continue;
+        }
+        // Earlier draws retain their original data. Record a transfer only for the
+        // flushed intersection so neighbouring GPU-written bytes survive.
+        begin();
+        if (auto& o = it->second; o.written && (write_back_on_ || o.cpu_reads)) {
+            std::lock_guard wb(wb_mutex_);
+            if (auto w = wb_state_.find(base); w != wb_state_.end()) {
+                w->second.generation = ++wb_generation_;
+                o.written = submitted_.load(std::memory_order_relaxed) + 1;
+            }
+        }
+        const uint64_t first = std::max(base, address);
+        patch_overlay(it, first, std::min(limit, end) - first);
+        it = overlays_.lower_bound(limit);
+    }
+    if (!was_recording && recording_) finish();
 }
 
 // Ver la declaración. Antes de que la CPU escriba: los overlays que toca, con lo de la GPU y al día.
@@ -11093,6 +11140,16 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             // The shader masks each S1 word to 22 bits and indexes 12-byte entries in S0.
             // Snapshot both views so the first bad input can be assigned to the upload or the guest.
             face_remap = buffers.back();
+            NVN_LOG("normal remap: processed %llu mapped ranges (%llu overlay intersections) since startup\n",
+                    (unsigned long long)mapped_publications_, (unsigned long long)published_overlaps_);
+            for (auto it = first_overlay_touching(range.address);
+                 it != overlays_.end() && it->first < range.address + face_remap.range; ++it) {
+                const auto& o = it->second;
+                NVN_LOG("normal remap contributor: base=%#llx bytes=%llu writers=%u merged=%d producer_frame=%llu shader=%016llx copy_source=%#llx\n",
+                        (unsigned long long)it->first, (unsigned long long)o.size, o.writers, o.merged,
+                        (unsigned long long)o.producer.frame, (unsigned long long)o.producer.shader,
+                        (unsigned long long)o.producer.copy_source);
+            }
             mkdir("/storage/emulated/0/NieR-volcados", 0775);
             std::ofstream guest(remap_file + ".guest.bin", std::ios::binary);
             guest.write(reinterpret_cast<const char*>(range.address), face_remap.range);
@@ -11737,8 +11794,7 @@ constexpr size_t kRecordsHeader = 32;
 constexpr size_t kWarmMax = 4000;               // como mucho (lo de la aldea y la primera cacería está al principio)
 constexpr long kWarmMinAvailableKb = 700 * 1024;  // con menos RAM libre en el sistema, se para
 std::string pipeline_records_path() {
-    const char* data = getenv("NIER_DATA");
-    return std::string(data ? data : "/sdcard/NieR") + "/pipelines_estado.bin";
+    return translated_cache_path("pipelines_estado.bin");
 }
 long available_kb() {
     long kb = -1;
@@ -11903,8 +11959,7 @@ namespace {
 constexpr uint64_t kRecentMagic = 0x31544e4543455256ull;  // "VRECENT1"
 constexpr size_t kRecentMax = 8000;
 std::string recent_pipelines_path() {
-    const char* data = getenv("NIER_DATA");
-    return std::string(data ? data : "/sdcard/NieR") + "/pipelines_recent.bin";
+    return translated_cache_path("pipelines_recent.bin");
 }
 }  // namespace
 
@@ -13060,6 +13115,9 @@ public:
     uint64_t submit(const std::vector<const CommandList*>& lists, void* host_sync = nullptr) {
         std::unique_lock lock(m_);
         const uint64_t ticket = ++queued_;
+        Executor::FlushedRanges flushed;
+        flushed.swap(pending_flushes_);
+        if (!flushed.empty()) last_flush_ticket_ = ticket;
         if (host_sync) sync_signal_at(host_sync, ticket);
         for (const CommandList* list : lists)  // los NVNsync de dentro de las listas: este envío
             for (const Command& c : list->commands)
@@ -13067,11 +13125,11 @@ public:
         if (!async()) {
             drain_locked(lock);
             lock.unlock();
-            run(lists, ticket, host_sync);
+            run(lists, ticket, host_sync, flushed);
             return ticket;
         }
         start_locked();
-        jobs_.push_back({lists, nullptr, 0, ticket, host_sync});
+        jobs_.push_back({lists, nullptr, 0, ticket, host_sync, std::move(flushed)});
         work_cv_.notify_one();
         return ticket;
     }
@@ -13092,6 +13150,32 @@ public:
     uint64_t last_ticket() {
         std::lock_guard lock(m_);
         return queued_;
+    }
+    void publish_range(uint64_t start, uint64_t end) {
+        std::lock_guard lock(m_);
+        auto it = pending_flushes_.lower_bound(start);
+        if (it != pending_flushes_.begin() && std::prev(it)->second >= start) --it;
+        while (it != pending_flushes_.end() && it->first <= end) {
+            start = std::min(start, it->first);
+            end = std::max(end, it->second);
+            it = pending_flushes_.erase(it);
+        }
+        pending_flushes_.emplace_hint(it, start, end);
+    }
+    void before_mapping_change() {
+        std::unique_lock lock(m_);
+        if (!queued_) {
+            pending_flushes_.clear();  // no GPU copy has been created yet
+            return;
+        }
+        uint64_t ticket = last_flush_ticket_;
+        if (!pending_flushes_.empty()) {
+            // Retire the publication in queue order before its backing can be unmapped.
+            lock.unlock();
+            ticket = submit({});
+            lock.lock();
+        }
+        done_cv_.wait(lock, [&] { return done_ >= ticket; });
     }
     // true si el envío ya se reprodujo y la GPU lo terminó (o termina antes del plazo).
     bool wait(uint64_t ticket, uint64_t timeout_ns) {
@@ -13129,6 +13213,7 @@ private:
         int index;
         uint64_t ticket;
         void* host_sync = nullptr;
+        Executor::FlushedRanges flushed;
     };
     bool async() {
         if (++checks_ % 64 == 1) {  // mirar el fichero de vez en cuando, no en cada envío
@@ -13144,9 +13229,12 @@ private:
     void drain_locked(std::unique_lock<std::mutex>& lock) {
         done_cv_.wait(lock, [&] { return jobs_.empty() && !busy_; });
     }
-    void run(const std::vector<const CommandList*>& lists, uint64_t ticket, void* host_sync) {
+    void run(const std::vector<const CommandList*>& lists, uint64_t ticket, void* host_sync,
+             const Executor::FlushedRanges& flushed) {
+        if (host_sync)
+            for (const auto& [start, end] : flushed) g_executor.flush_mapped(start, end - start);
         const bool ok = host_sync ? g_executor.publish_virtual_pool(nullptr, nullptr, Executor::Visibility::QueueFence, host_sync, ticket)
-                                  : g_executor.run(lists);
+                                  : g_executor.run(lists, flushed);
         if (!ok) {
             if (host_sync) sync_fail_at(host_sync, ticket);
             for (const auto* list : lists)
@@ -13187,7 +13275,7 @@ private:
                 lock.lock();
                 presents_pending_--;
             } else {
-                run(job.lists, job.ticket, job.host_sync);
+                run(job.lists, job.ticket, job.host_sync, job.flushed);
                 lock.lock();
             }
             busy_ = false;
@@ -13198,6 +13286,8 @@ private:
     std::mutex m_;
     std::condition_variable work_cv_, done_cv_;
     std::deque<Job> jobs_;
+    Executor::FlushedRanges pending_flushes_;
+    uint64_t last_flush_ticket_ = 0;
     std::deque<std::pair<uint64_t, CommandList*>> garbage_;  // (último ticket encolado al soltarla, lista)
     std::map<uint64_t, uint64_t> gpu_submit_;                 // ticket -> envío de Vulkan
     uint64_t queued_ = 0, done_ = 0, checks_ = 0;
@@ -13290,6 +13380,12 @@ void capture_loading_present(ResourceRef<Texture> presented, const VkRect2D& cro
 uint64_t last_submit() { return g_submit_queue.last_ticket(); }
 std::recursive_mutex& executor_mutex() { return g_mutex; }
 bool publish_virtual_pool(void* pool, Texture* only) { return g_executor.publish_virtual_pool(pool, only); }
+void flush_mapped_buffer(const uint8_t* storage, size_t capacity, int64_t offset, size_t bytes) {
+    if (!storage || !bytes || offset < 0 || uint64_t(offset) > capacity || bytes > capacity - uint64_t(offset)) return;
+    const uint64_t address = reinterpret_cast<uintptr_t>(storage + offset);
+    g_submit_queue.publish_range(address, address + bytes);
+}
+void before_buffer_mapping_change() { g_submit_queue.before_mapping_change(); }
 bool before_guest_texture_access(const void* data, size_t size) {
     return g_executor.guest_access_from_api(reinterpret_cast<uintptr_t>(data), size);
 }
@@ -13309,6 +13405,7 @@ bool sync_texture_storage(Texture& t, const Texture::TexelWrite& region) {
 void retire_sampler(VkSampler sampler) { g_executor.retire_sampler(sampler); }
 bool wait_submit(uint64_t submit, uint64_t timeout_ns) { return g_submit_queue.wait(submit, timeout_ns); }
 void wait_idle() {
+    g_submit_queue.before_mapping_change();
     g_submit_queue.drain();
     g_executor.wait_idle();
 }

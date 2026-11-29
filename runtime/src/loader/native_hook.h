@@ -28,9 +28,10 @@ static_assert(offsetof(NativeFrame, saved_fp) == 336 &&
               offsetof(NativeFrame, fpcr) == 368);
 
 struct NativePatch {
-  uintptr_t target{}, original{};
+  uintptr_t entry{}, original{};
 };
 void install_native_entry(const Module &, uintptr_t target, NativePatch *);
+uintptr_t make_virtual_hook_entry(const Module &, uintptr_t original, NativePatch *);
 uintptr_t follow_native_entry(const Module &, uintptr_t target, bool follow);
 } // namespace mod_lua
 extern "C" void rise_native_call(mod_lua::NativeFrame *);

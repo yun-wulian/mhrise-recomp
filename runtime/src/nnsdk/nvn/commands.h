@@ -340,6 +340,8 @@ std::mutex& vk_queue_mutex();
 std::recursive_mutex& executor_mutex();
 bool publish_virtual_pool(void* pool, Texture* only = nullptr);
 bool publish_virtual_buffers(void* pool);
+void flush_mapped_buffer(const uint8_t* storage, size_t capacity, int64_t offset, size_t bytes);
+void before_buffer_mapping_change();
 void queue_cpu_fence(void* sync);
 bool before_guest_texture_access(const void* data, size_t size);
 // Perfil de cargas: lo que un hilo del juego esperó a executor_mutex() (el ejecutor lo tiene durante todo un envío).

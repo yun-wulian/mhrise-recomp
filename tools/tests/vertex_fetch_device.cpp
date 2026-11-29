@@ -9,6 +9,10 @@ using namespace nvn;
 extern "C" {
 int nvnMemoryPoolInitialize(void*, const void*);
 void nvnMemoryPoolFinalize(void*);
+void nvnMemoryPoolFlushMappedRange(const void*, int64_t, size_t);
+int nvnBufferInitialize(void*, const void*);
+void nvnBufferFinalize(void*);
+void nvnBufferFlushMappedRange(const void*, int64_t, size_t);
 void nvnTextureBuilderSetDefaults(TextureDesc*);
 int nvnTextureInitialize(void*, const TextureDesc*);
 void nvnTextureReadTexels(const void*, const TextureViewDesc*, const CopyRegion*, void*);
@@ -251,6 +255,56 @@ bool indirect_indices(Program& paint, const cmd::SetRenderTargets& target, void*
     return errors == 0;
 }
 
+bool flushed_remap(Program& reader) {
+    constexpr size_t words = 1163, prefix = 64, tail = words - prefix, guard = 4;
+    alignas(256) static std::array<uint32_t, prefix + words + guard> storage{};
+    alignas(256) static std::array<uint32_t, tail + guard> previous{};
+    alignas(256) static std::array<uint32_t, words + guard> resolved{}, readback{};
+    auto* table = storage.data() + prefix;
+    for (size_t i = 0; i < words; ++i) table[i] = uint32_t(i);
+    for (size_t i = 0; i < previous.size(); ++i) previous[i] = uint32_t(12000 + i);
+    std::array<uint32_t, words> expected_table;
+    std::copy_n(table, words, expected_table.begin());
+    int pool, buffer;
+    struct { void* device; void* data; size_t size; int flags; } mem{nullptr, storage.data(), sizeof(storage), 0};
+    struct { void* device; void* pool; int64_t offset; size_t size; } view{nullptr, &pool, prefix * 4, words * 4};
+    if (!nvnMemoryPoolInitialize(&pool, &mem)) return false;
+    if (!nvnBufferInitialize(&buffer, &view)) {
+        nvnMemoryPoolFinalize(&pool);
+        return false;
+    }
+    auto copy_words = [&](const uint32_t* src, uint32_t* dst, size_t count) {
+        CommandList list;
+        list.commands = {cmd::BindProgram{&reader, 32}, cmd::BindStorageBuffer{5, 0, {uintptr_t(src), count * 4}},
+                         cmd::BindStorageBuffer{5, 1, {uintptr_t(dst), count * 4}}, cmd::Dispatch{int(count), 1, 1},
+                         cmd::Barrier{~0}};
+        execute({&list});
+        wait_idle();
+    };
+    unsigned errors = 0;
+    for (bool through_buffer : {true, false}) {
+        // The CPU re-publishes the same table after the GPU has used these bytes for
+        // another purpose. The four words beyond the flush still belong to the GPU.
+        copy_words(previous.data(), table + prefix, tail + guard);
+        if (through_buffer) nvnBufferFlushMappedRange(&buffer, prefix * 4, tail * 4);
+        else nvnMemoryPoolFlushMappedRange(&pool, prefix * 4, (words + guard) * 4);
+        copy_words(table, resolved.data(), resolved.size());
+        CommandList copy, fence;
+        copy.commands.emplace_back(cmd::CopyBuffer{uintptr_t(resolved.data()), uintptr_t(readback.data()), sizeof(readback)});
+        execute({&copy});
+        execute({&fence});  // stage the asynchronous GPU-copy readback
+        wait_idle();
+        for (size_t i = 0; i < readback.size(); ++i) {
+            const uint32_t expected = i < words ? expected_table[i] : through_buffer ? previous[i - prefix] : 0;
+            errors += readback[i] != (expected & 0x3fffffu);
+        }
+    }
+    nvnBufferFinalize(&buffer);
+    nvnMemoryPoolFinalize(&pool);
+    printf("republished remap and adjacent GPU words: %u incorrect\n", errors);
+    return errors == 0;
+}
+
 bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* texture) {
     Program writer, reader;
     nvnshader::Resource storage{nvnshader::Resource::StorageBuffer, 0, 0, 0x310, 0};
@@ -444,7 +498,7 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
     alignas(256) static std::array<uint32_t, (6 << 20) / 4> small{};
     alignas(256) static std::array<uint32_t, (26 << 20) / 4> large_index_pool{};
     alignas(256) static std::array<uint32_t, 2048> raw{};
-    return indirect_indices(paint, target, texture, reader, small.data(), sizeof(small), 0) &&
+    return flushed_remap(reader) && indirect_indices(paint, target, texture, reader, small.data(), sizeof(small), 0) &&
            indirect_indices(paint, target, texture, reader, large_index_pool.data(), sizeof(large_index_pool), (25 << 20) / 4) &&
            indirect_indices(paint, target, texture, reader, raw.data(), 0, 0) && bad == 0;
 }
