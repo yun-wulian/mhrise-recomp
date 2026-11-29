@@ -447,6 +447,74 @@ static bool test_watched_handle_table(auto& e, nvn::Texture& source) {
     return ok;
 }
 
+extern "C" int test_mixed_draw_snapshot() {
+    using namespace nvn;
+    constexpr size_t size = 64 << 10, start = size / 4, overlay_size = 4096;
+    uintptr_t heap = 0;
+    if (nn::os::SetMemoryHeapSize(4 << 20).value || nn::os::AllocateMemoryBlock(&heap, size).value) return 1;
+    auto guest = reinterpret_cast<uint8_t*>(heap);
+    memset(guest, 0x11, size);
+    auto& e = g_executor;
+    if (!e.init()) return 2;
+    e.begin();
+    VkDeviceSize at = 0;
+    const auto* overlay = e.make_overlay(heap + start, overlay_size, &at);
+    if (!overlay) return 3;
+    auto fill = [&](uint32_t value) {
+        e.full_barrier();
+        vkCmdFillBuffer(e.cmd_, overlay->buffer, at, overlay_size, value);
+        e.note_overlay_written(heap + start, e.kWrittenByCompute);
+        e.full_barrier();
+    };
+    using Slice = std::pair<VkBuffer, VkDeviceSize>;
+    auto read = [&] {
+        Slice slice{};
+        bool gpu = false;
+        if (!e.read_vertex_stream({heap, size}, false, slice.first, slice.second, gpu, true) || !gpu) return Slice{};
+        return slice;
+    };
+    fill(0x22222222);
+    const auto a = read();
+    if (!a.first || read() != a) return 4;
+    guest[size - 1] = 0x31;
+    auto* saved = e.staging_;
+    Staging unavailable;
+    unavailable.failed_ = true;
+    e.staging_ = &unavailable;
+    const auto failed = read();
+    e.staging_ = saved;
+    if (failed.first) return 5;
+    const auto b = read();
+    fill(0x44444444);
+    const auto c = read();
+    if (!b.first || !c.first || a == b || b == c || read() != c) return 6;
+    const Slice inputs[]{a, b, c};
+    Staging::Alloc result = e.staging_->alloc_contiguous(3 * size, 16);
+    if (!result.data) return 7;
+    for (unsigned i = 0; i < 3; ++i) {
+        VkBufferCopy region{inputs[i].second, result.offset + i * size, size};
+        vkCmdCopyBuffer(e.cmd_, inputs[i].first, result.buffer, 1, &region);
+    }
+    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(e.cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    e.finish(true);
+    for (unsigned i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < size; ++j) {
+            uint8_t expected = 0x11;
+            if (j >= start && j < start + overlay_size) expected = i == 2 ? 0x44 : 0x22;
+            if (j == size - 1 && i) expected = 0x31;
+            if (result.data[i * size + j] != expected) return 8;
+        }
+    }
+    e.begin();
+    if (!e.mixed_reads_.empty()) return 9;
+    e.erase_overlay(e.overlays_.find(heap + start));
+    nn::os::FreeMemoryBlock(heap, size);
+    return 0;
+}
+
 extern "C" int test_texture_sync() {
     using namespace nvn;
     auto& e = g_executor;
@@ -547,6 +615,12 @@ extern "C" int test_texture_sync() {
     auto normal = e.bindless_set(stages);
     auto feedback = e.bindless_set(stages, VK_NULL_HANDLE, &targets);
     if (!normal || !feedback || normal == feedback || e.bindless_set(stages, VK_NULL_HANDLE, &targets) != feedback) return 18;
+    // Reuse the same command storage. The sampled texture moves out of, then
+    // back into, the active color slots without changing the texture pool.
+    targets.count = 1;
+    if (e.bindless_set(stages, VK_NULL_HANDLE, &targets) != normal) return 22;
+    targets.count = 2;
+    if (e.bindless_set(stages, VK_NULL_HANDLE, &targets) != feedback) return 23;
     words[2] = UINT32_MAX;
     auto changed = e.bindless_set(stages, VK_NULL_HANDLE, &targets);
     if (!changed || changed == feedback) return 19;
