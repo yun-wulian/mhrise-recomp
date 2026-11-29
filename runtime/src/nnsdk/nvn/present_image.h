@@ -33,7 +33,7 @@ inline void order_present_writes(VkCommandBuffer cmd, VkImage image) {
     present_image_barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
 // Both frame producers supply a GENERAL source and an optional view eligible for FSR.
-VkRect2D picture_rect(VkExtent2D screen);
+VkRect2D picture_rect(VkExtent2D screen, VkExtent2D picture);
 VkRect2D picture_crop(VkExtent2D source, VkRect2D requested);
 enum class PicturePath { Clear, Blit, Fsr };
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,

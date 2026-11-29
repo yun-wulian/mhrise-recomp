@@ -6,17 +6,25 @@
 #include <cmath>
 
 namespace nvn {
-VkRect2D picture_rect(VkExtent2D screen) {
-    float aspect = 16.0f / 9.0f;
+VkRect2D picture_rect(VkExtent2D screen, VkExtent2D picture) {
+    double aspect = 16.0 / 9.0;
     if (NVN_FLAG("aspect_4_3")) aspect = 4.0f / 3.0f;
     else if (NVN_FLAG("aspect_16_10")) aspect = 16.0f / 10.0f;
     else if (NVN_FLAG("aspect_21_9")) aspect = 21.0f / 9.0f;
-    else if (NVN_FLAG("aspect_stretch")) aspect = 0.0f;
+    else if (picture.width && picture.height && screen.width && screen.height) {
+        // A logical window rounded to whole texels can still cover the entire display.
+        const double shape = double(screen.width) / screen.height;
+        if (std::abs(picture.width / shape - picture.height) <= 0.5 ||
+            std::abs(picture.height * shape - picture.width) <= 0.5)
+            return {{0, 0}, screen};
+        aspect = double(picture.width) / picture.height;
+    }
     VkRect2D rect{{0, 0}, screen};
-    if (aspect <= 0.0f || !screen.width || !screen.height) return rect;
-    const float shape = static_cast<float>(screen.width) / screen.height;
-    if (shape > aspect + 0.01f) rect.extent.width = std::max(1u, static_cast<uint32_t>(std::lround(screen.height * aspect)));
-    else if (shape < aspect - 0.01f) rect.extent.height = std::max(1u, static_cast<uint32_t>(std::lround(screen.width / aspect)));
+    if (!screen.width || !screen.height) return rect;
+    if (double(screen.width) / screen.height > aspect)
+        rect.extent.width = std::max(1u, static_cast<uint32_t>(std::lround(screen.height * aspect)));
+    else
+        rect.extent.height = std::max(1u, static_cast<uint32_t>(std::lround(screen.width / aspect)));
     rect.offset = {static_cast<int32_t>((screen.width - rect.extent.width) / 2),
                    static_cast<int32_t>((screen.height - rect.extent.height) / 2)};
     return rect;
@@ -31,7 +39,7 @@ VkRect2D picture_crop(VkExtent2D source, VkRect2D crop) {
 }
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,
                      VkImage target, VkFormat format, VkExtent2D extent) {
-    const auto out = picture_rect(extent);
+    const auto out = picture_rect(extent, crop.extent);
     constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (out.extent.width != extent.width || out.extent.height != extent.height) {
         const VkClearColorValue black{};

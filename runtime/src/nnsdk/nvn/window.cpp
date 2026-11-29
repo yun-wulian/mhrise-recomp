@@ -417,8 +417,8 @@ void dynamic_resolution(int64_t period_ns) {
     const BaseResolution base = base_resolution();
     static int base_logged = 0;
     if (base.lines != base_logged) {
-        NVN_LOG("resolución base: %dp (escena %dx%d)%s\n", base.lines, static_cast<int>(960 * base.rate),
-                static_cast<int>(540 * base.rate), NVN_FLAG("no_dynamic_resolution") ? ", fija" : ", la dinámica baja desde ahí");
+        NVN_LOG("resolución base: ajuste %dp, factor %.3f%s\n", base.lines, base.rate,
+                NVN_FLAG("no_dynamic_resolution") ? ", fija" : ", la dinámica baja desde ahí");
         base_logged = base.lines;
     }
     if (NVN_FLAG("no_dynamic_resolution")) {
@@ -452,9 +452,8 @@ void dynamic_resolution(int64_t period_ns) {
         }
         if (level != d.level) {
             if (d.logged++ < 40)
-                NVN_LOG("resolución dinámica: x%.3f -> x%.3f (escena ~%dx%d), GPU del juego %.1f ms\n", kRates[d.level],
-                        kRates[level], static_cast<int>(960 * base.rate * kRates[level]),
-                        static_cast<int>(540 * base.rate * kRates[level]), gpu / 1e6);
+                NVN_LOG("resolución dinámica: x%.3f -> x%.3f, GPU del juego %.1f ms\n", kRates[d.level],
+                        kRates[level], gpu / 1e6);
             d.level = level;
             d.since_change = 0;
             d.changes++;
@@ -607,7 +606,10 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     VkContext* c = vk();
     std::lock_guard present_lock(g_present_mutex);
     if (!w.swapchain) return;
-    fsr::release_if_resized(picture_rect(w.extent).extent);
+    if (source) {
+        const auto crop = picture_crop({uint32_t(source->desc.width), uint32_t(source->desc.height)}, w.crop);
+        fsr::release_if_resized(picture_rect(w.extent, crop.extent).extent);
+    }
     hud::real_frame(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
     // LSFG 2x encendido: antes del real, el frame intermedio (lsfg/framegen.cpp).
