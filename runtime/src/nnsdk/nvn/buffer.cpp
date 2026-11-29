@@ -98,7 +98,9 @@ int64_t nvnBufferGetMemoryOffset(const void* buffer) {
     return b ? b->offset : 0;
 }
 void nvnBufferSetDebugLabel(void*, const char*) {}
-void nvnBufferFlushMappedRange(const void*, int64_t, size_t) {}
+void nvnBufferFlushMappedRange(const void* buffer, int64_t offset, size_t size) {
+    if (const auto* b = g_buffers.get(buffer)) nvn::flush_mapped_buffer(b->data, b->size, offset, size);
+}
 void nvnBufferInvalidateMappedRange(const void* buffer, int64_t, size_t size) {
     if (const auto* b = g_buffers.get(buffer); b && size) {
         const auto* p = nvn::g_memory_pools.get(b->pool);

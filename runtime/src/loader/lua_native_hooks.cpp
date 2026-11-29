@@ -78,6 +78,7 @@ struct Site {
 static_assert(offsetof(Site, patch) == 0);
 std::vector<std::unique_ptr<Site>> sites;
 std::unordered_map<uintptr_t, Site *> by_address;
+std::unordered_map<uint32_t, Site *> by_virtual_method;
 std::unordered_map<uint64_t, std::shared_ptr<Subscriber>> subscribers;
 const Module *module = nullptr;
 Tdb *db = nullptr;
@@ -468,6 +469,9 @@ void index_entries(uintptr_t encoded_base) {
   destinations.swap(targets);
   entries.swap(ordered);
 }
+struct SharedLayoutConflict : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
 void describe_site(Site &site, uint32_t method, const Layout &layout,
                    uintptr_t address) {
   site.stack_bytes = layout.stack_bytes;
@@ -488,17 +492,17 @@ void describe_site(Site &site, uint32_t method, const Layout &layout,
       continue;
     auto candidate = k == method ? layout : describe(k);
     if (candidate.stack_bytes != layout.stack_bytes)
-      throw std::runtime_error("Shared entry has different stack argument sizes");
+      throw SharedLayoutConflict("Shared entry has different stack argument sizes");
     auto owner = read<uint32_t>(db->methods, row) & id_mask;
     bool instance = !(read<uint16_t>(db->method_impl(k), 4) & 0x10);
     distinguishable &= instance && !derives(owner, db->find("System.ValueType"));
     compatible &= layout == candidate;
     auto [where, fresh] = owners.emplace(owner, candidate);
     if (!fresh && !(where->second == candidate))
-      throw std::runtime_error("Same receiver has incompatible signatures at shared entry");
+      throw SharedLayoutConflict("Same receiver has incompatible signatures at shared entry");
   }
   if (!distinguishable && !compatible)
-    throw std::runtime_error("Shared entry has no receiver to distinguish incompatible signatures");
+    throw SharedLayoutConflict("Shared entry has no receiver to distinguish incompatible signatures");
   if (distinguishable && owners.size() > 1) {
     for (auto &[owner, candidate] : owners)
       site.owners.push_back(owner);
@@ -519,11 +523,97 @@ uint32_t class_row(uintptr_t type) {
   auto offset = type - reinterpret_cast<uintptr_t>(db->types.data());
   return offset < db->types.size() && offset % 72 == 0 ? offset / 72 : 0;
 }
-uint32_t receiver_owner(const Site &site, uintptr_t object) {
-  for (auto id = class_row(class_link(class_link(object))); id; id = db->parent(id))
+uint32_t receiver_owner(const Site &site, uint32_t id) {
+  for (; id; id = db->parent(id))
     if (std::binary_search(site.owners.begin(), site.owners.end(), id))
       return id;
   return 0;
+}
+// Rise's object header points at class info (TDB71 type row +0x40).
+// The game's virtual call loads the function table from class_info[-2].
+// A folded RET has no method identity at the machine-code entry itself.
+Site *install_virtual_return(uint32_t method, int16_t slot, uintptr_t original,
+                             const Layout &layout) {
+  const auto owner = read<uint32_t>(db->methods, 12ull * method) & id_mask;
+  auto value = std::make_unique<Site>();
+  value->stack_bytes = layout.stack_bytes;
+  value->owners.push_back(owner);
+  std::vector<uint32_t> types;
+  for (uint32_t id = 1; id < db->types.size() / 72; ++id) {
+    if (!derives(id, owner))
+      continue;
+    types.push_back(id);
+    if (id != owner) {
+      auto [first, count] = db->method_range(id);
+      for (auto k = first; k < first + count; ++k) {
+        if (read<int16_t>(db->method_impl(k), 2) == slot) {
+          value->owners.push_back(id);
+          break;
+        }
+      }
+    }
+  }
+  std::sort(value->owners.begin(), value->owners.end());
+  std::unordered_set<uintptr_t *> slots;
+  bool found_owner = false;
+  for (auto id : types) {
+    if (receiver_owner(*value, id) != owner)
+      continue;
+    auto row = 72ull * id;
+    auto info = read<uintptr_t>(db->types, row + 64);
+    if (!info)
+      continue;
+    if (class_link(info) != reinterpret_cast<uintptr_t>(db->types.data() + row))
+      throw std::runtime_error("Invalid class info for virtual hook: " + db->full_name(id));
+    auto table = class_link(info - 2 * sizeof(uintptr_t));
+    if (!table)
+      continue;
+    auto address = table + sizeof(uintptr_t) * slot;
+    // These are the VM's writable dispatch tables, created during TDB
+    // initialization, not the method addresses in the on-disk NSO.
+    if (class_link(address) != original)
+      continue;
+    slots.insert(reinterpret_cast<uintptr_t *>(address));
+    found_owner |= id == owner;
+  }
+  if (!found_owner)
+    throw std::runtime_error("Virtual slot does not resolve to " +
+                             db->full_name(owner) + "." + db->prototype(method, owner));
+  auto site = value.get();
+  auto entry = make_virtual_hook_entry(*module, original, &site->patch);
+  // The VM's reflection invoker uses the method row directly, even for
+  // virtual methods. Redirect that one row as well as the virtual slots.
+  auto offset = 12ull * method + 8;
+  int64_t encoded = int64_t(entry) - int64_t(original) + read<int32_t>(db->methods, offset);
+  if (!encoded || encoded < INT32_MIN || encoded > INT32_MAX)
+    throw std::runtime_error("Virtual hook entry outside TDB method offset range");
+  sites.push_back(std::move(value));
+  by_virtual_method.emplace(method, site);
+  for (auto slot_address : slots)
+    __atomic_store_n(slot_address, entry, __ATOMIC_RELEASE);
+  auto field = reinterpret_cast<int32_t *>(const_cast<uint8_t *>(db->methods.data()) + offset);
+  __atomic_store_n(field, static_cast<int32_t>(encoded), __ATOMIC_RELEASE);
+  return site;
+}
+Site *install_site(uint32_t method, const Layout &layout, uintptr_t raw, uintptr_t address) {
+  auto value = std::make_unique<Site>();
+  try {
+    describe_site(*value, method, layout, address);
+  } catch (const SharedLayoutConflict &conflict) {
+    auto slot = read<int16_t>(db->method_impl(method), 2);
+    if (slot < 0 || raw != address || *reinterpret_cast<const uint32_t *>(raw) != 0xd65f03c0) {
+      auto owner = read<uint32_t>(db->methods, method * 12ull) & id_mask;
+      throw std::runtime_error(db->full_name(owner) + "." + db->prototype(method, owner) +
+                               ": " + conflict.what());
+    }
+    return install_virtual_return(method, slot, raw, layout);
+  }
+  // Keep patch records alive across Lua reloads.
+  auto site = value.get();
+  sites.push_back(std::move(value));
+  install_native_entry(*module, address, &site->patch);
+  by_address.emplace(address, site);
+  return site;
 }
 } // namespace
 void initialize_native_hooks(lua_State *L, Tdb &t, const Module &m) {
@@ -533,6 +623,10 @@ void initialize_native_hooks(lua_State *L, Tdb &t, const Module &m) {
   ++epoch;
 }
 bool native_hooks_in_flight() { return native_depth != 0; }
+bool is_virtual_hook_entry(uint32_t method, uintptr_t address) {
+  auto it = by_virtual_method.find(method);
+  return it != by_virtual_method.end() && it->second->patch.entry == address;
+}
 uint64_t register_native_hook(lua_State *L, uint32_t method, int pre, int post,
                               bool ignore_jump) {
   auto layout = describe(method);
@@ -541,20 +635,16 @@ uint64_t register_native_hook(lua_State *L, uint32_t method, int pre, int post,
   auto dest = destinations.at(method);
   if (dest == UINT32_MAX)
     throw std::runtime_error("Method has no callable entry in the initialized TDB");
+  auto raw = address;
   if (!ignore_jump)
     address = module->addr(module->seg_off[0] + dest);
   Site *site;
-  if (auto i = by_address.find(address); i != by_address.end()) {
+  if (auto i = by_virtual_method.find(method); i != by_virtual_method.end()) {
+    site = i->second;
+  } else if (auto i = by_address.find(address); i != by_address.end()) {
     site = i->second;
   } else {
-    auto value = std::make_unique<Site>();
-    describe_site(*value, method, layout, address);
-    site = value.get();
-    // Keep all patch records for the process lifetime, including across Lua
-    // reloads.
-    sites.push_back(std::move(value));
-    install_native_entry(*module, address, &site->patch);
-    by_address.emplace(address, site);
+    site = install_site(method, layout, raw, address);
   }
   auto s = std::make_shared<Subscriber>();
   s->serial = ++serial;
@@ -608,7 +698,8 @@ void dispatch_native(NativeFrame &frame) {
   {
     std::lock_guard lock(lua_mutex());
     invocation.generation = epoch;
-    uint32_t owner = site.owners.empty() ? 0 : receiver_owner(site, frame.x[1]);
+    uint32_t owner = site.owners.empty() ? 0 :
+        receiver_owner(site, class_row(class_link(class_link(frame.x[1]))));
     for (auto &s : site.subscribers)
       if (s->enabled && s->epoch == epoch && (site.owners.empty() || owner == s->owner))
         invocation.callbacks.push_back(s);

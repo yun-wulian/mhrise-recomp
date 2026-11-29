@@ -124,16 +124,15 @@ uintptr_t follow_native_entry(const Module &m, uintptr_t target, bool follow) {
     target = next;
   }
 }
-void install_native_entry(const Module &m, uintptr_t target,
-                          NativePatch *site) {
+namespace {
+uintptr_t make_entry(const Module &m, uintptr_t target, NativePatch *site,
+                     bool inline_hook) {
   if (!in_text(m, target))
     throw std::runtime_error("Invalid NSO hook target");
   if ((used + 1) * slot_bytes > Module::kProbeAreaSize - reserved_probe_bytes)
     throw std::runtime_error("NSO hook patch area is full");
   auto start = m.patch_area + Module::kPatchAreaSize - Module::kProbeAreaSize +
                reserved_probe_bytes + used * slot_bytes;
-  uint32_t instruction;
-  memcpy(&instruction, reinterpret_cast<void *>(target), 4);
   std::array<uint32_t, slot_bytes / 4> code{};
   code[0] = 0x58000090; // ldr x16, site at +16
   code[1] = 0x580000b1; // ldr x17, wrapper at +24
@@ -142,22 +141,30 @@ void install_native_entry(const Module &m, uintptr_t target,
   auto handler = reinterpret_cast<uintptr_t>(&rise_native_entry);
   memcpy(code.data() + 4, &site, 8);
   memcpy(code.data() + 6, &handler, 8);
-  relocate(instruction, target, reinterpret_cast<uintptr_t>(start + 32),
-           code.data() + 8);
-  auto jump = branch(target, reinterpret_cast<uintptr_t>(start));
+  if (inline_hook)
+    relocate(*reinterpret_cast<const uint32_t *>(target), target,
+             reinterpret_cast<uintptr_t>(start + 32), code.data() + 8);
   permission(reinterpret_cast<uintptr_t>(start), slot_bytes,
              PROT_READ | PROT_WRITE | PROT_EXEC);
   memcpy(start, code.data(), slot_bytes);
   flush(start, slot_bytes);
   permission(reinterpret_cast<uintptr_t>(start), slot_bytes,
              PROT_READ | PROT_EXEC);
-  site->target = target;
-  site->original = reinterpret_cast<uintptr_t>(start + 32);
+  site->entry = reinterpret_cast<uintptr_t>(start);
+  site->original = inline_hook ? reinterpret_cast<uintptr_t>(start + 32) : target;
+  ++used;
+  return site->entry;
+}
+} // namespace
+uintptr_t make_virtual_hook_entry(const Module &m, uintptr_t original, NativePatch *site) {
+  return make_entry(m, original, site, false);
+}
+void install_native_entry(const Module &m, uintptr_t target, NativePatch *site) {
+  auto jump = branch(target, make_entry(m, target, site, true));
   permission(target, 4, PROT_READ | PROT_WRITE | PROT_EXEC);
   __atomic_store_n(reinterpret_cast<uint32_t *>(target), jump,
                    __ATOMIC_RELEASE);
   flush(reinterpret_cast<void *>(target), 4);
-  ++used;
   // Keep the site alive even if restoring permissions fails after publication.
   if (mprotect(reinterpret_cast<void *>(target &
                                         ~uintptr_t(sysconf(_SC_PAGESIZE) - 1)),

@@ -31,6 +31,7 @@
 #include "nnsdk/nvn/vertex_fetch.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/hunt_cache_path.h"
 #include "nnsdk/nvn/objects.h"
 #include "nnsdk/nvn/spirv_cache.h"
 #include "nvn_shader.h"
@@ -77,8 +78,7 @@ void open_spirv_cache() {
     static std::once_flag once;
     std::call_once(once, [] {
         if (NVN_FLAG("no_spirv_cache")) return;
-        const char* data = getenv("NIER_DATA");
-        nvn::spirv_cache::global().open(std::string(data ? data : "/sdcard/NieR") + "/spirv.bin", NVN_TRADUCTOR_HUELLA);
+        nvn::spirv_cache::global().open(nvn::translated_cache_path("spirv.bin"), NVN_TRADUCTOR_HUELLA);
     });
 }
 
