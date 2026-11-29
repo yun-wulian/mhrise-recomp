@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
 #include <fstream>
+#include "nnsdk/ini.h"
 
 #include "loader/crash.h"
 #include "loader/imports.h"
@@ -48,6 +50,37 @@ template <typename Fn>
 Fn game_fn(const Module& m, const char* name) {
     const ElfSym* s = m.find_export(name);
     return s ? reinterpret_cast<Fn>(m.addr(s->value)) : nullptr;
+}
+
+// Rise 16.0.1 constructs its RE Engine window with literal dimensions, and
+// sends another fixed size on an operation-mode change. Both feed SceneView.
+void configure_game_window(Module& main, int width, int height) {
+    if (width <= 0 || height <= 0 || !nnsdk::ini::on("aspect_stretch")) return;
+    const double aspect = double(width) / height;
+    auto extent = [aspect](int w, int h) {
+        // The engine allocates a 1920x1080 presentation texture in both modes.
+        const double scale = std::min({std::max(w / aspect, double(h)), 1920 / aspect, 1080.0});
+        return std::pair{std::max(1, int(std::lround(scale * aspect))), std::max(1, int(std::lround(scale)))};
+    };
+    const auto [hw, hh] = extent(1280, 720);
+    const auto [dw, dh] = extent(1920, 1080);
+    struct Site { unsigned offset, reg, original; int value; };
+    const Site sites[] = {
+        {0x6b03988, 3, 720, hh}, {0x6b0398c, 2, 1280, hw},
+        {0x6b03b50, 3, 1080, dh}, {0x6b03b54, 2, 1920, dw},
+        {0x6bbdefc, 22, 1280, hw}, {0x6bbdf00, 24, 720, hh},
+        {0x6bbde3c, 22, 1920, dw}, {0x6bbdc8c, 25, 1080, dh},
+    };
+    auto mov = [](unsigned reg, unsigned value) { return 0x52800000u | (value << 5) | reg; };
+    for (const auto& s : sites)
+        if (main.seg_off[0] != 0 || s.offset + 4 > main.seg_size[0] ||
+            *reinterpret_cast<uint32_t*>(main.addr(s.offset)) != mov(s.reg, s.original)) {
+            printf("[display] unsupported game window code; using native game aspect\n");
+            return;
+        }
+    for (const auto& s : sites)
+        *reinterpret_cast<uint32_t*>(main.addr(s.offset)) = mov(s.reg, s.value);
+    printf("[display] Android %dx%d; RE window handheld %dx%d, docked %dx%d\n", width, height, hw, hh, dw, dh);
 }
 
 // Orden de arranque del SDK: nninitStartup (monta el heap) antes de los constructores, luego nnMain.
@@ -120,6 +153,7 @@ int nier_run(const RunConfig& cfg) {
     std::string err;
     if (!init_imports(cfg.nnsdk, err)) die(err);
     if (!load_nso(cfg.exefs + "/main", g_main, err)) die(err);
+    configure_game_window(g_main, cfg.window_width, cfg.window_height);
 #ifdef MHRISE_LUA_DEBUG
     if (const char* priv = getenv("NIER_INTERNO")) {
         const auto scripts = std::filesystem::path(priv) / "reframework" / "autorun";

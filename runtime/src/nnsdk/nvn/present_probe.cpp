@@ -195,7 +195,7 @@ VkImageLayout PresentProbe::record(VkCommandBuffer cmd, Texture* src, VkRect2D c
     if (pair && texel_bytes(window.format)) {
         final_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         present_image_barrier(cmd, dst, written, final_layout);
-        record_samples(p, cmd, dst, final_layout, window.format, picture_rect(window.extent), kProbeStride);
+        record_samples(p, cmd, dst, final_layout, window.format, picture_rect(window.extent, crop.extent), kProbeStride);
         p.output_format = window.format;
         p.time_ns = now;
         p.path = path;

@@ -735,6 +735,8 @@ void on_cmd(android_app* app, int32_t cmd) {
         g_window_state.window = app->window;
         if (!g_cfg.native_window) {  // la primera: arranca el juego
             g_cfg.native_window = app->window;
+            g_cfg.window_width = ANativeWindow_getWidth(app->window);
+            g_cfg.window_height = ANativeWindow_getHeight(app->window);
             g_window_state.serial = g_window_state.done = 1;
             pthread_t thread;
             pthread_create(&thread, nullptr, game_main, nullptr);

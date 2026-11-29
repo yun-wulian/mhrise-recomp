@@ -219,15 +219,14 @@ final class SettingsMenu {
                 new String[] {null, "resolution_240", "resolution_360", "resolution_432", "resolution_480", "resolution_576",
                         "resolution_648", "resolution_720"});
         exclusive(tr("Aspect ratio", "宽高比"),
-                tr("The shape of the picture on your screen, like Eden's setting. 16:9 is the game's own, with black bars at "
-                        + "the sides on a long phone. The others stretch the game's picture to that shape; Stretch fills the "
-                        + "whole screen. Applies at once.", "默认 16:9，宽屏两侧留黑。可拉伸至指定比例或铺满屏幕。立即生效。"),
-                new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
+                tr("Adaptive resolution draws the game at the Android window's aspect ratio. Restart the game when switching "
+                        + "into or out of this mode. The default is 16:9. Forced ratios stretch the picture.",
+                        "自适应分辨率按 Android 窗口比例绘制游戏。切换到或退出此模式后，请重启游戏。默认比例为 16:9，强制比例会拉伸画面。"),
+                new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Adaptive resolution", "自适应分辨率")},
                 new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
         flag(tr("Expand into the cutout", "使用摄像头挖孔区域"),
                 tr("Use the strip beside the camera cutout too, as in Eden and Azahar. Off: Android keeps the picture clear "
-                        + "of it. With a wider aspect ratio or Stretch, On shows the picture right to the edge. Takes "
-                        + "effect on the next start.", "允许游戏延伸到摄像头挖孔旁的区域，配合宽屏比例或铺满屏幕可显示到边缘。下次启动生效。"),
+                        + "of it. Takes effect on the next start.", "允许游戏使用摄像头挖孔旁的区域。下次启动生效。"),
                 "cutout", false);
         flag(tr("Show Android's bars", "显示 Android 系统栏"),
                 tr("Keep the status and navigation bars on screen while playing. Off: they're hidden, and a swipe in from "

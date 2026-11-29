@@ -114,8 +114,9 @@ holds the address of a global, and the global points at the object; getter `main
   (`resolution_576/648/720`). Dynamic resolution lowers `ImageQualityRate` in steps of 64-pixel widths, when the
   average of the last 8 frames goes over 91 % of the 33.3 ms budget, and only if the CPU side fits (a CPU-bound frame
   doesn't get faster at a lower resolution).
-- The game asks for the display resolution (`GetDefaultDisplayResolution`) but sizes its scene from its own fixed
-  960x540 × rate. Reporting a wider screen changes nothing.
+- The game asks for the display resolution (`GetDefaultDisplayResolution`) and separately sets its own window size.
+  Adaptive resolution supplies the Android aspect at RE window creation and for operation-mode events. The output
+  fits inside the existing 1920x1080 NVN texture. A 3040x1904 surface gets a 1280x802 handheld output.
 - The camera's aspect ratio is `width / height` stored at `+0x44` of the main camera, at
   `main+0x74c1ff8` (`fdiv s0, s11, s9` then `str s0, [x8, #0x44]`), the same spot the PC "any aspect ratio" mods
   patch. Patching it gives a wider view squeezed into the 16:9 image, which then has to be stretched along with the
