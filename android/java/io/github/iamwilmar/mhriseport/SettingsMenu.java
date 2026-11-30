@@ -237,6 +237,16 @@ final class SettingsMenu {
                         + "away from the phone's OpenGL driver; Mali's crashed there while hunting. Off by default on MediaTek "
                         + "and Exynos. Takes effect the next time you start the game.", "开启后使用 Android GPU 绘制触控界面，关闭后使用 CPU。部分 Mali 设备的 OpenGL 驱动可能在狩猎时崩溃，联发科和 Exynos 设备默认关闭。下次启动生效。"),
                 () -> GameActivity.touchOnGpu(ini) ? 1 : 0, v -> ini.set("touch_gpu", v != 0 ? "1" : "0"));
+        choice(tr("Touch controls refresh rate", "虚拟手柄刷新率"),
+                tr("How many times a second a moving stick redraws the on-screen controls. Your input reaches the game at "
+                        + "once either way; a lower rate leaves more of the GPU (or, drawn by the CPU, a core) to the game. "
+                        + "15 by default. Applies at once.", "摇杆移动时虚拟手柄画面每秒的重绘次数。操作输入始终即时发送给游戏，不受此项影响；刷新率越低，留给游戏的 GPU（CPU 绘制时为 CPU）越多。默认 15。立即生效。"),
+                new String[] {"15", "30", "60"}, () -> {
+                    int fps = GameActivity.touchFps(ini);
+                    for (int i = 0; i < GameActivity.TOUCH_FPS.length; i++)
+                        if (GameActivity.TOUCH_FPS[i] == fps) return i;
+                    return 0;
+                }, v -> ini.set("touch_fps", v == 0 ? null : Integer.toString(GameActivity.TOUCH_FPS[v])));
         flag(tr("Docked mode", "底座模式"),
                 tr("The game thinks it's on the dock: its TV picture (1080p output, about twice the pixels of handheld) and "
                         + "your controls as player 1's Pro Controller. Much more work for the GPU: for strong phones. Takes "

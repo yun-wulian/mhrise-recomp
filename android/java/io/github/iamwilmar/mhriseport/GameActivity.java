@@ -163,14 +163,17 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     }
 
     // The frame rate the game is limited to (Display → FPS limit): the touch controls animate no faster
-    private int gameFps() {
+    // How often a moving stick redraws the touch controls (Settings → Display: touch_fps, 15 when not set)
+    static final int[] TOUCH_FPS = {15, 30, 60};
+    static int touchFps(Ini ini) {
+        String v = ini.get("touch_fps");
+        for (int fps : TOUCH_FPS)
+            if (Integer.toString(fps).equals(v != null ? v.trim() : null)) return fps;
+        return TOUCH_FPS[0];
+    }
+    private int touchFps() {
         File folder = SettingsMenu.gameFolder(this);
-        if (folder == null) return 30;
-        Ini ini = new Ini(folder);
-        if (ini.on("60fps")) return 60;
-        for (int fps : new int[] {45, 40, 25, 20})
-            if (ini.on("fps_" + fps)) return fps;
-        return 30;
+        return folder != null ? touchFps(new Ini(folder)) : TOUCH_FPS[0];
     }
     // The controller hotkey (android_main.cpp, from a thread of its own) and the floating button
     public void toggleModUi() {
@@ -213,7 +216,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
         applyPad();
         pad = new TouchPad(this, controls, this);
-        pad.setGameFps(gameFps());
+        pad.setRedrawFps(touchFps());
         luaAtLaunch = luaScripts();
         pad.setModsAvailable(luaAtLaunch);
         // La ventana del juego tiene que estar puesta para colgarle el panel: después del primer paso por la cola.
@@ -428,7 +431,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     void refresh() {
         controls.save();
         applyPad();
-        pad.setGameFps(gameFps());
+        pad.setRedrawFps(touchFps());
         pad.invalidate();
         showCapture();
         pad.setModsAvailable(luaScripts());
