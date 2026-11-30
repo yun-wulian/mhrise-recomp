@@ -281,11 +281,11 @@ void release_command_list(CommandList* list);
 void recycle_command_list(CommandList* list);
 // Afinidad (os.cpp): el hilo que llama pasa a los núcleos grandes junto con los demás hilos críticos (el
 // principal del juego, MainDraw y NvnSubmit). refresh_critical_threads, una vez por frame desde el hilo que
-// presenta: como mucho una vez por segundo mira el interruptor no_affinity, rehace las máscaras que se hayan
+// presenta: como mucho una vez por segundo mira los interruptores affinity / no_affinity, rehace las máscaras que se hayan
 // perdido o cambiado y devuelve la completa a los hilos no críticos que heredaron la de los grandes.
 void pin_critical_thread();
 // Los hilos de trabajo de fondo (precarga de shaders, pipelines en segundo plano) a los núcleos pequeños: su CPU no se
-// la quita a los críticos ni calienta los grandes (el SoC caliente baja la GPU). no_affinity: como estén.
+// la quita a los críticos ni calienta los grandes (el SoC caliente baja la GPU). Sin afinidad (os.cpp, affinity_on): como estén.
 void pin_background_thread();
 void refresh_critical_threads();
 // Los tids de los hilos críticos de ahora (los que sigan vivos)
@@ -298,6 +298,9 @@ int64_t frame_period_ns();
 float thermal_headroom();
 // Pistas de rendimiento de Android (perf_hint.cpp): una vez por frame del juego, desde el hilo que presenta.
 void perf_hint_frame(int64_t period_ns);
+// In-process CPU profile of the critical threads (<datos>/perfil_cpu) and the clocks line (cpu_profile.cpp): once per
+// game frame, from the presenting thread (it only starts its own thread the first time).
+void cpu_profile_frame();
 // Shadow, model and texture detail settings inside the game (game_tweaks.cpp), once per present
 void game_tweaks();
 // Copia la textura de la ventana a la imagen del swapchain (la llama window.cpp al presentar).

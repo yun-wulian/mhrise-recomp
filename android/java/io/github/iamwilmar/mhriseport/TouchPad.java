@@ -63,16 +63,17 @@ final class TouchPad extends View implements InputManager.InputDeviceListener {
     private final Appearance[] artwork = new Appearance[CONTROLS.length];
     private long dirtyGlyphs = -1L;
     private final Rect damage = new Rect();
-    // A moving stick redraws the controls at the game's own frame rate (30, or 60 with the 60 fps switch: setGameFps),
-    // not at every touch event or vsync. Redrawn at the screen's 90-144 Hz, the overlay kept the GPU (or, drawn by the
-    // CPU, a core) busy for frames the game never shows: playing with the touch controls was slower than with a pad.
-    private long animationFrameNs = 1_000_000_000L / 60;
+    // A moving stick redraws the controls at the rate picked in the menu (touch_fps: 15, 30 or 60; setRedrawFps), not at
+    // every touch event or vsync. Redrawn at the screen's 90-144 Hz, the overlay kept the GPU (or, drawn by the CPU, a
+    // core) busy for frames the game never shows: playing with the touch controls was slower than with a pad. Only the
+    // picture waits: the input goes to the game with each touch event.
+    private long animationFrameNs = 1_000_000_000L / 15;
     private final Choreographer.FrameCallback animationFrame = this::drawAnimatedControls;
     private boolean animationFramePending;
     private long nextAnimationFrame;
 
-    void setGameFps(int fps) {
-        animationFrameNs = 1_000_000_000L / Math.max(20, Math.min(60, fps));
+    void setRedrawFps(int fps) {
+        animationFrameNs = 1_000_000_000L / Math.max(15, Math.min(60, fps));
     }
 
     // Per-control visual state. Layout and style changes invalidate all display lists.

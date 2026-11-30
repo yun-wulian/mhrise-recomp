@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/queue_trace.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/hud.h"
@@ -573,7 +574,7 @@ void FrameGen::present(Window& w, ResourceRef<Texture> source) {
     // el resto (ejecutor -> cola), sin cruces.
     std::lock_guard executor_lock(executor_mutex());
     Texture* t = source.get();
-    std::lock_guard lock(vk_queue_mutex());
+    queue_trace::Lock lock("lsfg.present", w.presented + 1);
     poll_slots();
     poll_job();
     reap(false);
@@ -757,7 +758,7 @@ void FrameGen::present(Window& w, ResourceRef<Texture> source) {
     // presentID impar (2k+1): window.cpp pregunta luego cuándo salió en pantalla (VK_GOOGLE_display_timing).
     VkPresentTimeGOOGLE when{static_cast<uint32_t>(2 * total_generated_ + 1), 0};
     const int64_t queued_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-    VkResult r = w.queue_image(image, &when);
+    VkResult r = w.queue_image(image, &when, true);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) return;
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
         return disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
@@ -856,7 +857,7 @@ void FrameGen::present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t fir
         e.pending = true;
         VkPresentTimeGOOGLE when{static_cast<uint32_t>(2 * total_generated_ + 1),
                                  static_cast<uint64_t>(first_ns + (k - 1) * spacing_ns_)};
-        r = w.queue_image(image, &when);
+        r = w.queue_image(image, &when, true);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) return;
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
             return disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
