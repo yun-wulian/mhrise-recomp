@@ -447,6 +447,83 @@ static bool test_watched_handle_table(auto& e, nvn::Texture& source) {
     return ok;
 }
 
+static bool test_guarded_feedback(auto& e, nvn::Texture& source, const nvn::cmd::SetRenderTargets& targets) {
+    using namespace nvn;
+    constexpr size_t size = 65536;
+    uintptr_t address = 0;
+    if (nn::os::AllocateMemoryBlock(&address, size).value) return false;
+    auto* words = reinterpret_cast<uint32_t*>(address);
+    std::fill_n(words, size / 4, UINT32_MAX);
+    auto handle = [&](unsigned record) -> uint32_t& { return words[record * 32 + 25]; };
+    auto flags = [&](unsigned record) -> uint32_t& { return words[record * 32 + 12]; };
+    handle(15) = handle(16) = handle(21) = 1;
+    flags(15) = flags(16) = flags(21) = 0;
+    ProgramStage fs{};
+    fs.spirv_id = 1;
+    fs.shader.has_bindless_set = true;
+    auto& r = fs.shader.resources.emplace_back();
+    r.kind = Resource::Texture;
+    r.texture_type = 2;
+    r.set = nvnshader::kBindlessSet;
+    r.binding = 71;
+    r.cbuf_index = 9;
+    r.cbuf_offset = 100;
+    r.size_shift = 7;
+    r.count = 512;
+    // Reflection is tested separately. Exercise the GPU binding and upload lifetime here.
+    e.bindless_guards_[fs.spirv_id].guards = {{r.binding, 7, r.size_shift, 48, 0x10000}};
+    auto& ubo = fs.shader.resources.emplace_back();
+    ubo.kind = Resource::UniformBuffer;
+    ubo.cbuf_index = 9;
+    ubo.binding = 7;
+    const ProgramStage* stages[kStages]{};
+    constexpr int fragment = static_cast<int>(Stage::Fragment);
+    stages[fragment] = &fs;
+    auto& uniform = e.st_.bindings[fragment].uniforms[9 - kUniformBankBase];
+    const auto previous = uniform;
+    uniform = {address, size};
+    auto upload = [&] {
+        auto a = e.staging_->alloc(size, 256);
+        if (!a.data) return false;
+        memcpy(a.data, words, size);
+        e.copied_.insert(address, size, a);
+        return true;
+    };
+    auto check = [&](bool copies, bool pruned) {
+        ++source.content_version;
+        typename std::remove_reference_t<decltype(e)>::FeedbackUniforms proof;
+        const auto set = e.bindless_set(stages, VK_NULL_HANDLE, &targets, &proof);
+        return set && !proof.empty() == pruned &&
+               (e.feedback_copies_[&source].version == source.content_version) == copies;
+    };
+    bool ok = check(true, false) && upload() && check(false, true);
+    // The first run contains adjacent equal handles with different active flags.
+    // Only the immutable upload is visible to the GPU for this draw.
+    flags(16) = 0x10000;
+    ok &= check(false, true) && upload();
+    flags(16) = 0;
+    ok &= check(true, false) && upload();
+    flags(21) = 0x10000;
+    ok &= upload() && check(true, true);  // same handle reused later in an active record
+    flags(21) = 0;
+    handle(511) = 1;
+    flags(511) = 0;
+    ok &= upload() && check(true, true);  // a clamped index may sample the tail slot
+    handle(511) = UINT32_MAX;
+    ok &= upload();
+    ++fs.spirv_id;
+    ok &= check(true, false);
+    --fs.spirv_id;
+    VkDeviceSize offset = 0;
+    ok &= e.make_overlay(address, size, &offset) && check(true, false);
+    if (auto it = e.overlays_.find(address); it != e.overlays_.end()) e.erase_overlay(it);
+    e.copied_.invalidate(address, size);
+    e.bindless_guards_.erase(fs.spirv_id);
+    uniform = previous;
+    nn::os::FreeMemoryBlock(address, size);
+    return ok;
+}
+
 extern "C" int test_mixed_draw_snapshot() {
     using namespace nvn;
     constexpr size_t size = 64 << 10, start = size / 4, overlay_size = 4096;
@@ -512,6 +589,44 @@ extern "C" int test_mixed_draw_snapshot() {
     if (!e.mixed_reads_.empty()) return 9;
     e.erase_overlay(e.overlays_.find(heap + start));
     nn::os::FreeMemoryBlock(heap, size);
+    return 0;
+}
+
+extern "C" int test_watched_render_resources() {
+    using namespace nvn;
+    constexpr size_t bytes = 128 * 1024;
+    uintptr_t address = 0;
+    if (nn::os::SetMemoryHeapSize(4 << 20).value || nn::os::AllocateMemoryBlock(&address, bytes).value) return 1;
+    auto* src = reinterpret_cast<uint8_t*>(address);
+    memset(src, 0, bytes);
+    auto& e = g_executor;
+    if (!e.init()) return 2;
+    auto& cache = e.buffer_cache_;
+    cache.watch = true;
+    for (int type : {-1, 0}) {
+        for (uint64_t submit = 1; submit <= 4; ++submit)
+            if (!cache.get(address, bytes, type, submit)) return 3;
+        const auto* entry = cache.get(address, bytes, type, 5);
+        if (!entry || !entry->watched) return 4;
+        const auto previous = entry->hash;
+        src[270] += 3;
+        if (range_hash(src, bytes) != previous) return 5;
+        entry = cache.get(address, bytes, type, 6);
+        if (!entry) return 6;
+        if (type == 0 && entry->max_index != src[270]) return 7;
+        const auto uploaded = type == 0 ? reinterpret_cast<const uint16_t*>(entry->uploaded)[270] : entry->uploaded[270];
+        if (uploaded != src[270]) return 7;
+    }
+    Texture t{};
+    t.storage = src;
+    t.desc.levels = 1;
+    t.layout = compute_layout(512, 512, 1, 1, 1, 8, 4, 4, false, 0, false);
+    if (t.layout.total_size() != bytes || !watch_candidate(t, false)) return 8;
+    t.level_full_hash = {full_hash(src, bytes)};
+    if (e.collect_texture_writes(t) || e.collect_texture_writes(t)) return 9;
+    src[270]++;
+    if (!e.collect_texture_writes(t)) return 10;
+    nn::os::FreeMemoryBlock(address, bytes);
     return 0;
 }
 
@@ -621,10 +736,39 @@ extern "C" int test_texture_sync() {
     if (e.bindless_set(stages, VK_NULL_HANDLE, &targets) != normal) return 22;
     targets.count = 2;
     if (e.bindless_set(stages, VK_NULL_HANDLE, &targets) != feedback) return 23;
+    // Write a known pixel value inside the pass. Use the same write bookkeeping as a
+    // fragment export so we can check both the sampled image and the visibility boundary.
+    e.st_.stages[fs] = &fragment;
+    fragment.shader.color_outputs = 1u << 1;
+    e.st_.masks.masks = 0xf0;
+    VkClearAttachment color{};
+    color.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    color.colorAttachment = 1;
+    VkClearRect rect{{{0, 0}, {256, 256}}, 0, 1};
+    for (unsigned i = 0; i < 128; ++i) {
+        ++e.draws_;
+        if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets)) return 25;
+        if (i && (!e.in_render_pass_ || e.feedback_copies_.at(&source).version == source.content_version)) return 26;
+        if (!e.ensure_render_pass(false, &targets)) return 25;
+        vkCmdClearAttachments(e.cmd_, 1, &color, 1, &rect);
+        e.note_pass_writes();
+    }
+    e.nvn_barrier(0x12);
+    if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets) || e.feedback_copies_.at(&source).version != source.content_version ||
+        read_byte(*snap, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 64) != 0) return 27;
+    ++e.draws_;
+    if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets) || !e.ensure_render_pass(false, &targets)) return 28;
+    color.clearValue.color.float32[0] = 1.0f;
+    vkCmdClearAttachments(e.cmd_, 1, &color, 1, &rect);
+    e.note_pass_writes();
+    if (e.sample_source(source, {}, ViewUse::Sampled, targets) != snap ||
+        read_byte(*snap, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 64) != 255) return 29;
+    e.st_.stages[fs] = nullptr;
     words[2] = UINT32_MAX;
     auto changed = e.bindless_set(stages, VK_NULL_HANDLE, &targets);
     if (!changed || changed == feedback) return 19;
     if (!test_watched_handle_table(e, source)) return 21;
+    if (!test_guarded_feedback(e, source, targets)) return 24;
 
     Texture depth{};
     depth.serial = next_texture_serial();

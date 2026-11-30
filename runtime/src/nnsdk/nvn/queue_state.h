@@ -26,10 +26,9 @@ struct QueueState {
     VkViewport viewport{0, 0, 1280, 720, 0, 1};
     VkRect2D scissor{};
     bool scissor_set = false;
-    const ProgramStage* stages[kStages] = {};  // por nvnshader::Stage
+    ProgramStage* stages[kStages] = {};  // por nvnshader::Stage
     uint64_t stage_generation[kStages] = {};
-    // NVN stage bits (BindProgram) whose bound program has a stage still translating in the background
-    // (translate_or_queue): draws wait until it's ready.
+    // Bits indexed by nvnshader::Stage, resolved before the first consuming draw.
     uint32_t pending_stages = 0;
     BlendState blend[8]{};
     ColorState color{};

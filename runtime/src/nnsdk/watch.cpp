@@ -34,6 +34,15 @@ uintptr_t g_map = 0;
 size_t g_size = 0;
 std::atomic<uint32_t>* g_version = nullptr;
 std::atomic<uint8_t>* g_state = nullptr;
+// Under g_lock. A clean region certifies all its pages, including writes
+// through virtual aliases, without walking each 4 KiB page on every submit.
+constexpr size_t kRegionPages = 64;
+uint64_t* g_region_version = nullptr;
+uint64_t g_sequence = 1;
+void page_changed(size_t page) {
+    g_version[page].fetch_add(1, std::memory_order_relaxed);
+    if (g_region_version) g_region_version[page / kRegionPages] = ++g_sequence;
+}
 
 struct VirtualRange {
     uintptr_t base = 0;
@@ -109,7 +118,7 @@ bool on_fault(uintptr_t a) {
     const uint8_t s = g_state[h].load(std::memory_order_relaxed);
     if (!(s & kWatched)) return false;
     if (mprotect(reinterpret_cast<void*>(a & ~(kPage - 1)), kPage, PROT_READ | PROT_WRITE) != 0) return false;
-    g_version[h].fetch_add(1, std::memory_order_relaxed);
+    page_changed(h);
     g_state[h].store(s | kOpen, std::memory_order_relaxed);
     g_faults.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -157,25 +166,30 @@ uint64_t now_ns() {
 }
 
 // Cierra (solo lectura) los tramos y cuenta llamadas y tiempo (perfil de cargas del executor).
-void protect_runs(const std::vector<std::pair<uintptr_t, size_t>>& runs) {
-    if (runs.empty()) return;
+bool protect_runs(const std::vector<std::pair<uintptr_t, size_t>>& runs) {
+    if (runs.empty()) return true;
+    bool closed = true;
     const uint64_t t0 = now_ns();
     for (auto [a, len] : runs) {
         if (mprotect(reinterpret_cast<void*>(a), len, PROT_READ) == 0) continue;
         // A writable alias can change the contents without a fault. Retry protection
         // and advance the physical page's version on its next collection.
+        closed = false;
         for (size_t offset = 0; offset < len; offset += kPage)
-            if (const int64_t h = heap_page(a + offset); h >= 0)
+            if (const int64_t h = heap_page(a + offset); h >= 0) {
                 g_state[h].fetch_or(kOpen, std::memory_order_relaxed);
+                page_changed(h);
+            }
     }
     g_protect_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     g_protects.fetch_add(runs.size(), std::memory_order_relaxed);
+    return closed;
 }
 
 }  // namespace
 
 void init_heap(uintptr_t map, size_t size) {
-    g_enabled = !nnsdk::ini::on("no_write_watch");
+    g_enabled = sysconf(_SC_PAGESIZE) == kPage && !nnsdk::ini::on("no_write_watch");
     if (!g_enabled) return;
     g_version = table<std::atomic<uint32_t>>(size / kPage);
     g_state = table<std::atomic<uint8_t>>(size / kPage);
@@ -185,6 +199,7 @@ void init_heap(uintptr_t map, size_t size) {
     }
     g_map = map;
     g_size = size;
+    g_region_version = table<uint64_t>((size / kPage + kRegionPages - 1) / kRegionPages);
     g_aliases = new std::unordered_map<int64_t, std::vector<uintptr_t>>;  // (never freed: lives as long as the heap)
 }
 
@@ -192,7 +207,7 @@ void heap_changed(uintptr_t address, size_t size) {
     if (!g_enabled) return;
     Lock lock;
     for (uintptr_t a = address & ~(kPage - 1); a < address + size; a += kPage)
-        if (const int64_t h = heap_page(a); h >= 0) g_version[h].fetch_add(1, std::memory_order_relaxed);
+        if (const int64_t h = heap_page(a); h >= 0) page_changed(h);
 }
 
 void heap_forget(uintptr_t address, size_t size) {
@@ -201,7 +216,7 @@ void heap_forget(uintptr_t address, size_t size) {
     for (uintptr_t a = address & ~(kPage - 1); a < address + size; a += kPage)
         if (const int64_t h = heap_page(a); h >= 0) {
             g_state[h].store(g_state[h].load(std::memory_order_relaxed) & kAliased, std::memory_order_relaxed);  // (its pool addresses still see it)
-            g_version[h].fetch_add(1, std::memory_order_relaxed);
+            page_changed(h);
         }
 }
 
@@ -277,7 +292,7 @@ void before_kernel_write(void* p, size_t size) {
         const uint8_t s = g_state[h].load(std::memory_order_relaxed);
         if (!(s & kWatched)) continue;
         mprotect(reinterpret_cast<void*>(a), kPage, PROT_READ | PROT_WRITE);
-        g_version[h].fetch_add(1, std::memory_order_relaxed);
+        page_changed(h);
         g_state[h].store(s | kOpen, std::memory_order_relaxed);
     }
 }
@@ -294,10 +309,14 @@ bool watchable(uintptr_t address, size_t size) {
     }();
 }
 
-void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs) {
+void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs,
+             RangeStamp* stamp) {
     install_handler();
     const size_t n = ((address & (kPage - 1)) + size + kPage - 1) / kPage;
-    if (keys.size() != n) keys.assign(n, ~0ull);
+    if (keys.size() != n) {
+        keys.assign(n, ~0ull);
+        if (stamp) stamp->sequence = 0;
+    }
     // Direcciones que cerrar: las del rango y, aparte, las del heap que un pool virtual ve en él. Antes iban en una sola
     // lista, alternadas (página del pool, su página del heap, la siguiente del pool…), y add_run nunca juntaba nada: un
     // espejo nuevo de 24 MB en un pool virtual eran 12288 mprotect de 4 KB, con el cerrojo tomado (el manejador de la
@@ -309,6 +328,14 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
     std::vector<std::pair<uintptr_t, size_t>> close, close_heap;
     {
         Lock lock;
+        const bool direct = stamp && complete_alias_map && g_region_version && size && address >= g_map &&
+                            address - g_map < g_size && size <= g_size - (address - g_map);
+        if (direct && stamp->sequence && stamp->address == address && stamp->size == size) {
+            const size_t first = (address - g_map) / kPage / kRegionPages;
+            const size_t last = (address - g_map + size - 1) / kPage / kRegionPages;
+            if (std::none_of(g_region_version + first, g_region_version + last + 1,
+                             [&](uint64_t changed) { return changed > stamp->sequence; })) return;
+        }
         for (size_t p = 0; p < n; p++) {
             const uintptr_t a = (address & ~(kPage - 1)) + p * kPage;
             bool is_virtual = false;
@@ -318,7 +345,7 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
                 const uint8_t s = g_state[h].load(std::memory_order_relaxed);
                 if (!(s & kWatched) || (s & kOpen)) {
                     g_state[h].store((s | kWatched) & ~kOpen, std::memory_order_relaxed);
-                    g_version[h].fetch_add(1, std::memory_order_relaxed);
+                    page_changed(h);
                     add_run(close, a);
                     if (is_virtual) add_run(per_page ? close : close_heap, heap_address(h));
                     // Every pool address that sees it too (still mapped to this page: a pool that was let go keeps its
@@ -345,7 +372,8 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
             std::sort(close_heap.begin(), close_heap.end());
             for (auto [a, len] : close_heap) add_run(close, a, len);  // tras las del rango
         }
-        protect_runs(close);
+        const bool closed = protect_runs(close);
+        if (stamp) *stamp = {address, size, direct && closed ? g_sequence : 0};
     }
 }
 

@@ -523,12 +523,12 @@ Result allocate_tls_slot(TlsSlot* slot, TlsDestructor destructor, bool sdk) {
 // máscara y no un núcleo fijo, porque core_ctl puede aislar alguno. Los demás hilos no se tocan, salvo que un
 // hilo nuevo hereda la máscara de quien lo crea: los de nn::os que no son críticos vuelven a la completa al
 // arrancar, y los demás en la revisión de cada segundo. Android rehace la afinidad al mover el proceso de
-// cpuset (segundo plano y vuelta): refresh_critical_threads la vuelve a poner. Interruptor no_affinity:
-// máscara completa para los hilos críticos; lo mira refresh_critical_threads como mucho una vez por segundo,
-// desde el hilo que presenta, y lo aplica a todos (sched_setaffinity admite el tid de otro hilo del proceso).
+// cpuset (segundo plano y vuelta): refresh_critical_threads la vuelve a poner. Whether to pin at all: affinity_on (the
+// menu's switch, live); refresh_critical_threads checks it at most once a second, from the presenting thread, and applies
+// it to all of them (sched_setaffinity takes the tid of another thread of the process).
 struct CpuMasks {
     cpu_set_t big, all;
-    bool usable = false;  // hay núcleos de al menos dos frecuencias máximas
+    unsigned fast_count = 0;
 };
 
 uint64_t mask_bits(const cpu_set_t& set) {  // los 64 primeros, para el log
@@ -558,26 +558,35 @@ const CpuMasks& cpu_masks() {
         }
         for (int cpu = 0; cpu < n; cpu++)
             if (freq[cpu] && freq[cpu] > lowest) CPU_SET(cpu, &m.big);
-        // Con menos de 3 rápidos (los 2+6 de muchos MediaTek: Helio G99, Dimensity 700…) los tres hilos críticos y lo que
-        // heredan se pisaban en dos núcleos: mejor que el planificador los reparta.
-        m.usable = CPU_COUNT(&m.big) >= 3;
+        m.fast_count = CPU_COUNT(&m.big);
         printf("[nnsdk] afinidad: núcleos grandes %#llx de %#llx%s\n", static_cast<unsigned long long>(mask_bits(m.big)),
                static_cast<unsigned long long>(mask_bits(m.all)),
-               m.usable ? "" : CPU_COUNT(&m.big) ? " (menos de 3 rápidos: no se usa)" : " (todos iguales o sin datos: no se usa)");
+               m.fast_count >= 3 ? "" : m.fast_count == 2 ? " (NvnSubmit only, with affinity)" : " (automatic scheduling)");
         return m;
     }();
     return masks;
 }
 
-bool affinity_off() { return NVN_FLAG("no_affinity"); }
+// Pin the critical threads? no_affinity (the menu's off, or its old empty file) says no and affinity (the menu's on) yes;
+// with neither, only with three or more fast cores. With two (the 8 Elite's two prime cores), pinning NvnSubmit kept the
+// busiest thread on the cores that are capped first, and kept it there when they were: Android places it unless asked.
+bool affinity_on(const CpuMasks& m) {
+    if (NVN_FLAG("no_affinity")) return false;
+    return NVN_FLAG("affinity") || m.fast_count >= 3;
+}
 
 struct CriticalThread {
     pid_t tid;
     char name[16];
 };
+bool uses_fast_cores(const CriticalThread& t, const CpuMasks& m) {
+    return m.fast_count >= 3 || (m.fast_count == 2 && strcmp(t.name, "NvnSubmit") == 0);
+}
 std::mutex g_critical_m;
 std::vector<CriticalThread> g_critical;
 std::atomic<bool> g_any_critical{false};
+// Some thread got the fast cores' mask (so new threads may inherit it). Without pinning nothing is touched, as before.
+std::atomic<bool> g_pinned{false};
 thread_local bool t_critical = false;
 
 // Pone la máscara si no la tiene ya; false si el hilo ya no existe. Si el sistema no deja, se queda como está.
@@ -606,13 +615,17 @@ void pin_current_thread() {
     t_critical = true;
     CriticalThread t{gettid(), {}};
     pthread_getname_np(pthread_self(), t.name, sizeof t.name);
-    const bool off = affinity_off();
+    const bool on = affinity_on(m);
     std::lock_guard lock(g_critical_m);
-    if (m.usable) apply_mask(t, off ? m.all : m.big, false);
+    const bool eligible = uses_fast_cores(t, m);
+    if (eligible && on) {
+        apply_mask(t, m.big, false);
+        g_pinned = true;
+    }
     g_critical.push_back(t);
-    g_any_critical = m.usable;
+    if (eligible) g_any_critical = true;
     printf("[nnsdk] hilo crítico '%s' (tid %d): %s\n", t.name, t.tid,
-           !m.usable ? "sin máscara" : off ? "sin afinidad (no_affinity)" : "núcleos grandes");
+           !eligible ? "sin máscara" : on ? "núcleos grandes" : "sin afinidad (Android lo reparte)");
 }
 
 void unpin_current_thread() {  // el hilo termina: su tid se puede reutilizar
@@ -625,9 +638,8 @@ void unpin_current_thread() {  // el hilo termina: su tid se puede reutilizar
 
 // Un hilo nuevo hereda la máscara de quien lo crea: si fue un hilo crítico, se le devuelve la completa.
 void release_inherited_affinity() {
-    if (!g_any_critical) return;  // nadie tiene máscara: nada que heredar
+    if (!g_pinned) return;  // nadie tiene máscara: nada que heredar
     const CpuMasks& m = cpu_masks();
-    if (!m.usable) return;
     cpu_set_t now;
     CPU_ZERO(&now);
     if (sched_getaffinity(0, sizeof now, &now) == 0 && !CPU_EQUAL(&now, &m.all)) sched_setaffinity(0, sizeof m.all, &m.all);
@@ -641,7 +653,9 @@ void release_inherited_masks(const CpuMasks& m) {
     if (!dir) return;
     while (const dirent* e = readdir(dir)) {
         const pid_t tid = static_cast<pid_t>(atoi(e->d_name));
-        if (tid <= 0 || std::any_of(g_critical.begin(), g_critical.end(), [&](const CriticalThread& t) { return t.tid == tid; }))
+        if (tid <= 0 || std::any_of(g_critical.begin(), g_critical.end(), [&](const CriticalThread& t) {
+                return t.tid == tid && uses_fast_cores(t, m);
+            }))
             continue;
         cpu_set_t now;
         CPU_ZERO(&now);
@@ -1343,7 +1357,7 @@ void pin_critical_thread() { pin_current_thread(); }
 
 void pin_background_thread() {
     const CpuMasks& m = cpu_masks();
-    if (!m.usable || affinity_off()) return;
+    if (m.fast_count < 3 || !affinity_on(m)) return;
     cpu_set_t little;
     CPU_ZERO(&little);
     for (int cpu = 0; cpu < 64; cpu++)
@@ -1364,14 +1378,23 @@ void refresh_critical_threads() {
     if (now < next.load(std::memory_order_relaxed)) return;
     next.store(now + 1'000'000'000, std::memory_order_relaxed);
     const CpuMasks& m = cpu_masks();
-    if (!m.usable || !g_any_critical) return;
-    const bool off = affinity_off();
-    static bool applied_off = false;  // con g_critical_m
+    if (!g_any_critical) return;
+    const bool on = affinity_on(m);
     std::lock_guard lock(g_critical_m);
-    const bool flag_changed = off != applied_off;  // entonces no es que se haya perdido
-    applied_off = off;
-    std::erase_if(g_critical, [&](const CriticalThread& t) { return !apply_mask(t, off ? m.all : m.big, !flag_changed); });
-    release_inherited_masks(m);
+    if (on) {
+        const bool steady = g_pinned;  // (pinned already: a different mask now is one taken away)
+        std::erase_if(g_critical, [&](const CriticalThread& t) {
+            return uses_fast_cores(t, m) && !apply_mask(t, m.big, steady);
+        });
+        g_pinned = true;
+        release_inherited_masks(m);
+    } else if (g_pinned) {  // turned off while playing: the full mask back once, also for what inherited the fast one
+        std::erase_if(g_critical, [&](const CriticalThread& t) {
+            return uses_fast_cores(t, m) && !apply_mask(t, m.all, false);
+        });
+        release_inherited_masks(m);
+        g_pinned = false;
+    }
 }
 
 }  // namespace nvn

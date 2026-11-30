@@ -7,9 +7,10 @@ add_compile_options(-Wall -Wextra)
 # Release (tools/build_apk.sh RELEASE=1, la de los jugadores): cada función y dato en su sección para que el enlazador
 # tire lo que nadie usa, funciones idénticas plegadas (solo las que no se comparan por dirección) y sin tabla de
 # símbolos (la dinámica, la que enlaza el juego, se queda). Sin LTO: con lo que el juego enlaza por nombre, sin probar.
+# libnnsdk.so se enlaza con la tabla y se le quita después (abajo), para guardar sus símbolos aparte.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   add_compile_options(-ffunction-sections -fdata-sections)
-  add_link_options(-Wl,--gc-sections -Wl,--icf=safe -s)
+  add_link_options(-Wl,--gc-sections -Wl,--icf=safe "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,nnsdk>>:-s>")
 endif()
 
 option(MHRISE_LUA_DEBUG "Build the read-only Lua/TDB startup debugger" OFF)
@@ -42,6 +43,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/astc.cpp
   src/nnsdk/nvn/driver.cpp
   src/nnsdk/nvn/perf_hint.cpp
+  src/nnsdk/nvn/cpu_profile.cpp
   src/nnsdk/nvn/game_tweaks.cpp
   src/nnsdk/nvn/buffer.cpp
   src/nnsdk/nvn/device.cpp
@@ -110,6 +112,16 @@ target_include_directories(nnsdk PRIVATE src)
 # Recompilador de shaders de Eden (GPL-3): libnnsdk.so queda bajo GPL-3.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(shader_translator.cmake)
+if(NOT TARGET spirv_tools_opt)
+  include(recompiler/spirv_tools.cmake)
+endif()
+# The optimizer's IR headers use C++17, like spirv_tools_opt itself.
+add_library(bindless_access STATIC src/nnsdk/nvn/bindless_access.cpp)
+set_target_properties(bindless_access PROPERTIES CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+target_include_directories(bindless_access PRIVATE recompiler "${SPIRV_TOOLS_DIR}"
+    "${SPIRV_TOOLS_DIR}/external/spirv-headers/include" "${CMAKE_BINARY_DIR}/spirv-tools-gen")
+target_link_libraries(bindless_access PRIVATE spirv_tools_opt)
+target_link_libraries(nnsdk PRIVATE bindless_access)
 target_include_directories(nnsdk PRIVATE recompiler)
 target_link_libraries(nnsdk PRIVATE rise_shader_translator)
 # Vulkan por punteros (volk, desde nvn/vk.h): sin enlazar libvulkan.so, para que el driver pueda ser el
@@ -140,6 +152,15 @@ else()
 endif()
 # Su libc++ estática no se exporta: el juego debe usar una sola copia de libc++abi (la del loader).
 target_link_options(nnsdk PRIVATE -Wl,--exclude-libs,ALL)
+# Release: los símbolos y las tablas de líneas quedan en libnnsdk.sym.so (mismo build-id) para simbolizar los perfiles
+# de CPU (nvn/cpu_profile.cpp, tools/perfil_cpu.py); la del APK sale sin ellos, como con -s. -g no cambia el código.
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  target_compile_options(nnsdk PRIVATE -gline-tables-only)
+  add_custom_command(TARGET nnsdk POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:nnsdk> $<TARGET_FILE_DIR:nnsdk>/libnnsdk.sym.so
+    COMMAND ${CMAKE_STRIP} --strip-all $<TARGET_FILE:nnsdk>
+    VERBATIM)
+endif()
 endif()
 
 # Núcleo del loader: carga main, lo reloca contra libnnsdk/bionic/stubs y lo arranca.

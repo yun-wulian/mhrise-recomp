@@ -7,6 +7,7 @@
 
 #include <atomic>
 #ifdef __ANDROID__
+#include <jni.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -22,6 +23,7 @@
 
 #include "nnsdk/host.h"
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/battery_power.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/runtime.h"
@@ -52,8 +54,11 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
 constexpr uint32_t kW = 44, kH = 26;       // en píxeles del swapchain (1920x1080): solo el número, que no estorbe
 constexpr int32_t kX = 8, kY = 8;          // esquina superior izquierda
 // The overlay with its other lines: a box at most this big (scale-2 text, 12 x 20 pixels a character and a line)
-constexpr uint32_t kStatsW = 360, kStatsH = 170;
-constexpr int kStatsLine = 20, kStatsPad = 8, kStatsLines = 8;
+constexpr int kStatsLine = 20, kStatsPad = 8, kStatsLines = 9;
+constexpr uint32_t kStatsW = 360, kStatsH = kStatsLine * kStatsLines + 2 * kStatsPad - 6;
+std::atomic<BatteryPower> g_power{BatteryPower{}};
+std::atomic<int64_t> g_power_request_ns{0};
+constexpr int64_t kPowerRequestLifetimeNs = 2'000'000'000;
 std::atomic<int> g_building{0};  // pipelines in the background threads (shader_queued / shader_done)
 // El panel de ajustes (ver hud.h): un cajón que sale del borde derecho, de un tercio del ancho de la pantalla y toda su
 // altura, con una fila por ajuste.
@@ -88,6 +93,7 @@ constexpr Glyph kFont[] = {
     {'V', {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}}, {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A}},
     {'X', {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}}, {'Y', {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}},
     {'Z', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}},
+    {'+', {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}},
 };
 
 struct Rgba {
@@ -153,7 +159,7 @@ public:
         const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
         if (!bgra && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) return;
         const bool stats = !NVN_FLAG("no_hud_frametime") || !NVN_FLAG("no_hud_cpu") || !NVN_FLAG("no_hud_gpu") || !NVN_FLAG("no_hud_ram") ||
-                           !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
+                           !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_power") || !NVN_FLAG("no_hud_shaders");
         if (!hidden_ && stats) {
             if (extent.width >= kX + kStatsW && extent.height >= kY + kStatsH &&
                 reserve(uploads.counter, kStatsW, kStatsH)) {
@@ -515,6 +521,10 @@ private:
         }
         cpu_ticks_ = ticks;
         sampled_at_ = now;
+        if (!NVN_FLAG("no_hud_power")) {
+            const auto last = g_power_request_ns.exchange(now);
+            if (!last || now - last >= kPowerRequestLifetimeNs) g_power.store(BatteryPower{});
+        }
         if (!NVN_FLAG("no_hud_gpu")) gpu_ = gpu_busy();
         if (read_file("/proc/self/statm", buf, sizeof buf)) {
             unsigned long size = 0, resident = 0;
@@ -581,6 +591,10 @@ private:
             if (h >= 0.0f) snprintf(lines[n].text, sizeof lines[n].text, "HEAT %d%%", static_cast<int>(h * 100.0f + 0.5f));
             else snprintf(lines[n].text, sizeof lines[n].text, "HEAT N/A");
             lines[n++].color = h >= 0.95f ? kBad : h >= 0.8f ? kWarn : h < 0.0f ? kDim : kText;
+        }
+        if (!NVN_FLAG("no_hud_power")) {
+            const bool available = g_power.load().format(lines[n].text, sizeof lines[n].text);
+            lines[n++].color = available ? kText : kDim;
         }
         if (!NVN_FLAG("no_hud_shaders")) {
             const int building = g_building.load(std::memory_order_relaxed);
@@ -689,6 +703,22 @@ private:
 Hud g_hud;
 
 }  // namespace
+
+#ifdef __ANDROID__
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_iamwilmar_mhriseport_GameActivity_00024RuntimeLifecycle_powerRequested(JNIEnv*, jclass) {
+    const auto requested = g_power_request_ns.load();
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return requested && now - requested < kPowerRequestLifetimeNs;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_iamwilmar_mhriseport_GameActivity_00024RuntimeLifecycle_powerSample(
+        JNIEnv*, jclass, jint plugged, jint microamps, jint millivolts) {
+    g_power.store(BatteryPower::from_android(plugged, microamps, millivolts));
+}
+#endif
 
 void real_frame(int64_t now_ns) { g_hud.real_frame(now_ns); }
 void shader_queued() { g_building.fetch_add(1, std::memory_order_relaxed); }

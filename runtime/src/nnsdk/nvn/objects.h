@@ -6,16 +6,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <map>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
 
+#include "nnsdk/nvn/draw_resources.h"
 #include "nnsdk/nvn/gpu_memory.h"
 #include "nnsdk/nvn/layout.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/present_image.h"
+#include "nnsdk/watch.h"
 #include "nnsdk/nvn/resource_ref.h"
 #include "nnsdk/nvn/spirv_cache.h"
 #include "nnsdk/nvn/vk.h"
@@ -165,15 +168,14 @@ struct Texture {
     VkImage level_hash_image = VK_NULL_HANDLE;  // la imagen a la que corresponden (otra imagen: se sube entera)
     // Full digests of the bytes submitted for each layer and mip. Valid for level_hash_image only.
     std::vector<uint64_t> level_full_hash;
-    // Vigilancia de escrituras de la CPU en su memoria (nnsdk/watch.h, como los espejos): las que sube la CPU sin
-    // comprimir (el atlas de glifos) se revisan por páginas en cada envío en vez de por la huella muestreada una vez por
-    // frame. Una clave por página de 4 KB; el envío de la última revisión.
+    // CPU-backed textures track writes to their mapped pages between submissions.
     bool watched = false;
     // No se vigila: recibe WriteTexels/CopyBufferToTexture (sus cajas ya dicen qué cambia) o la CPU la reescribe entera una
     // y otra vez (vídeo: saltaría en cada página de cada frame; la huella muestreada ya lo ve).
     bool no_watch = false;
     uint8_t watch_rewrites = 0;  // cambios seguidos con más de media textura escrita
     std::vector<uint64_t> watch_keys;
+    nnsdk::watch::RangeStamp watch_stamp;
     uint64_t watch_submit = ~uint64_t{0};
     uint64_t view_memo_serial = 0;
     TextureViewDesc view_memo_desc{};
@@ -286,7 +288,14 @@ struct ProgramStage {
     uint64_t constants = 0;
     uint32_t constants_size = 0;
     bool tried = false;
+    bool queued = false;
     nvnshader::Translated shader;
+    // Only the graphics executor touches this, after pending translation has completed.
+    std::optional<DrawResources> draw_resources;
+    const DrawResources& resources_for_draw() {
+        if (!draw_resources) draw_resources.emplace(shader);
+        return *draw_resources;
+    }
     VkShaderModule module = VK_NULL_HANDLE;
     // Compute de kUniformBarrierShaders (program.cpp), a los que se les dejan las barreras de sus bucles: la traducción
     // sin ellas, para sus interruptores en vivo (use_stripped_module). Los mismos recursos que module (el mismo layout).
@@ -326,7 +335,7 @@ struct Window {
     VkExtent2D extent{};
     VkFormat format = VK_FORMAT_UNDEFINED;  // el del swapchain (el HUD lo necesita)
     std::vector<PresentImage> images;
-    VkResult queue_image(uint32_t index, const VkPresentTimeGOOGLE* when);
+    VkResult queue_image(uint32_t index, const VkPresentTimeGOOGLE* when, bool queue_locked = false);
     int next_texture = 0;
     uint64_t presented = 0;
     // nvnWindowSetCrop: la parte de la textura que va a la pantalla (ancho 0: entera). MH Rise dibuja a 1280x720 en

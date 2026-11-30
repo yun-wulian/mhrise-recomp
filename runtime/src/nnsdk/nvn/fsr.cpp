@@ -7,6 +7,7 @@
 
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/queue_trace.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/shaders/spirv.h"
 
@@ -33,7 +34,7 @@ public:
         // Called between pictures, before either producer records. Retire the shared working
         // images only when the actual output rectangle changes.
         VkContext* c = vk();
-        std::lock_guard lock(vk_queue_mutex());
+        queue_trace::Lock lock("fsr.resize_wait_idle");
         if (vkQueueWaitIdle(c->queue) != VK_SUCCESS) { fail("vkQueueWaitIdle"); return; }
         release(mid_);
         release(out_);
