@@ -326,7 +326,8 @@ struct Window {
     VkExtent2D extent{};
     VkFormat format = VK_FORMAT_UNDEFINED;  // el del swapchain (el HUD lo necesita)
     std::vector<PresentImage> images;
-    VkResult queue_image(uint32_t index, const VkPresentTimeGOOGLE* when);
+    // Takes vk_queue_mutex() only around vkQueuePresentKHR (queue_locked: the caller already holds it).
+    VkResult queue_image(uint32_t index, const VkPresentTimeGOOGLE* when, bool queue_locked = false);
     int next_texture = 0;
     uint64_t presented = 0;
     // nvnWindowSetCrop: la parte de la textura que va a la pantalla (ancho 0: entera). MH Rise dibuja a 1280x720 en

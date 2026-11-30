@@ -189,7 +189,7 @@ bool create_swapchain(nvn::Window& w) {
 
 nvn::Objects<nvn::Window> nvn::g_windows;
 
-VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* when) {
+VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* when, bool queue_locked) {
     auto* c = vk();
     auto& image = images[index];
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -217,6 +217,10 @@ VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* whe
         fences.pNext = pi.pNext;
         pi.pNext = &fences;
     }
+    // Only the present needs the queue lock (external synchronization of the VkQueue). The release fence wait above runs
+    // without it, so NvnSubmit's submits are not queued behind it.
+    std::unique_lock queue_lock(vk_queue_mutex(), std::defer_lock);
+    if (!queue_locked) queue_lock.lock();
     const VkResult result = vkQueuePresentKHR(c->queue, &pi);
     image.pending = image.released && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
                                        result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR);
@@ -705,10 +709,9 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         when.desiredPresentTime =
             static_cast<uint64_t>(generated_ns + lsfg::spacing_ns() + g_lsfg_pacer.margin_ns(c->device, w.swapchain));
     }
-    {
-        std::lock_guard queue_lock(vk_queue_mutex());
-        r = w.queue_image(image, generated_ns ? &when : nullptr);
-    }
+    // Without the queue lock: queue_image waits for this swapchain image's release fence and locks only the present.
+    // Held across that wait, the lock kept NvnSubmit's submits waiting ~12 ms a frame (the game stayed near 21 fps).
+    r = w.queue_image(image, generated_ns ? &when : nullptr);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         NVN_LOG("vkQueuePresentKHR: %s\n", vk_result_name(r));
         return;
