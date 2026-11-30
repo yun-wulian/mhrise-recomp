@@ -5,12 +5,10 @@ import io.github.iamwilmar.mhriseport.SetupActivity.MenuLanguage;
 import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.net.Uri;
 import android.widget.Toast;
 import android.graphics.PixelFormat;
 import android.os.Bundle;
-import android.os.BatteryManager;
 import android.os.VibrationEffect;
 import android.view.Gravity;
 import android.os.Vibrator;
@@ -20,9 +18,6 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
 import java.io.File;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 // El juego: la NativeActivity de siempre (libnier.so, android_main.cpp), con los controles táctiles encima.
 // La NativeActivity se queda con la superficie de su ventana y con su entrada, así que una vista suya no se vería: los
@@ -44,51 +39,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     private static final class RuntimeLifecycle {
         static { System.loadLibrary("nnsdk"); }
         static native void update(boolean resumed, boolean releasingSurface);
-        static native boolean powerRequested();
-        static native void powerSample(int plugged, int microamps, int millivolts);
     }
     private boolean resumed;
-    private PowerSampler powerSampler;
-
-    private static final class PowerSampler implements Runnable {
-        private final Context context;
-        private final BatteryManager battery;
-        private final IntentFilter batteryChanged = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-        private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
-                task -> new Thread(task, "HudPower"));
-        private boolean stopped;
-
-        PowerSampler(Context context) {
-            this.context = context;
-            battery = context.getSystemService(BatteryManager.class);
-        }
-
-        void start() { worker.scheduleWithFixedDelay(this, 0, 1, TimeUnit.SECONDS); }
-
-        synchronized void stop() {
-            stopped = true;
-            worker.shutdownNow();
-            RuntimeLifecycle.powerSample(-1, Integer.MIN_VALUE, 0);
-        }
-
-        @Override public void run() {
-            if (!RuntimeLifecycle.powerRequested()) return;
-            int plugged = -1, millivolts = 0, microamps = Integer.MIN_VALUE;
-            try {
-                Intent state = context.registerReceiver(null, batteryChanged);
-                if (battery != null && state != null && state.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)) {
-                    plugged = state.getIntExtra(BatteryManager.EXTRA_PLUGGED, -1);
-                    millivolts = state.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0);
-                    microamps = battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
-                }
-            } catch (SecurityException unavailable) {
-                // Some devices restrict battery telemetry. The HUD shows N/A for this sample.
-            }
-            synchronized (this) {
-                if (!stopped) RuntimeLifecycle.powerSample(plugged, microamps, millivolts);
-            }
-        }
-    }
 
     private Controls controls;
     private TouchPad pad;
@@ -311,18 +263,12 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         super.onResume();
         resumed = true;
         RuntimeLifecycle.update(true, false);
-        powerSampler = new PowerSampler(getApplicationContext());
-        powerSampler.start();
         if (modUi != null) modUi.onResume();
         applyTurbo(true);
     }
 
     @Override
     protected void onPause() {
-        if (powerSampler != null) {
-            powerSampler.stop();
-            powerSampler = null;
-        }
         if (modUi != null) modUi.onPause();
         applyTurbo(false);
         if (pad != null) pad.releaseAll();  // (un dedo que se queda en un botón al irse la app no lo deja pulsado)

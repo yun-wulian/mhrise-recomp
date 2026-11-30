@@ -24,7 +24,6 @@
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
 #include "nnsdk/nvn/present_probe.h"
-#include "nnsdk/nvn/queue_trace.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
 #include "nnsdk/runtime.h"
@@ -190,7 +189,7 @@ bool create_swapchain(nvn::Window& w) {
 
 nvn::Objects<nvn::Window> nvn::g_windows;
 
-VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* when, bool queue_locked) {
+VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* when) {
     auto* c = vk();
     auto& image = images[index];
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -208,9 +207,7 @@ VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* whe
     VkSwapchainPresentFenceInfoEXT fences{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
     if (image.released) {
         if (image.pending) {
-            VkResult r = queue_trace::wsi_call("image.release_fence", presented + 1, [&] {
-                return vkWaitForFences(c->device, 1, &image.released, VK_TRUE, UINT64_MAX);
-            });
+            VkResult r = vkWaitForFences(c->device, 1, &image.released, VK_TRUE, UINT64_MAX);
             if (r != VK_SUCCESS) return r;
             if ((r = vkResetFences(c->device, 1, &image.released)) != VK_SUCCESS) return r;
             image.pending = false;
@@ -220,8 +217,6 @@ VkResult nvn::Window::queue_image(uint32_t index, const VkPresentTimeGOOGLE* whe
         fences.pNext = pi.pNext;
         pi.pNext = &fences;
     }
-    queue_trace::Lock queue_lock("present.vkQueuePresentKHR", presented + 1, std::defer_lock);
-    if (!queue_locked) queue_lock.lock();
     const VkResult result = vkQueuePresentKHR(c->queue, &pi);
     image.pending = image.released && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR ||
                                        result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR);
@@ -580,7 +575,7 @@ void follow_native_window(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
     if (now != w.native_window || !w.swapchain || w.rebuild) {
         {
-            nvn::queue_trace::Lock queue_lock("swapchain.wait_idle", w.presented + 1);
+            std::lock_guard queue_lock(nvn::vk_queue_mutex());
             vkQueueWaitIdle(c->queue);  // lo presentado en la vieja, terminado antes de soltarla
         }
         destroy_swapchain(w);
@@ -626,9 +621,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
     if (!slot.usable) return;
-    VkResult r = queue_trace::wsi_call("blit.slot_fence", w.presented + 1, [&] {
-        return vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);
-    });
+    VkResult r = vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);
     if (r != VK_SUCCESS) {
         NVN_LOG("present slot fence: %s\n", vk_result_name(r));
         return;
@@ -640,9 +633,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         if (queued.probe.pending && (&queued == &slot || vkGetFenceStatus(c->device, queued.done) == VK_SUCCESS))
             queued.probe.collect();
     uint32_t image = 0;
-    r = queue_trace::wsi_call("vkAcquireNextImageKHR", w.presented + 1, [&] {
-        return vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
-    });
+    r = vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) w.rebuild = true;
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
@@ -658,7 +649,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         wait.waitSemaphoreCount = 1;
         wait.pWaitSemaphores = &slot.acquired;
         wait.pWaitDstStageMask = &stage;
-        queue_trace::Lock lock("blit.drain_acquire", w.presented + 1);
+        std::lock_guard lock(vk_queue_mutex());
         slot.usable = vkResetFences(c->device, 1, &slot.done) == VK_SUCCESS &&
                       vkQueueSubmit(c->queue, 1, &wait, slot.done) == VK_SUCCESS;
     };
@@ -699,7 +690,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &target.ready;
     {
-        queue_trace::Lock queue_lock("blit.submit", w.presented + 1);
+        std::lock_guard queue_lock(vk_queue_mutex());
         r = vkQueueSubmit(c->queue, 1, &si, slot.done);
     }
     if (r != VK_SUCCESS) return abandon(r);
@@ -714,14 +705,9 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         when.desiredPresentTime =
             static_cast<uint64_t>(generated_ns + lsfg::spacing_ns() + g_lsfg_pacer.margin_ns(c->device, w.swapchain));
     }
-    const bool trace = queue_trace::enabled();
-    const auto before = trace ? vkGetFenceStatus(c->device, slot.done) : VK_NOT_READY;
-    const auto start = trace ? queue_trace::now_us() : 0;
-    r = w.queue_image(image, generated_ns ? &when : nullptr);
-    if (trace && queue_trace::now_us() - start >= queue_trace::kSlowUs) {
-        const auto after = vkGetFenceStatus(c->device, slot.done);
-        NVN_LOG("queue present present=%llu image=%u fence_before=%d fence_after=%d result=%d\n",
-                (unsigned long long)(w.presented + 1), image, int(before), int(after), int(r));
+    {
+        std::lock_guard queue_lock(vk_queue_mutex());
+        r = w.queue_image(image, generated_ns ? &when : nullptr);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         NVN_LOG("vkQueuePresentKHR: %s\n", vk_result_name(r));
@@ -900,7 +886,7 @@ void nvnWindowFinalize(void* window) {
     g_presenter_thread.wait_idle();
     std::lock_guard lock(g_present_mutex);
     {
-        nvn::queue_trace::Lock queue_lock("window.finalize_wait_idle", w->presented + 1);
+        std::lock_guard queue_lock(nvn::vk_queue_mutex());
         vkQueueWaitIdle(nvn::vk()->queue);
     }
     destroy_swapchain(*w);

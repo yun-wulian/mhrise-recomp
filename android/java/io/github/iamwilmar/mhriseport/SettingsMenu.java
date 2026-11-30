@@ -287,8 +287,6 @@ final class SettingsMenu {
         flag(tr("GPU usage", "GPU 占用率"), tr("How busy the GPU is. Only where the phone lets apps read it (many Adreno phones do; most "
                 + "others show N/A).", "GPU 的繁忙程度。部分 Adreno 设备允许读取；无法读取时显示 N/A。"), "no_hud_gpu", true);
         flag(tr("Memory", "内存"), tr("The game's own RAM, then the phone's used / total.", "显示游戏内存，以及设备已用和总内存。"), "no_hud_ram", true);
-        flag(tr("Device power", "设备功率"), tr("On battery: estimated device watts. Plugged in: net battery watts (+ charging, - discharging).",
-                "电池供电时显示整机估算功率。外接电源时显示电池净功率，正值为充入，负值为放出。"), "no_hud_power", true);
         flag(tr("Heat", "发热"), tr("How close the phone is to slowing itself down from heat (Android's own measure, Android 12 and "
                 + "later): at 100 % it throttles hard. Yellow from 80 %, red from 95 %.", "Android 12 及以上显示系统热压力。80% 起为黄色，95% 起为红色，达到 100% 时会明显降频。"), "no_hud_heat", true);
         flag(tr("Shaders building", "正在编译着色器"), tr("Pipelines being made in the background right now. Above 0, a new effect or area is "
@@ -559,15 +557,10 @@ final class SettingsMenu {
                 tr("Tells Android how long each frame should take and how much work it took, so it raises the clocks in "
                         + "time instead of letting them drop on every wait (Android 13 or newer). Usually a steadier pace.", "向 Android 13 及以上报告每帧的目标和实际耗时，帮助系统及时调频，使帧间隔更稳定。"),
                 "no_adpf", true);
-        toggle(tr("Game threads on the fast cores", "将游戏线程绑定至大核"),
-                tr("Pins the render submission thread to the fast cores (with three or more, the other critical threads too). "
-                        + "Default: on with three or more fast cores; with two, off (Android places it) unless you turn it on.",
-                        "将渲染提交线程绑定至大核（有三个及以上大核时，其他关键线程也一并绑定）。默认：三个及以上大核时开启；只有两个大核时关闭，由 Android 调度，手动开启后才绑定。"),
-                () -> affinityOn() ? 1 : 0, v -> {
-                    // Written either way, so a choice made here is never mistaken for the device's default
-                    ini.set("no_affinity", v != 0 ? null : "1");
-                    ini.set("affinity", v != 0 ? "1" : null);
-                });
+        flag(tr("Game threads on the fast cores", "将游戏线程绑定至大核"),
+                tr("The three threads that build each frame go on the fast cores (if the phone has at least three). Off: "
+                        + "Android places them.", "设备至少有三个高性能核心时，将三个主要帧处理线程绑定至大核。关闭后由 Android 调度。"),
+                "no_affinity", true);
         header(tr("Memory and shaders", "内存与着色器"));
         flag(tr("Low memory", "低内存模式"),
                 tr("Smaller caches, as on a phone with less than 5 GB (it's already like that there). Takes effect on the "
@@ -578,8 +571,8 @@ final class SettingsMenu {
                         + "Takes effect on the next start.", "启动时编译之前用过的管线，减少它们再次出现时的卡顿。下次启动生效。"),
                 "no_warmup", true);
         flag(tr("Async shaders", "异步着色器"),
-                tr("Translates new graphics shaders in the background. A draw waits if its shader is still compiling.",
-                        "后台翻译新出现的图形着色器。绘制时如果翻译尚未完成，游戏会等待。"),
+                tr("A shader the game hasn't used before is translated in the background, and what needs it shows a moment "
+                        + "late the first time. Off: the game stops until it's translated (a short freeze).", "后台翻译首次出现的着色器，对应物体可能稍晚显示。关闭后游戏会等待翻译完成。"),
                 "no_async_shaders", true);
         flag(tr("Pipelines on one thread", "单线程管线编译"),
                 tr("No background threads or warm-up: more stutter, but some drivers crash building several at once "
@@ -2078,9 +2071,9 @@ final class SettingsMenu {
         "60fps", "adreno_turbo", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
-        "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu", "no_hud_power",
+        "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "model_detail_high", "model_detail_low",
-        "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "affinity", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
+        "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",
         "no_gpu_occlusion", "no_int_attribs", "no_lens_flare", "no_motion_blur", "no_quad_derivatives", "no_readback_copies",
@@ -2093,33 +2086,6 @@ final class SettingsMenu {
 
     private boolean has(String name) {
         return name != null && ini.on(name);
-    }
-
-    // As os.cpp decides it: no_affinity off, affinity on, else on only with three or more fast cores
-    private boolean affinityOn() {
-        if (has("no_affinity")) return false;
-        return has("affinity") || fastCores() >= 3;
-    }
-
-    // Cores whose top clock is above the lowest one (os.cpp, cpu_masks)
-    static int fastCores() {
-        List<Long> freq = new ArrayList<>();
-        for (int cpu = 0; cpu < 64; cpu++) {
-            File max = new File("/sys/devices/system/cpu/cpu" + cpu + "/cpufreq/cpuinfo_max_freq");
-            if (!new File("/sys/devices/system/cpu/cpu" + cpu).exists()) break;
-            long f = 0;
-            try {
-                f = Long.parseLong(new String(Files.readAllBytes(max.toPath())).trim());
-            } catch (IOException | RuntimeException ignored) {
-                // (no cpufreq for this core: not counted, as in os.cpp)
-            }
-            freq.add(f);
-        }
-        long lowest = Long.MAX_VALUE;
-        for (long f : freq) if (f > 0 && f < lowest) lowest = f;
-        int fast = 0;
-        for (long f : freq) if (f > 0 && f > lowest) fast++;
-        return fast;
     }
 
     private void put(String name, boolean on) {

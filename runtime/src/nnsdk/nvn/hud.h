@@ -1,7 +1,7 @@
 #pragma once
 // Contador de FPS arriba a la izquierda: solo el número de frames en pantalla por segundo (con los generados de
 // LSFG), pequeño y en color (verde a su ritmo, amarillo corto, rojo mal). With any of the overlay's other lines on
-// (all are, unless no_hud_frametime, no_hud_cpu, no_hud_gpu, no_hud_ram, no_hud_heat, no_hud_power, no_hud_shaders in mhr.ini;
+// (all are, unless no_hud_frametime, no_hud_cpu, no_hud_gpu, no_hud_ram, no_hud_shaders in mhr.ini;
 // live) it becomes a small box: the
 // FPS and, one line each, frame time and 1 % low, the game's CPU use, the GPU's (where the phone lets apps read it),
 // memory and pipelines being built. Lo dibuja la CPU en un buffer pequeño que se

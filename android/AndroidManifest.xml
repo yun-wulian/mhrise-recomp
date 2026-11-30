@@ -15,7 +15,6 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
-        android:appCategory="game"
         android:label="MHRise"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true">

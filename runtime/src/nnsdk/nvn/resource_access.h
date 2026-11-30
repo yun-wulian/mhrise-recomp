@@ -1,7 +1,7 @@
 #pragma once
 
-#include "nnsdk/nvn/draw_resources.h"
 #include "nnsdk/nvn/state.h"
+#include "nvn_shader.h"
 
 namespace nvn {
 
@@ -37,6 +37,12 @@ inline DrawAttachmentAccess draw_attachment_access(uint32_t masks, uint32_t expo
             a.ds_writes |= VK_IMAGE_ASPECT_STENCIL_BIT;
     }
     return a;
+}
+
+inline bool shader_writes_storage(const nvnshader::Resource& r) {
+    using R = nvnshader::Resource;
+    // The existing translator reflects no write qualifier for a storage texel buffer.
+    return r.kind == R::ImageBuffer || ((r.kind == R::StorageBuffer || r.kind == R::Image) && r.is_written);
 }
 
 struct AccessScope {

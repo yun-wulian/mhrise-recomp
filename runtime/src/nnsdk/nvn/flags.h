@@ -28,10 +28,9 @@ namespace nvn {
 
 class LiveFlag {
 public:
-    explicit LiveFlag(const char* name, bool default_on = false);
+    explicit LiveFlag(const char* name);
     bool get() const { return value_.load(std::memory_order_relaxed); }
     const char* name() const { return name_; }
-    bool default_on() const { return default_on_; }
     // Desde el hilo de los interruptores.
     void set(bool v) {
         if (v != value_.exchange(v, std::memory_order_relaxed)) NVN_LOG("switch %s: %s\n", name_, v ? "on" : "off");
@@ -39,7 +38,6 @@ public:
 
 private:
     const char* name_;
-    bool default_on_;
     std::atomic<bool> value_{false};
 };
 
@@ -86,8 +84,7 @@ private:
                 std::lock_guard lock(mutex_);
                 flags = flags_;
             }
-            for (LiveFlag* f : flags)
-                f->set(::nnsdk::ini::on(values, f->name(), f->default_on() || present.count(f->name()) != 0));
+            for (LiveFlag* f : flags) f->set(::nnsdk::ini::on(values, f->name(), present.count(f->name()) != 0));
         }
     }
 
@@ -96,8 +93,8 @@ private:
     bool started_ = false;
 };
 
-inline LiveFlag::LiveFlag(const char* name, bool default_on) : name_(name), default_on_(default_on) {
-    const bool v = default_on ? ::nnsdk::ini::on(::nnsdk::ini::read(), name_, true) : ::nnsdk::ini::on(name_);
+inline LiveFlag::LiveFlag(const char* name) : name_(name) {
+    const bool v = ::nnsdk::ini::on(name_);
     value_.store(v, std::memory_order_relaxed);
     NVN_LOG("switch %s: %s\n", name_, v ? "on" : "off");
     LiveFlags::instance().add(this);
