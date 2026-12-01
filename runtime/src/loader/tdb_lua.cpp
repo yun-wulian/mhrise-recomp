@@ -1,4 +1,5 @@
 #include "loader/tdb_lua.h"
+#include "adaptive_gui.h"
 #include "loader/application_lua.h"
 #include "loader/imports.h"
 #include "loader/live_read.h"
@@ -458,6 +459,7 @@ int pc_module_searcher(lua_State *L) {
 }
 
 std::vector<fs::path> resident_roots, launch_mixed_roots;
+bool adaptive_gui_enabled = false;
 enum class RuntimeStatus : jint { Inactive, WaitingForPlayer, Running };
 std::atomic<RuntimeStatus> runtime_status{RuntimeStatus::Inactive};
 
@@ -492,11 +494,11 @@ bool load_scripts(lua_State *L, const fs::path &directory) {
     return a.filename() < b.filename();
   });
   bool ok = true;
-  for (const auto &path : scripts) {
+  auto load = [&](const fs::path &path, auto compile) {
     auto previous = mod_lua::checkpoint();
     auto previous_events = mod_lua::event_checkpoint(L);
     mod_lua::set_loading_script(path.stem().string());
-    bool failed = luaL_loadfilex(L, path.c_str(), "t") || lua_pcall(L, 0, 0, 0);
+    bool failed = compile() || lua_pcall(L, 0, 0, 0);
     mod_lua::set_loading_script({});
     if (failed) {
       const char *error = lua_tostring(L, -1);
@@ -510,7 +512,12 @@ bool load_scripts(lua_State *L, const fs::path &directory) {
     } else {
       report(("Loaded " + path.filename().string()).c_str());
     }
-  }
+  };
+  if (adaptive_gui_enabled && resident_frame && directory.filename() == "autorun")
+    load("adaptive_gui.lua", [&] { return luaL_loadbufferx(L, kAdaptiveGui, sizeof(kAdaptiveGui) - 1,
+                                                          "@runtime/adaptive_gui.lua", "t"); });
+  for (const auto &path : scripts)
+    load(path, [&] { return luaL_loadfilex(L, path.c_str(), "t"); });
   return ok;
 }
 bool initialize_resident(const Module &main, const fs::path &directory,
@@ -780,10 +787,11 @@ Java_io_github_iamwilmar_mhriseport_SettingsMenu_nativeLuaReport(JNIEnv *env,
   return result;
 }
 
-bool run_tdb_autorun(const Module &main, const fs::path &directory) {
+bool run_tdb_autorun(const Module &main, const fs::path &directory, bool adaptive_gui) {
   try {
     auto roots = mod_lua::framework_roots(directory.parent_path());
-    if (!nnsdk::ini::on("object_explorer") && std::none_of(roots.begin(), roots.end(), [](const auto &r) {
+    adaptive_gui_enabled = adaptive_gui;
+    if (!adaptive_gui && !nnsdk::ini::on("object_explorer") && std::none_of(roots.begin(), roots.end(), [](const auto &r) {
           return fs::is_directory(r / "autorun");
         })) {
       report("No autorun directory");

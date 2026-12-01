@@ -158,6 +158,12 @@ add_library(loader_core OBJECT
 target_include_directories(loader_core PUBLIC src)
 set_target_properties(loader_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MHRISE_LUA_DEBUG)
+  set(adaptive_gui_path "${CMAKE_CURRENT_SOURCE_DIR}/src/loader/adaptive_gui.lua")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${adaptive_gui_path}")
+  file(READ "${adaptive_gui_path}" adaptive_gui_lua)
+  file(CONFIGURE OUTPUT adaptive_gui.h CONTENT
+    "constexpr char kAdaptiveGui[] = R\"lua(@adaptive_gui_lua@)lua\";\n" @ONLY)
+  target_include_directories(loader_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   include(FetchContent)
   FetchContent_Declare(lua54 URL https://www.lua.org/ftp/lua-5.4.9.tar.gz
     URL_HASH SHA256=2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6)

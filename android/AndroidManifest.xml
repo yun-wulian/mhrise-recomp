@@ -18,6 +18,8 @@
         android:label="MHRise"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true">
+        <property android:name="android.window.PROPERTY_COMPAT_ALLOW_ORIENTATION_OVERRIDE"
+            android:value="false" />
         <activity
             android:name=".SetupActivity"
             android:exported="true"

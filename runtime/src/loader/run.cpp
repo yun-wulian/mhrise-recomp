@@ -54,9 +54,11 @@ Fn game_fn(const Module& m, const char* name) {
 
 // Rise 16.0.1 constructs its RE Engine window with literal dimensions, and
 // sends another fixed size on an operation-mode change. Both feed SceneView.
-void configure_game_window(Module& main, int width, int height) {
-    if (width <= 0 || height <= 0 || !nnsdk::ini::on("aspect_stretch")) return;
-    const double aspect = double(width) / height;
+bool configure_game_window(Module& main, int width, int height) {
+    if (width <= 0 || height <= 0 || !nnsdk::ini::on("aspect_stretch")) return false;
+    // Android can hand us the portrait surface while the activity is rotating.
+    // RE chooses its window only once, so derive its landscape aspect in either order.
+    const double aspect = double(std::max(width, height)) / std::min(width, height);
     auto extent = [aspect](int w, int h) {
         // The engine allocates a 1920x1080 presentation texture in both modes.
         const double scale = std::min({std::max(w / aspect, double(h)), 1920 / aspect, 1080.0});
@@ -76,11 +78,12 @@ void configure_game_window(Module& main, int width, int height) {
         if (main.seg_off[0] != 0 || s.offset + 4 > main.seg_size[0] ||
             *reinterpret_cast<uint32_t*>(main.addr(s.offset)) != mov(s.reg, s.original)) {
             printf("[display] unsupported game window code; using native game aspect\n");
-            return;
+            return false;
         }
     for (const auto& s : sites)
         *reinterpret_cast<uint32_t*>(main.addr(s.offset)) = mov(s.reg, s.value);
     printf("[display] Android %dx%d; RE window handheld %dx%d, docked %dx%d\n", width, height, hw, hh, dw, dh);
+    return hw * 9 != hh * 16 || dw * 9 != dh * 16;
 }
 
 // Orden de arranque del SDK: nninitStartup (monta el heap) antes de los constructores, luego nnMain.
@@ -153,11 +156,11 @@ int nier_run(const RunConfig& cfg) {
     std::string err;
     if (!init_imports(cfg.nnsdk, err)) die(err);
     if (!load_nso(cfg.exefs + "/main", g_main, err)) die(err);
-    configure_game_window(g_main, cfg.window_width, cfg.window_height);
+    [[maybe_unused]] const bool adaptive_gui = configure_game_window(g_main, cfg.window_width, cfg.window_height);
 #ifdef MHRISE_LUA_DEBUG
     if (const char* priv = getenv("NIER_INTERNO")) {
         const auto scripts = std::filesystem::path(priv) / "reframework" / "autorun";
-        run_tdb_autorun(g_main, scripts);
+        run_tdb_autorun(g_main, scripts, adaptive_gui);
     }
 #endif
     bool have_sdk = load_nso(cfg.exefs + "/sdk", g_sdk, err);

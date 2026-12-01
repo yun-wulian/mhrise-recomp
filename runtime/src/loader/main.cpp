@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "%s\n", error.c_str());
             return 1;
         }
-        return run_tdb_autorun(module, argv[3]) ? 0 : 1;
+        return run_tdb_autorun(module, argv[3], false) ? 0 : 1;
     }
 #endif
     cfg.list_stubs = argc > 2 && strcmp(argv[2], "--stubs") == 0;

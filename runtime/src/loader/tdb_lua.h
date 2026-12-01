@@ -4,7 +4,7 @@
 #include <vector>
 struct Module;
 bool run_tdb_autorun(const Module &main,
-                     const std::filesystem::path &directory);
+                     const std::filesystem::path &directory, bool adaptive_gui);
 size_t prepare_player_probe(const Module &main,
                             const std::filesystem::path &directory);
 void poll_player_request();
