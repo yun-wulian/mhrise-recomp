@@ -25,6 +25,20 @@ assert(sdk.call_native_func(app, math_type, "MissingMethod") == nil)
 local boxed = sdk.create_int32(41)
 assert(boxed:get_type_definition():get_full_name() == "System.Int32")
 assert(maximum:call(nil, boxed, 9) == 41)
+do
+    local reward = sdk.create_uint32(0)
+    reward:set_field("mValue", 100 * 10.300000190734863)
+    assert(reward:get_field("mValue") == 1030)
+    local points = reward:get_type_definition():get_field("mValue")
+    points:set_data(reward, 14.5)
+    assert(points:get_data(reward) == 15)
+    boxed:set_field("mValue", -2.5)
+    assert(boxed:get_field("mValue") == -3)
+    for _, invalid in ipairs({-0.5, 4294967295.5, math.huge, 0/0}) do
+        assert(not pcall(points.set_data, points, reward, invalid))
+        assert(points:get_data(reward) == 15)
+    end
+end
 assert(boxed:get_reference_count() > 0)
 local retained = sdk.create_int32(9)
 local count = retained:get_reference_count()
@@ -87,6 +101,16 @@ local function assert_enum(enum)
 end
 assert_enum(weapon)
 local arr=sdk.create_managed_array("System.Int32",3)
+assert(#arr == 3 and #sdk.create_managed_array("System.Int32", 0) == 0)
+assert(not pcall(function() return #zero end))
+local compare = assert(str:get_method("Compare(System.String,System.String,System.Boolean)"))
+for _, v in ipairs({0, 1}) do
+    local result = compare:call(nil, "a", "A", v)
+    assert((result == 0) == (v == 1) and result == compare:call(nil, "a", "A", v == 1))
+end
+for _, v in ipairs({-1, 2, "0", 1.5}) do
+    assert(not pcall(compare.call, compare, nil, "a", "A", v))
+end
 arr[1]=42
 assert(sdk.call_native_func(arr, sdk.find_type_definition("System.Array"), "GetValue(System.Int32)", 1) == 42)
 assert(arr:get_element(1)==42 and arr:get_elements()[2]==42)

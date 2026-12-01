@@ -245,6 +245,17 @@ void write_scalar(lua_State *L, int arg, ValueKind kind,
     throw std::runtime_error("Expected a compatible managed value");
   }
 }
+void write_field_scalar(lua_State *L, int arg, ValueKind kind,
+                        std::span<uint8_t> bytes) {
+  // REFramework's field setter converts Lua floats to integral fields with llround.
+  if (kind >= ValueKind::I8 && kind <= ValueKind::U64 &&
+      lua_type(L, arg) == LUA_TNUMBER && !lua_isinteger(L, arg)) {
+    arg = lua_absindex(L, arg);
+    lua_pushnumber(L, std::round(lua_tonumber(L, arg)));
+    lua_replace(L, arg);
+  }
+  write_scalar(L, arg, kind, bytes);
+}
 void read_scalar(lua_State *L, ValueKind kind, Bytes bytes) {
   switch (kind) {
   case ValueKind::Mat4: {
@@ -502,6 +513,16 @@ uintptr_t method_argument(lua_State *L, ReadFrame &f, int index,
     return materialize ? managed_string(L, f, index) : 0;
   if (kind == ValueKind::Reference || kind == ValueKind::String)
     throw std::runtime_error("Expected a managed object or nil");
+  if (kind == ValueKind::Bool && lua_isinteger(L, index)) {
+    auto value = lua_tointeger(L, index);
+    if (value != 0 && value != 1)
+      throw std::runtime_error("Boolean argument requires true, false, 0 or 1");
+    if (!materialize) return 0;
+    lua_pushboolean(L, value == 1);
+    auto boxed = box_scalar(L, f, -1, expected);
+    lua_pop(L, 1);
+    return boxed;
+  }
   if (materialize)
     return box_scalar(L, f, index, expected);
   alignas(16) uint8_t scratch[16 * sizeof(float)]{};
@@ -718,7 +739,7 @@ int get_field(lua_State *L, ReadFrame &f, Object obj, std::string_view name,
       if (kind == ValueKind::Struct)
         struct_field(L, f, field.type, bytes, write_arg);
       else
-        write_scalar(L, write_arg, kind, bytes);
+        write_field_scalar(L, write_arg, kind, bytes);
       return 0;
     }
     if (kind == ValueKind::Reference || kind == ValueKind::String)
@@ -1213,7 +1234,7 @@ int access_value_field(lua_State *L, Tdb &t, uint32_t id, std::span<uint8_t> byt
   auto data = bytes.subspan(field.offset);
   auto kind = value_kind(t, field.type);
   if (write) {
-    write_scalar(L, 4, kind, data);
+    write_field_scalar(L, 4, kind, data);
     return 0;
   }
   read_scalar(L, kind, data);
@@ -1459,6 +1480,20 @@ void open_live_read(lua_State *L, ReadFrame &f) {
   lua_pushlightuserdata(L,&f);
   lua_pushcclosure(L,managed_pairs,1);
   lua_setfield(L,-2,"__pairs");
+  lua_pushlightuserdata(L, &f);
+  lua_pushcclosure(L, [](lua_State *s) {
+    try {
+      auto &f = frame(s);
+      auto o = object(s, 1);
+      if (!isa(f.db, o.type, f.db.find("System.Array")))
+        return luaL_error(s, "Length requires a managed array");
+      return array_access(s, f, o, "get_Length", 2);
+    } catch (const std::exception &e) {
+      lua_pushstring(s, e.what());
+    }
+    return lua_error(s);
+  }, 1);
+  lua_setfield(L, -2, "__len");
   lua_pushlightuserdata(L, &f);
   lua_pushcclosure(
       L,
