@@ -1146,8 +1146,8 @@ private:
     bool patch_image(Texture& t, const std::vector<Texture::TexelWrite>& writes);
     bool copy_texel_box(Texture& t, const Texture::TexelWrite& w);
     bool apply_mapping_changes(Texture& t);
-    void barrier();
-    void full_barrier();
+    void barrier(bool fragments_only = false);
+    void full_barrier(bool fragments_only = false);
     void nvn_barrier(int bits);
     // full_area: renderArea entero aunque la mirada adelante diga otra cosa (borrados dentro del pase).
     bool ensure_render_pass(bool full_area = false, const cmd::SetRenderTargets* planned = nullptr);
@@ -1768,6 +1768,12 @@ private:
     // Perfil del tiler (por 300 frames).
     uint64_t prof_clear_loads_ = 0, prof_clear_flushes_ = 0, prof_store_none_ = 0, prof_area_cut_ = 0;
     uint64_t prof_barriers_deferred_ = 0, prof_barrier_splits_ = 0, prof_rt_kept_ = 0;
+    uint64_t prof_barrier_bits_[256] = {};  // perfil: barreras de NVN por sus bits
+    uint64_t prof_barriers_no_order_ = 0;   // perfil: barreras de NVN sin bits de orden (saltadas con barrier_bits)
+    bool skip_unordered_barriers_ = false;  // <datos>/barrier_bits
+    bool pending_fragments_only_ = false;   // la barrera aplazada solo ordena fragmentos
+    bool fragments_barrier_open_ = false;   // hubo una solo de fragmentos después de la última completa
+    uint64_t prof_barriers_fragments_ = 0;  // perfil: barreras que solo ordenaron fragmentos (barrier_bits)
     uint64_t prof_split_storage_ = 0, prof_split_sample_ = 0;  // perfil: por qué se cortó (escribe storage, lee un adjunto)
     // Perfil de cortes (con registro): por qué se cerró cada pase y qué tiene que ver con él el siguiente. Lo dice quien
     // cierra el pase por su cuenta (split_why_: espejo, textura, barrera, unión de overlays…); si nadie lo dijo, el comando
@@ -3806,6 +3812,13 @@ void Executor::read_flags() {
     // flushes its caches for it (on Turnip, a wait for idle each). About half of the ~250 a frame in MH Rise are those.
     // Off by default (Settings → Performance → Skip empty GPU barriers: <datos>/tight_barriers).
     skip_redundant_barriers_ = pass_end_is_barrier_ || NVN_FLAG("tight_barriers");
+    // NVN's barrier takes bits: 0x1-0x8 order work (primitives, fragments, fragments of the same tile, indirect data),
+    // 0x10-0x80 only invalidate the GPU's caches (textures, shader code, texture descriptors, ZCull). With
+    // <datos>/barrier_bits (off by default) they count: one that orders nothing is dropped (the caches it names don't
+    // exist here as such; our uploads and descriptor writes bring their own barriers), and one that only orders
+    // fragments (0x2/0x4, without 0x1 or 0x8) waits for the fragment stages and not for everything. On Turnip that's
+    // the difference between a cache flush and a wait for idle. In a hunt that's over half of the ~200 a frame.
+    skip_unordered_barriers_ = NVN_FLAG("barrier_bits");
     recycle_overlays_ = !NVN_FLAG("no_overlay_gaps");
     patch_overlays_ = !NVN_FLAG("no_patch_overlays");
     keep_gpu_overlays_ = !NVN_FLAG("no_keep_overlays");
@@ -5763,11 +5776,11 @@ void Executor::end_render_pass() {
     if (crumbs_passes_) crumb_end();
     if (pending_barrier_) {  // la barrera de NVN aplazada (nvn_barrier)
         pending_barrier_ = false;
-        full_barrier();
+        full_barrier(pending_fragments_only_);
     }
 }
 
-void Executor::full_barrier() {
+void Executor::full_barrier(bool fragments_only) {
     storage_since_barrier_ = false;
     // Perfil y tight_barriers (ver gpu_work_): sin nada grabado desde la última, o (_pase) desde el final de un pase.
     prof_full_barriers_++;
@@ -5779,20 +5792,34 @@ void Executor::full_barrier() {
         gpu_work_ = work_after_pass_ = false;
         return;
     }
-    gpu_work_ = work_after_pass_ = false;
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    if (fragments_only) {
+        // Solo lo de fragmentos: lo de antes sigue sin ordenar con vértices, compute o copias. Por eso gpu_work_ se
+        // queda como está: una barrera completa justo detrás no cuenta como vacía para tight_barriers.
+        prof_barriers_fragments_++;
+        fragments_barrier_open_ = true;
+        constexpr VkPipelineStageFlags kFragments =
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        vkCmdPipelineBarrier(cmd_, kFragments, kFragments, 0, 1, &b, 0, nullptr, 0, nullptr);
+        return;
+    }
+    gpu_work_ = work_after_pass_ = false;
+    fragments_barrier_open_ = false;
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0,
                          nullptr, 0, nullptr);
 }
 
-void Executor::barrier() {
-    pending_barrier_ = false;  // esta la cubre
+void Executor::barrier(bool fragments_only) {
+    // La aplazada va en esta: solo de fragmentos si las dos lo son
+    if (pending_barrier_) fragments_only = fragments_only && pending_fragments_only_;
+    pending_barrier_ = false;
     if (!split_why_) split_why_ = "barrera";
     end_render_pass();
     targets_changed_ = true;
-    full_barrier();
+    full_barrier(fragments_only);
 }
 
 // Barrera de NVN. Todo lo de antes del pase abierto ya va ordenado con él por su dependencia externa: dentro del pase
@@ -5800,6 +5827,15 @@ void Executor::barrier() {
 // lo que venga puede leerlos: se corta como siempre. Si no, se aplaza al final del pase (end_render_pass); draw() lo
 // corta antes si un draw muestrea un adjunto del pase o escribe storage.
 void Executor::nvn_barrier(int bits) {
+    prof_barrier_bits_[bits & 0xff]++;
+    if (!(bits & 0xf)) {
+        prof_barriers_no_order_++;
+        if (skip_unordered_barriers_) {
+            if (frame_ == trace_frame_) NVN_LOG("F barrera 0x%x sin orden: saltada\n", bits);
+            return;
+        }
+    }
+    const bool fragments_only = skip_unordered_barriers_ && !(bits & 0x9);
     const bool lazy = opt_.barrera_perezosa && in_render_pass_ && !targets_changed_ && !storage_since_barrier_;
     if (frame_ == trace_frame_) NVN_LOG("F barrera 0x%x%s\n", bits, lazy ? " aplazada" : "");
     if (!lazy) {
@@ -5808,9 +5844,10 @@ void Executor::nvn_barrier(int bits) {
             split_why_ = !opt_.barrera_perezosa ? "barrera (no_lazy_barrier)"
                          : targets_changed_         ? "barrera con targets nuevos"
                                                 : "barrera tras escribir storage en el pase";
-        barrier();
+        barrier(fragments_only);
         return;
     }
+    pending_fragments_only_ = pending_barrier_ ? pending_fragments_only_ && fragments_only : fragments_only;
     pending_barrier_ = true;
     prof_barriers_deferred_++;
 }
@@ -7398,6 +7435,14 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             v = vertex_variant(*const_cast<ProgramStage*>(st_.stages[s]), input_types);
             if (!v.module) return VK_NULL_HANDLE;
         }
+        // The evaluation shader in its domain: Eden would make it isolines, and the game's terrain is quads. Lines
+        // drew the wrong thing everywhere, and ARM's G57 driver aborted the game compiling it.
+        if (s == static_cast<int>(Stage::TessEval) && st_.stages[static_cast<int>(Stage::TessControl)] && NVN_FLAG("tess_accurate") && !NVN_FLAG("no_tess")) {
+            if (const int domain = tess_domain(*st_.stages[static_cast<int>(Stage::TessControl)])) {
+                v = geometry_variant(*const_cast<ProgramStage*>(st_.stages[s]), ~0ull, domain);
+                if (!v.module) return pipelines_[h] = VK_NULL_HANDLE;
+            }
+        }
         if (s == static_cast<int>(Stage::Geometry) && vs) {
             // Topología de entrada según la primitiva de NVN (orden de OpenGL).
             int topology = d.primitive == 0                       ? 0
@@ -7943,6 +7988,18 @@ void Executor::draw(const cmd::Draw& in) {
             if (logged++ < 4)
                 NVN_LOG("draw con teselación sin dibujar: control %d, evaluación %d, primitiva %d, feature %d\n", tcs, tes,
                         d.primitive, context.tessellation);
+            skip_draw(0);  // (tess)
+            return;
+        }
+        // Settings → Effects → Tessellation (the terrain's): Fast by default, isolines as the port first did, except on the
+        // ARM drivers whose compiler aborts the game on those (there, Off); Accurate, in its domain; Off, not drawn
+        static const int tess_mode = [] {
+            const bool arm_old = vk()->props.vendorID == 0x13B5 && !vk()->draw_indexed_indirect_count;
+            const int mode = NVN_FLAG("no_tess") ? 2 : NVN_FLAG("tess_accurate") ? 0 : arm_old ? 2 : 1;
+            NVN_LOG("tessellation: %s\n", mode == 0 ? "accurate" : mode == 1 ? "fast (isolines)" : "off (not drawn)");
+            return mode;
+        }();
+        if (tess_mode == 2) {
             skip_draw(0);  // (tess)
             return;
         }
@@ -11229,6 +11286,9 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             if (b.tex) fprintf(loading_log_, "  compute_source binding=%u kind=%u write=%u serial=%llu\n",
                                b.r->binding,unsigned(b.r->kind),unsigned(b.r->is_written),(unsigned long long)b.tex->serial);
     }
+    // Un compute tras una barrera que solo ordenó fragmentos: lo dibujado antes puede no haber acabado todavía. No
+    // sabemos si el juego cuenta con eso para un compute; por si acaso, la completa.
+    if (fragments_barrier_open_) full_barrier();
     if (gpu_groups)
         vkCmdDispatchIndirect(cmd_, gpu_groups, gpu_groups_offset);
     else
@@ -12485,6 +12545,24 @@ void Executor::profile_frame() {
                 prof_barriers_redundant_ / double(period), prof_barriers_after_pass_ / double(period),
                 prof_barriers_skipped_ / double(period), pass_end_is_barrier_ ? " y _pase" : "");
         prof_full_barriers_ = prof_barriers_redundant_ = prof_barriers_after_pass_ = prof_barriers_skipped_ = 0;
+        {
+            // Las de NVN por sus bits, las más frecuentes primero
+            std::vector<std::pair<uint64_t, int>> by_bits;
+            for (int k = 0; k < 256; ++k)
+                if (prof_barrier_bits_[k]) by_bits.emplace_back(prof_barrier_bits_[k], k);
+            std::sort(by_bits.rbegin(), by_bits.rend());
+            std::string kinds;
+            for (size_t k = 0; k < by_bits.size() && k < 8; ++k) {
+                char b[48];
+                snprintf(b, sizeof b, " 0x%x %.1f;", by_bits[k].second, by_bits[k].first / double(period));
+                kinds += b;
+            }
+            NVN_LOG("perfil barreras de NVN (por frame, por bits):%s %.1f sin bits de orden%s; %.1f solo de fragmentos\n",
+                    kinds.c_str(), prof_barriers_no_order_ / double(period),
+                    skip_unordered_barriers_ ? " (saltadas, barrier_bits)" : "", prof_barriers_fragments_ / double(period));
+            std::fill(std::begin(prof_barrier_bits_), std::end(prof_barrier_bits_), 0);
+            prof_barriers_no_order_ = prof_barriers_fragments_ = 0;
+        }
         NVN_LOG("perfil merged_passes (por frame): %.1f pases con adjuntos de más, %.1f cambios de targets sin cortar%s\n",
                 prof_passes_merged_ / double(period), prof_rt_merged_ / double(period), merge_passes_ ? "" : " (apagado)");
         prof_passes_merged_ = prof_rt_merged_ = 0;

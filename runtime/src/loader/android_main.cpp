@@ -764,7 +764,12 @@ void on_cmd(android_app* app, int32_t cmd) {
         if (ALooper_pollOnce(-1, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
             source->process(app, source);
     }
-    exit(0);
+    // Android closed the activity (left in the background, or recreated it). Not exit(): that runs the static
+    // destructors under the game's threads, which then abort on destroyed mutexes and the log shows a crash.
+    fprintf(stdout, "[android] activity closed by Android: the game ends here\n");
+    fflush(stdout);
+    if (g_crash_log_drain) g_crash_log_drain();
+    _exit(0);
 }
 
 }  // namespace
@@ -1045,6 +1050,13 @@ void android_main(android_app* app) {
     } else {
         __android_log_print(ANDROID_LOG_ERROR, "NieR", "no puedo escribir %s: ¿falta el permiso de archivos?",
                             log.c_str());
+    }
+    // Why the last run ended, as Android recorded it (GameActivity writes it before the game starts)
+    if (FILE* f = fopen((g_data + "/last_exit.txt").c_str(), "r")) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) printf("[android] %s", line);
+        fclose(f);
+        unlink((g_data + "/last_exit.txt").c_str());
     }
     g_cfg.exefs = rutas::get().exefs;
     g_cfg.nnsdk = "libnnsdk.so";

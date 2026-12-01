@@ -67,7 +67,7 @@ thread_local bool t_cache_only = false, t_cache_missed = false;
 
 // Cambia si cambia lo que entra en la clave de la caché (translation_key) o cómo se usa lo traducido.
 // 2: Options::optimize_stages (spirv-opt).
-// 3: butterflies by 1..3 in pixel shaders become quad swaps (tools/patches/eden-quad-butterfly.patch).
+// 3: butterflies by 1..3 in pixel shaders become quad swaps (runtime/eden: EmitShuffleButterfly).
 // 4: Options::warp_barriers.
 // 5: those quad swaps also where the other subgroup operations are off (ARM's driver).
 constexpr uint32_t kKeyVersion = 5;
@@ -283,7 +283,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(o.subgroup_operations);
     h.u32(o.broken_subgroup_shuffle);
     h.u32(o.broken_unreachable);
-    if (o.broken_pack_half) h.u32(0x48414C46);  // (only where it's on: other GPUs keep their keys)
+    if (o.broken_pack_half) h.u32(0x48414C34);  // (only where it's on; 3: F2F.F16.F32 through it too; 4: the point size)
     if (o.demote_reorder) h.u32(0x44454D4F);  // (only where it's on: other GPUs keep their keys)
     if (o.warp_barriers) h.u32(0x57415250);  // (only where it's on: other GPUs keep their keys)
     if (!o.multi_viewport) h.u32(0x4D56);  // (solo sin multiViewport: las claves de siempre no cambian)
@@ -425,10 +425,15 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         options.broken_unreachable = (c->props.vendorID == 0x5143 && !NVN_FLAG("no_return_qualcomm")) ||
                                      (c->props.vendorID == 0x13B5 && !NVN_FLAG("no_return_mali"));
         // ARM's older drivers (no draw-indirect-count, as for short subgroups): packHalf2x16 in vertex stages from integer
-        // operations. A Mali-G68's (Vulkan 1.1.177) aborted the game compiling it; the G615's newer driver compiles it fine
+        // operations, and plain f32-to-f16 conversions through them. A Mali-G68's and a G57's (Vulkan 1.1.177) aborted
+        // the game compiling either; the G615's newer driver compiles it fine
         // and keeps its single instruction. <data>/pack_half_fix forces it on any Mali, <data>/no_pack_half_fix turns it off.
         options.broken_pack_half = c->props.vendorID == 0x13B5 && !NVN_FLAG("no_pack_half_fix") &&
                                    (NVN_FLAG("pack_half_fix") || !c->draw_indexed_indirect_count);
+        static bool pack_half_logged = false;
+        if (c->props.vendorID == 0x13B5 && !pack_half_logged && (pack_half_logged = true))
+            NVN_LOG("Mali f16 fix (packHalf2x16 and f32-to-f16 in vertex stages as integer operations): %s\n",
+                    options.broken_pack_half ? "on" : "off");
         // Samsung's Xclipse (vendor 0x144D, AMD RDNA inside) and AMD (0x1002): discards moved to the end, as Eden does
         // for them. <data>/no_demote_reorder at translation: as before; <data>/demote_reorder forces it on any GPU.
         options.demote_reorder = NVN_FLAG("demote_reorder") ||
@@ -525,6 +530,11 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         if (ok && final_key) {
             nvn::spirv_cache::global().insert(*final_key, out.shader);
             out.cache_key = *final_key;
+            // On the Mali drivers whose compiler aborts the game on some vertex stages, a new one is on disk before
+            // its pipeline is built (the writer thread would lose it to the abort): spirv.bin then has the culprit.
+            if (options.broken_pack_half && out.shader.stage != nvnshader::Stage::Fragment &&
+                out.shader.stage != nvnshader::Stage::Compute)
+                nvn::spirv_cache::global().wait_idle();
         }
         if (ok) note_spirv_opt(print, out.shader);
     }
@@ -956,6 +966,34 @@ nvn::ProgramStage::Variant nvn::geometry_variant(ProgramStage& stage, uint64_t p
         v.cache_key = variant.cache_key;
     }
     return stage.variants[key] = v;
+}
+
+int nvn::tess_domain(const ProgramStage& control) {
+    // The highest outer and inner level the SPIR-V stores to: quads write four and two, triangles three and one,
+    // isolines two and none (the levels are arrays indexed by constants: OpAccessChain, then OpStore)
+    const std::vector<uint32_t>& w = control.shader.spirv;
+    if (w.size() < 5) return 0;
+    std::unordered_map<uint32_t, uint32_t> level, constant;  // variable -> 0 outer, 1 inner; id -> value
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> chain;  // pointer -> (outer/inner, index)
+    int outer = -1, inner = -1;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > w.size()) return 0;
+        if (op == 71 && n == 4 && w[i + 2] == 11 && (w[i + 3] == 11 || w[i + 3] == 12))  // OpDecorate BuiltIn TessLevel*
+            level[w[i + 1]] = w[i + 3] - 11;
+        else if (op == 43 && n == 4) constant[w[i + 2]] = w[i + 3];  // OpConstant
+        else if (op == 65 && n == 5 && level.count(w[i + 3]) && constant.count(w[i + 4]))  // OpAccessChain
+            chain[w[i + 2]] = {level[w[i + 3]], constant[w[i + 4]]};
+        else if (op == 62 && n >= 3 && chain.count(w[i + 1])) {  // OpStore
+            auto [which, index] = chain[w[i + 1]];
+            int& top = which ? inner : outer;
+            top = std::max(top, static_cast<int>(index));
+        }
+        i += n;
+    }
+    if (outer >= 3 || inner >= 1) return 3;
+    if (outer == 2 || inner == 0) return 2;
+    return outer >= 0 ? 1 : 0;
 }
 
 nvn::ProgramStage::Variant nvn::vertex_variant(ProgramStage& stage, uint64_t input_types) {

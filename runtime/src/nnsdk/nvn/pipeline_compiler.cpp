@@ -2,14 +2,135 @@
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/formats.h"
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <string>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <unordered_set>
 
 namespace nvn {
 using nvnshader::Stage;
 
-static VertexFetch fetch_type(uint8_t format) {
-    const FormatInfo* info = format_info(format);
-    return info ? info->fetch : VertexFetch::Float;
+namespace {
+
+// Pipelines that crash the driver. Some drivers kill the whole game inside vkCreateGraphicsPipelines: ARM's older ones
+// (a Dimensity 720's Mali-G57) abort on some vertex shaders ("LLVM ERROR: Cannot select" in __start__position_shader)
+// whose SPIR-V has nothing unusual, Qualcomm's segfaulted on a pipeline worker (an Adreno 732). There's nothing to catch
+// and nothing to fix from here. So each build marks its pipeline (the key's hash: the same content gives the same one
+// in every run) in a small file mapped in memory, a page the kernel keeps when the process dies, and clears it after;
+// a mark still there at the next start was a build the driver died in, and that pipeline goes to the skip list
+// (<data>/pipeline_skip.txt): it isn't built again and its draws are left out. So is every other pipeline with
+// the same vertex shader reading the same formats: ARM's driver compiles a position-only copy of the vertex shader
+// from just those two, and on the G57 the same one died again under another pass and pixel shader. One crash per such
+// vertex shader, then the game goes on without that object. <data>/no_pipeline_skip ignores the list.
+constexpr int kGuardSlots = 64;
+// After the slots, for each build in progress: its vertex half (vertex_id) and what it reads from its vertex buffers
+constexpr int kGuardNote = 192;
+struct GuardNote {
+    uint64_t vertex;
+    char text[kGuardNote - 8];
+};
+// The list's first line. Bumped when a translator change can fix what crashed (2: the point size on ARM's driver; 3:
+// tessellation in its domain), so an older list is dropped and those pipelines are tried again, with the crash the
+// last run left marked (it was the older translation too).
+constexpr const char* kSkipHeader = "pipeline_skip 3";
+struct Guard {
+    std::atomic<uint64_t>* slots = nullptr;  // in the mapped file: the pipeline of each build in progress
+    char* notes = nullptr;
+    std::unordered_set<uint64_t> skip;
+    std::mutex skip_mutex;
+};
+
+Guard* guard() {
+    static Guard* g = [] {
+        auto* g = new Guard;
+        VkContext* c = vk();
+        const char* home = getenv("NIER_INTERNO");
+        if (!c || !home) return g;
+        // The list in the data folder, where it's easy to find and outlives a reinstall. The guard's own file stays in
+        // the app's files: it's mapped and has to outlive the process dying, which a FUSE-backed folder can't promise.
+        const char* data = getenv("NIER_DATA");
+        const std::string list = std::string(data ? data : home) + "/pipeline_skip.txt";
+        if (data) {  // (it was in the app's files before)
+            const std::string old = std::string(home) + "/pipeline_skip.txt";
+            if (access(old.c_str(), F_OK) == 0 && access(list.c_str(), F_OK) != 0 && rename(old.c_str(), list.c_str()) != 0) {
+                // (another filesystem: copied)
+                FILE* from = fopen(old.c_str(), "r");
+                FILE* to = from ? fopen(list.c_str(), "w") : nullptr;
+                if (to) {
+                    char line[64];
+                    while (fgets(line, sizeof line, from)) fputs(line, to);
+                    fclose(to);
+                    unlink(old.c_str());
+                }
+                if (from) fclose(from);
+            }
+        }
+        bool older = false;
+        {
+            char first[64] = "";
+            if (FILE* f = fopen(list.c_str(), "r")) {
+                if (!fgets(first, sizeof first, f)) first[0] = 0;
+                fclose(f);
+            }
+            first[strcspn(first, "\r\n")] = 0;
+            older = first[0] && strcmp(first, kSkipHeader) != 0;
+            if (strcmp(first, kSkipHeader) != 0)
+                if (FILE* f = fopen(list.c_str(), "w")) {
+                    if (first[0]) NVN_LOG("pipelines: the skip list was from an older translator: dropped, they're tried again\n");
+                    fprintf(f, "%s\n", kSkipHeader);
+                    fclose(f);
+                }
+        }
+        // What the last run died building, before anything is marked again
+        int fd = open((std::string(home) + "/pipeline_guard.bin").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        constexpr size_t size = kGuardSlots * (sizeof(uint64_t) + kGuardNote);
+        if (fd >= 0 && ftruncate(fd, size) == 0) {
+            void* m = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m != MAP_FAILED) {
+                g->slots = static_cast<std::atomic<uint64_t>*>(m);
+                g->notes = static_cast<char*>(m) + kGuardSlots * sizeof(uint64_t);
+                if (FILE* f = fopen(list.c_str(), "a")) {
+                    for (int i = 0; i < kGuardSlots; i++)
+                        if (uint64_t id = g->slots[i].exchange(0); id && !older) {
+                            auto* note = reinterpret_cast<GuardNote*>(g->notes + i * kGuardNote);
+                            note->text[sizeof note->text - 1] = 0;
+                            fprintf(f, "%016llx\n", static_cast<unsigned long long>(id));
+                            if (note->vertex) fprintf(f, "%016llx\n", static_cast<unsigned long long>(note->vertex));
+                            NVN_LOG("pipelines: the driver died building pipeline %016llx last time (%s): skipped from now on, "
+                                    "with every pipeline of its vertex shader and formats (%016llx)\n",
+                                    static_cast<unsigned long long>(id), note->text[0] ? note->text : "no vertex input",
+                                    static_cast<unsigned long long>(note->vertex));
+                        }
+                    fclose(f);
+                }
+            }
+        }
+        if (fd >= 0) close(fd);
+        if (!NVN_FLAG("no_pipeline_skip"))
+            if (FILE* f = fopen(list.c_str(), "r")) {
+                char line[64];
+                while (fgets(line, sizeof line, f))
+                    if (unsigned long long id; sscanf(line, "%llx", &id) == 1 && strncmp(line, "pipeline_skip", 13) != 0)
+                        g->skip.insert(id);
+                fclose(f);
+            }
+        if (!g->skip.empty())
+            NVN_LOG("pipelines: %zu that crashed this driver are skipped (%s; delete it to try them again)\n",
+                    g->skip.size(), list.c_str());
+        return g;
+    }();
+    return g;
 }
+
+}  // namespace
+
+static uint8_t fetch_type(uint8_t format) { return vertex_input(format).fetch; }
 
 uint64_t vertex_input_types(const PipelineKey& key, uint64_t inputs) {
     uint64_t types = 0;
@@ -20,9 +141,12 @@ uint64_t vertex_input_types(const PipelineKey& key, uint64_t inputs) {
 
 void normalize_vertex_input(PipelineKey& key) {
     // Keep the fetch type in the shader ABI even when Vulkan takes the buffer layout per draw.
+    // (a format read wider than it is keeps its own: w is fixed in the shader)
     constexpr uint8_t representative[]{0, 0x04, 0x03, 0x56, 0x55};
-    for (auto& a : key.attribs)
-        a = {representative[a.format ? unsigned(fetch_type(a.format)) : 0], 0, 0};
+    for (auto& a : key.attribs) {
+        const uint8_t fetch = a.format ? fetch_type(a.format) : 0;
+        a = {fetch & kFetchWIsOne ? a.format : representative[fetch], 0, 0};
+    }
     memset(key.strides, 0, sizeof key.strides);
     memset(key.divisors, 0, sizeof key.divisors);
 }
@@ -152,7 +276,45 @@ VkResult make_graphics_pipeline(const PipelineKey& key, const VkShaderModule* mo
     pi.renderPass = rp;
     // VK_INCOMPLETE con la pipeline hecha: fuera de la especificación, pero así contestan los drivers de las Adreno 5xx y
     // algunas Mali (lo mismo hace Eden): vale.
+    Guard* g = guard();
+    uint64_t id = 0xcbf29ce484222325ull;  // (FNV-1a of the key: zero-filled, padding included, as it's saved)
+    for (size_t i = 0; i < sizeof key; i++) id = (id ^ reinterpret_cast<const uint8_t*>(&key)[i]) * 0x100000001b3ull;
+    id |= 1;
+    // The vertex half: the vertex shader and the format at each location it reads (not offsets or strides)
+    uint64_t vertex = 0;
+    if (const uint64_t vs = key.stages[static_cast<int>(Stage::Vertex)]) {
+        vertex = (0x6a09e667f3bcc909ull ^ vs) * 0x100000001b3ull;
+        for (uint32_t k = 0; k < 16; k++)
+            if (vs_inputs >> k & 1) vertex = (vertex ^ (k << 8 | key.attribs[k].format)) * 0x100000001b3ull;
+        vertex |= 1;
+    }
+    if (!g->skip.empty()) {
+        std::lock_guard lock(g->skip_mutex);
+        // (their draws are skipped like any failed pipeline's)
+        if (g->skip.count(id) || (vertex && g->skip.count(vertex))) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    int slot = -1;
+    if (g->slots)
+        for (int i = 0; i < kGuardSlots && slot < 0; i++) {
+            uint64_t free = 0;
+            if (g->slots[i].compare_exchange_strong(free, id)) slot = i;
+        }
+    if (slot >= 0) {
+        // Its vertex input, for the log of the next run if the driver dies in here (formats, offset, stream stride)
+        auto* note = reinterpret_cast<GuardNote*>(g->notes + slot * kGuardNote);
+        constexpr int room = sizeof note->text;
+        int n = 0;
+        note->vertex = vertex;
+        note->text[0] = 0;
+        for (uint32_t k = 0; k < 16 && n < room - 40; k++) {
+            if (!(vs_inputs >> k & 1)) continue;
+            const FormatInfo* f = format_info(key.attribs[k].format);
+            n += snprintf(note->text + n, room - n, "%s%u %s+%u/%u", n ? ", " : "", k, f ? f->name : "?",
+                          unsigned(key.attribs[k].offset), unsigned(key.strides[k]));
+        }
+    }
     const VkResult r = create(vk()->device, cache, 1, &pi, nullptr, &p);
+    if (slot >= 0) g->slots[slot].store(0, std::memory_order_release);
     return r == VK_INCOMPLETE && p ? VK_SUCCESS : r;
 }
 
