@@ -224,26 +224,42 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     auto green = red;
     green.color[0] = 0;
     green.color[1] = 0x3f800000;
-    // A preview and the main view produce distinct GPU-only images at the same queue fence.
-    // Reading the second physical alias must publish both images before the guest sees completion.
-    int preview_handle, batch_sync;
+    // Reading any physical alias in a queue-fence batch must publish every image in it.
+    int preview_handle, third_handle, batch_sync;
     auto preview_desc = desc;
     preview_desc.offset = 8 * tile;
     TestMapping preview_page{&phys, 8 * tile, 8 * tile, tile, raw};
     if (!nvnMemoryPoolMapVirtual(&virt, 1, &preview_page) || !nvnTextureInitialize(&preview_handle, &preview_desc)) return false;
     auto preview_clear = red;
     preview_clear.texture = g_textures.get(&preview_handle);
-    CommandList pair;
-    pair.commands = {green, preview_clear};
-    if (!executor.run({&pair}, {})) return false;
-    const auto batch_ticket = g_submit_queue.submit({}, &batch_sync);
-    g_submit_queue.drain();
-    if (executor.deferred_copies_.size() != 2 || !executor.before_guest_access(heap + 8 * tile, 4) ||
-        !wait_submit(batch_ticket, UINT64_MAX) || !executor.retire_fence_copy(true)) return false;
-    for (size_t i = 0; i < tile; i += 4) {
-        if (memcmp(bytes + tile + i, "\0\xff\0\xff", 4) ||
-            memcmp(bytes + 8 * tile + i, "\xff\0\0\xff", 4)) return false;
-    }
+    CommandList batch;
+    const auto read_batch = [&](size_t images, size_t physical_tile) {
+        if (!executor.run({&batch}, {})) return false;
+        const auto ticket = g_submit_queue.submit({}, &batch_sync);
+        g_submit_queue.drain();
+        return executor.deferred_copies_.size() == images && executor.before_guest_access(heap + physical_tile * tile, 4) &&
+               wait_submit(ticket, UINT64_MAX) && executor.retire_fence_copy(true);
+    };
+    const auto tile_is = [&](size_t index, const char* rgba) {
+        for (size_t i = 0; i < tile; i += 4)
+            if (memcmp(bytes + index * tile + i, rgba, 4)) return false;
+        return true;
+    };
+    batch.commands = {green, preview_clear};
+    if (!read_batch(2, 8) || !tile_is(1, "\0\xff\0\xff") || !tile_is(8, "\xff\0\0\xff")) return false;
+
+    preview_desc.offset = 9 * tile;
+    TestMapping third_page{&phys, 9 * tile, 9 * tile, tile, raw};
+    if (!nvnMemoryPoolMapVirtual(&virt, 1, &third_page) || !nvnTextureInitialize(&third_handle, &preview_desc)) return false;
+    auto third_clear = red;
+    third_clear.texture = g_textures.get(&third_handle);
+    third_clear.color[0] = 0;
+    third_clear.color[2] = 0x3f800000;
+    std::copy_n(green.color, 4, preview_clear.color);
+    batch.commands = {red, preview_clear, third_clear};
+    if (!read_batch(3, 9) || !tile_is(1, "\xff\0\0\xff") || !tile_is(8, "\0\xff\0\xff") ||
+        !tile_is(9, "\0\0\xff\xff")) return false;
+    nvnTextureFinalize(&third_handle);
     nvnTextureFinalize(&preview_handle);
     if (!executor.run({&write}, {}) || !cpu_fence()) return false;
     const auto stage = [&](const auto& clear) {
