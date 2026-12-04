@@ -224,6 +224,28 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     auto green = red;
     green.color[0] = 0;
     green.color[1] = 0x3f800000;
+    // A preview and the main view produce distinct GPU-only images at the same queue fence.
+    // Reading the second physical alias must publish both images before the guest sees completion.
+    int preview_handle, batch_sync;
+    auto preview_desc = desc;
+    preview_desc.offset = 8 * tile;
+    TestMapping preview_page{&phys, 8 * tile, 8 * tile, tile, raw};
+    if (!nvnMemoryPoolMapVirtual(&virt, 1, &preview_page) || !nvnTextureInitialize(&preview_handle, &preview_desc)) return false;
+    auto preview_clear = red;
+    preview_clear.texture = g_textures.get(&preview_handle);
+    CommandList pair;
+    pair.commands = {green, preview_clear};
+    if (!executor.run({&pair}, {})) return false;
+    const auto batch_ticket = g_submit_queue.submit({}, &batch_sync);
+    g_submit_queue.drain();
+    if (executor.deferred_copies_.size() != 2 || !executor.before_guest_access(heap + 8 * tile, 4) ||
+        !wait_submit(batch_ticket, UINT64_MAX) || !executor.retire_fence_copy(true)) return false;
+    for (size_t i = 0; i < tile; i += 4) {
+        if (memcmp(bytes + tile + i, "\0\xff\0\xff", 4) ||
+            memcmp(bytes + 8 * tile + i, "\xff\0\0\xff", 4)) return false;
+    }
+    nvnTextureFinalize(&preview_handle);
+    if (!executor.run({&write}, {}) || !cpu_fence()) return false;
     const auto stage = [&](const auto& clear) {
         executor.begin();
         executor.clear_texture(clear);

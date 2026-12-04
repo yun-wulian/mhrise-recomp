@@ -1596,7 +1596,7 @@ private:
     std::atomic<uint64_t> submitted_{0}, completed_{0};
     void note_completed(uint64_t submit) {  // con fence_mutex_
         if (const auto producer = deferred_submit_.load(std::memory_order_relaxed); producer && producer <= submit) {
-            deferred_copy_->publish();
+            for (const auto& copy : deferred_copies_) copy.publish();
             deferred_submit_.store(0, std::memory_order_release);
         }
         InFlight* done[kInFlight];
@@ -2135,7 +2135,7 @@ private:
         void publish() const;
     };
     bool prepare_texel_readback(Texture& t);
-    bool readback_texels(std::vector<TexelReadback>& copies);
+    bool readback_texels(std::vector<TexelReadback>& copies, bool defer = false);
     // A recurring host fence may ask for a level that was finished well before the rest of its frame.
     // Stage a copy at a pass boundary. Guest memory is still published only at the original fence.
     struct {
@@ -2148,7 +2148,7 @@ private:
     bool publish_fence_copy(TexelReadback& copy, bool& used);
     // The producer slot owns the immutable source. GPU completion delivers it before the
     // slot can be reset or a client can observe a successful wait on this or a later fence.
-    std::optional<TexelReadback> deferred_copy_;
+    std::vector<TexelReadback> deferred_copies_;
     std::atomic<uint64_t> deferred_submit_{0};
     void* deferred_sync_{};
     uint64_t deferred_ticket_{};
@@ -2156,6 +2156,8 @@ private:
     void fail_deferred(uint64_t through);
     std::vector<std::pair<uintptr_t, size_t>> deferred_ranges_;
     bool defer_fence_copy(TexelReadback copy);
+    bool can_defer_texture(Texture& t);
+    bool can_defer_batch(const std::vector<TexelReadback>& copies);
     bool touches_deferred(uint64_t address, uint64_t size) const;
     bool retire_fence_copy(bool wait);
     bool prepare_command_access(const Command& command);
@@ -12769,9 +12771,8 @@ bool Executor::before_guest_access(uint64_t address, uint64_t size) {
     return !producer || !touches_deferred(address, size) || wait_submit_fence(producer, UINT64_MAX);
 }
 
-bool Executor::defer_fence_copy(TexelReadback copy) {
-    auto& t = *copy.texture;
-    if (deferred_copy_ || !t.gpu_only_virtual || t.buffer_overlap || __atomic_load_n(&t.raw_alias, __ATOMIC_ACQUIRE) ||
+bool Executor::can_defer_texture(Texture& t) {
+    if (!deferred_copies_.empty() || !t.gpu_only_virtual || t.buffer_overlap || __atomic_load_n(&t.raw_alias, __ATOMIC_ACQUIRE) ||
         frame_ == trace_frame_ || loading_armed_ || vigilar_nan_) return false;
     auto* pool = g_memory_pools.get(t.desc.pool);
     if (!pool || __atomic_load_n(&pool->mapped_by_cpu, __ATOMIC_ACQUIRE)) return false;
@@ -12802,13 +12803,44 @@ bool Executor::defer_fence_copy(TexelReadback copy) {
     for (const auto& f : inflight_)
         if (f.pending)
             for (const auto& stamp : f.stamps) if (touches_deferred(stamp.address, 16)) return false;
+    return true;
+}
+
+bool Executor::can_defer_batch(const std::vector<TexelReadback>& copies) {
+    std::vector<std::pair<uintptr_t, size_t>> ranges;
+    Texture* previous = nullptr;
+    for (const auto& copy : copies) {
+        if (copy.texture == previous) continue;
+        if (!can_defer_texture(*copy.texture)) return false;
+        ranges.insert(ranges.end(), deferred_ranges_.begin(), deferred_ranges_.end());
+        previous = copy.texture;
+    }
+    std::sort(ranges.begin(), ranges.end());
+    deferred_ranges_.clear();
+    for (const auto& [start, size] : ranges) {
+        if (!deferred_ranges_.empty()) {
+            auto& [base, length] = deferred_ranges_.back();
+            if (start - base <= length) {
+                length = std::max(length, start - base + size);
+                continue;
+            }
+        }
+        deferred_ranges_.emplace_back(start, size);
+    }
+    return true;
+}
+
+bool Executor::defer_fence_copy(TexelReadback copy) {
+    auto& t = *copy.texture;
+    if (!can_defer_texture(t)) return false;
+    std::lock_guard lock(fence_mutex_);
     for (auto& f : inflight_) {
         const auto& s = f.fence_copy;
         if (!s.data || s.image != t.serial || s.version != t.content_version || s.order != copy.order ||
             s.mip != copy.region.level || s.layer != copy.region.layer) continue;
         if (f.submit <= completed_.load(std::memory_order_relaxed)) return false;
         copy.data = s.data;
-        deferred_copy_ = copy;
+        deferred_copies_.push_back(copy);
         deferred_submit_.store(f.submit, std::memory_order_release);
         return true;
     }
@@ -12825,25 +12857,28 @@ void Executor::fail_deferred(uint64_t through) {
 }
 
 bool Executor::retire_fence_copy(bool wait) {
-    if (!deferred_copy_) return true;
+    if (deferred_copies_.empty()) return true;
     if (const auto submit = deferred_submit_.load(std::memory_order_acquire)) {
         if (!wait) return true;
         if (!wait_submit_fence(submit, UINT64_MAX)) return false;
     }
-    const auto& c = *deferred_copy_;
     if (deferred_failed_) {
         // Keep the level and its physical mappings dirty for a subsequent retry.
-        for (auto& f : inflight_) if (f.fence_copy.order == c.order && f.fence_copy.data == c.data) f.fence_copy = {};
-        deferred_copy_.reset();
+        for (const auto& c : deferred_copies_)
+            for (auto& f : inflight_) if (f.fence_copy.order == c.order && f.fence_copy.data == c.data) f.fence_copy = {};
+        deferred_copies_.clear();
         return true;
     }
-    auto pool = virtual_writes_.find(c.texture->desc.pool);
-    if (pool != virtual_writes_.end()) {
+    for (const auto& c : deferred_copies_) {
+        auto pool = virtual_writes_.find(c.texture->desc.pool);
+        if (pool == virtual_writes_.end()) continue;
         auto image = pool->second.find(c.texture);
         if (image != pool->second.end()) {
             auto& dirty = image->second;
-            auto level = dirty.find({c.region.level, c.region.layer});
-            if (level != dirty.end() && level->second == c.order) dirty.erase(level);
+            for (uint32_t i = 0; i < c.region.layers; ++i) {
+                auto level = dirty.find({c.region.level, c.region.layer + i});
+                if (level != dirty.end() && level->second == c.order) dirty.erase(level);
+            }
             if (dirty.empty()) pool->second.erase(image);
         }
         if (pool->second.empty()) {
@@ -12853,7 +12888,7 @@ bool Executor::retire_fence_copy(bool wait) {
             virtual_writes_.erase(pool);
         }
     }
-    deferred_copy_.reset();
+    deferred_copies_.clear();
     virtual_pending_.store(!virtual_writes_.empty(), std::memory_order_release);
     return true;
 }
@@ -12872,6 +12907,7 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
     if (first == virtual_writes_.end()) return true;
     const auto last = key ? std::next(first) : virtual_writes_.end();
     std::vector<TexelReadback> copies;
+    bool all_levels_owned = true;
     const bool standalone_fence = (visibility == Visibility::CpuFence || visibility == Visibility::QueueFence) && !recording_;
     std::vector<std::pair<void*, Texture*>> published;
     for (auto pool = first; pool != last; ++pool) {
@@ -12902,7 +12938,10 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
             for (auto it = dirty.begin(); it != dirty.end();) {
                 const auto [subresource, order] = *it++;
                 const auto [mip, layer] = subresource;
-                if (!t->owns_level(size_t{layer} * levels + mip)) continue;
+                if (!t->owns_level(size_t{layer} * levels + mip)) {
+                    all_levels_owned = false;
+                    continue;
+                }
                 uint32_t count = 1;
                 while (it != dirty.end() && it->second == order && it->first.first == mip &&
                        it->first.second == layer + count && t->owns_level(size_t{layer + count} * levels + mip)) {
@@ -12932,7 +12971,9 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
     if (!copies.empty() && deferred_submit_.load(std::memory_order_acquire) &&
         !wait_submit_fence(deferred_submit_.load(), UINT64_MAX)) return false;
     if (predictable && !publish_fence_copy(copies.front(), used)) return false;
-    if (!used && !readback_texels(copies)) return false;
+    const bool defer_batch = standalone_fence && visibility == Visibility::QueueFence && all_levels_owned && copies.size() > 1 &&
+                             can_defer_batch(copies);
+    if (!used && !readback_texels(copies, defer_batch)) return false;
     if (standalone_fence) {
         if (predictable) {
             const auto& copy = copies.front();
@@ -12941,6 +12982,7 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
             fence_hint_ = {};
         }
     }
+    if (defer_batch && !deferred_copies_.empty()) return true;
     finish(); // preparation can release the last image-owned mip
     for (const auto& [pool_key, texture] : published) {
         auto it = virtual_writes_.find(pool_key);
@@ -12988,7 +13030,7 @@ void Executor::TexelReadback::publish() const {
     }
 }
 
-bool Executor::readback_texels(std::vector<TexelReadback>& copies) {
+bool Executor::readback_texels(std::vector<TexelReadback>& copies, bool defer) {
     size_t first = 0;
     while (first < copies.size()) {
         begin();
@@ -13016,6 +13058,15 @@ bool Executor::readback_texels(std::vector<TexelReadback>& copies) {
         sync_memory(cmd_, transfer_write, {VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT});
         const auto previous = submitted_.load();
         finish();
+        if (defer && first == 0 && stop == copies.size() && submitted_.load() != previous) {
+            // One producer owns all staging bytes until its completion publishes the batch.
+            std::lock_guard lock(fence_mutex_);
+            if (slot.submit > completed_.load(std::memory_order_relaxed)) {
+                deferred_copies_ = std::move(copies);
+                deferred_submit_.store(slot.submit, std::memory_order_release);
+                return true;
+            }
+        }
         if (submitted_.load() == previous || vkWaitForFences(vk()->device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
             NVN_LOG("GPU texture readback did not complete\n");
             return false;
