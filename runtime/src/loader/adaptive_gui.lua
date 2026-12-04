@@ -1,5 +1,6 @@
 -- The authored canvas is 1920x1080. Let RE apply its own resolution
 -- adjustment to each subtree; animated positions and input stay in GUI space.
+local aspect = ...
 local stretch, contain, cover = 1, 2, 3
 local center, leftBottom, rightBottom = 4, 2, 8
 local transform = sdk.find_type_definition("via.gui.TransformObject")
@@ -54,8 +55,42 @@ local function controller(className, field, layout)
     return apply
 end
 
+local detailMap = sdk.find_type_definition("snow.gui.GuiQuestMapDetailWindow")
+local mapCorner = detailMap:get_field("MapLeftTopPos")
+local rampageCampCorner = detailMap:get_field("MapHyakuryuCampLeftTopPos")
+local scaleX = math.max(1, aspect / (16 / 9))
+local scaleY = math.max(1, (16 / 9) / aspect)
+
+-- The map updater scales the corner around the canvas center. Icons and
+-- fast-travel cursors use the corner in the original 1920x1080 coordinates.
+local function hookMapCorner(method, fields)
+    sdk.hook(detailMap:get_method(method), function(args)
+        local storage = thread.get_hook_storage()
+        local instance = sdk.to_managed_object(args[2])
+        storage.instance = instance
+        for i, field in ipairs(fields) do
+            storage[i] = field:get_data(instance)
+        end
+    end, function(ret)
+        local storage = thread.get_hook_storage()
+        for i, field in ipairs(fields) do
+            local previous = storage[i]
+            local corner = field:get_data(storage.instance)
+            if corner.x ~= previous.x or corner.y ~= previous.y then
+                field:set_data(storage.instance, Vector3f.new(
+                    960 + (corner.x - 960) * scaleX,
+                    540 + (corner.y - 540) * scaleY,
+                    corner.z))
+            end
+        end
+        return ret
+    end)
+end
+
 local applyLoading = controller("snow.gui.GuiLoading", "guiScreenLoad_pnl", loading)
 local applyYesNo = controller("snow.gui.GuiCommonYNInfoWindow", "_YNInfoWindowPanel", yesNo)
+hookMapCorner("updateMapPos()", {mapCorner})
+hookMapCorner("updateMapPosForHyakuryu()", {mapCorner, rampageCampCorner})
 
 -- The GUI scene can already exist when the script runtime starts or reloads.
 local manager = sdk.get_managed_singleton("snow.gui.GuiManager")
