@@ -69,6 +69,7 @@ public:
     // La traducción con esa clave. Si el fichero aún se está leyendo, la primera vez espera como mucho 500 ms (una SD
     // atascada no para el frame más).
     bool find(const Key& key, nvnshader::Translated& out);
+    bool known_missing(const Key& key);
     // A la memoria y, si hay fichero, a la cola para añadirla (si no estaba ya en él).
     void insert(const Key& key, const nvnshader::Translated& t);
     // Espera a que el fichero esté leído (el precalentado de pipelines lo necesita entero). false si la caché no se abrió

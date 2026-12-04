@@ -286,6 +286,7 @@ struct ProgramStage {
     uint64_t constants = 0;
     uint32_t constants_size = 0;
     bool tried = false;
+    bool queued = false;
     nvnshader::Translated shader;
     VkShaderModule module = VK_NULL_HANDLE;
     // Compute de kUniformBarrierShaders (program.cpp), a los que se les dejan las barreras de sus bucles: la traducción
@@ -368,6 +369,8 @@ extern Objects<Window> g_windows;
 extern ResourceRegistry<DescriptorPool> g_texture_pools, g_sampler_pools;
 
 Program* find_program(const void* program);
+Program* find_program(const void* program, bool* first_bind);
+void prewarm_graphics(const Program& program);
 // Traduce la etapa la primera vez que se usa (program.cpp); false si no se pudo.
 bool ensure_translated(ProgramStage& stage);
 // The same, but a graphics stage that isn't in the SPIR-V cache yet goes to a background thread instead (program.cpp):

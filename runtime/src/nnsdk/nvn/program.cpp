@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -324,8 +325,9 @@ bool qualcomm_7xx_stock() {
 
 // safe: el nivel de traducción prudente (nvn::safe_variant; 0, la de siempre). input_types: los de los atributos de un
 // vertex shader (nvnshader::Options; nvn::vertex_variant)
+enum class TranslationWork { Module, PopulateCache, FindMissing };
 bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, int input_topology = 0, size_t bound = 0,
-                     int safe = 0, uint64_t input_types = 0) {
+                     int safe = 0, uint64_t input_types = 0, TranslationWork work = TranslationWork::Module) {
     if (!bound) bound = code_bound(out.code);
     if (!bound) {
         if (!t_prefetch) NVN_LOG("shader en 0x%llx fuera de cualquier memory pool\n", static_cast<unsigned long long>(out.code));
@@ -473,11 +475,27 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     open_spirv_cache();
     nvn::spirv_cache::Key key, stripped_key;
     const bool cacheable = !NVN_FLAG("no_spirv_cache") && translation_key(out, bound, options, keep, key);
+    if (work == TranslationWork::FindMissing) {
+        if (!cacheable || !nvn::spirv_cache::global().known_missing(key)) return false;
+        out.cache_key = key;
+        return true;
+    }
     // La clave de la traducción sin barreras: la que se guarda de las de la lista y la que queda si con ellas no se puede.
     const bool stripped_cacheable = cacheable && keep && translation_key(out, bound, options, false, stripped_key);
     const bool cached = cacheable && nvn::spirv_cache::global().find(key, out.shader);
     if (!cached && t_cache_only) {
-        t_cache_missed = cacheable;
+        // The executor needs the stage slot before a translation is available. The
+        // graphics SPH encodes vertex through fragment as 1..5, in Stage order.
+        if (cacheable && magic == nvnshader::kNvnCodeMagic && bound >= nvnshader::kNvnHeaderSize + 4) {
+            uint32_t common0;
+            memcpy(&common0, reinterpret_cast<const void*>(out.code + nvnshader::kNvnHeaderSize), sizeof common0);
+            const unsigned type = (common0 >> 10) & 15;
+            if (type >= 1 && type <= 5) {
+                out.shader.stage = static_cast<nvnshader::Stage>(type - 1);
+                out.cache_key = key;
+                t_cache_missed = true;
+            }
+        }
         return false;
     }
     if (cached) out.cache_key = key;  // el precalentado de pipelines la apunta
@@ -615,7 +633,9 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         (t_prefetch ? d.prefetched : d.translated_live).fetch_add(1, std::memory_order_relaxed);
         (t_prefetch ? d.prefetch_ns : d.translated_live_ns).fetch_add(static_cast<uint64_t>(us) * 1000, std::memory_order_relaxed);
     }
-    if (!ok && t_prefetch) return false;
+    // The graphics worker only fills the translation cache. The consuming stage builds its
+    // Vulkan module once; compute prefetch still needs a module to warm its pipeline.
+    if (work == TranslationWork::PopulateCache || (!ok && t_prefetch)) return ok;
     if (!ok) {
         int n = g_failed++;
         NVN_LOG("shader %d no se pudo traducir: %s\n", n, out.shader.error.c_str());
@@ -679,8 +699,13 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
 }  // namespace
 
 nvn::Program* nvn::find_program(const void* program) {
+    return find_program(program, nullptr);
+}
+
+nvn::Program* nvn::find_program(const void* program, bool* first_bind) {
     Program* result = nullptr;
     g_programs.visit(program, [&](ProgramEntry& entry) {
+        if (first_bind) *first_bind = !entry.referenced;
         entry.referenced = true;
         result = &entry.program;
     });
@@ -743,7 +768,7 @@ bool take_snapshot(uint64_t code, const void* control, Snapshot& out) {
     memcpy(&end, static_cast<const uint8_t*>(control) + 0x704, 4);
     if (!begin || begin > 0x100000 || end > begin + 0x10000) return false;
     const size_t n = std::min<size_t>(std::max(begin, end) + 0x1000, bound);
-    if (n < begin) return false;
+    if (n < begin || n < sizeof(uint32_t)) return false;
     const auto* c = reinterpret_cast<const uint8_t*>(code);
     out.code.assign(c, c + n);
     out.control.assign(static_cast<const uint8_t*>(control), static_cast<const uint8_t*>(control) + kControlBytes);
@@ -847,64 +872,85 @@ void prefetch(uint64_t code, const void* control) {
 }
 
 // --- Graphics shaders translated in the background ---
-// A graphics stage not in the SPIR-V cache yet was translated in NvnSubmit, with the frame stopped: 2-4 ms each, and a
-// monster or an area brings 15 at once (half a second of freeze on an A725). Now a thread translates a copy of it into
-// the cache (as the preload does) and the draws that use it wait, a few frames at most: the effect shows a little late
-// the first time instead of the game stopping. Compute shaders still translate here (a dispatch can't wait: its results
-// would be missing). <data>/no_async_shaders (live): all in NvnSubmit, as before.
+// Start cold graphics translations at bind time. A later draw can consume the
+// resulting cache entry even if the game binds the program only once.
 struct AsyncShader {
-    int state = 0;  // 1 queued or translating, 2 done (in the cache), 3 failed
+    nvn::spirv_cache::Key key;
+    Snapshot snapshot;
 };
 std::mutex g_async_mutex;
 std::condition_variable g_async_cv;
-std::deque<std::pair<uint64_t, std::pair<uint64_t, const void*>>> g_async_queue;  // (id, (code, control))
-std::unordered_map<uint64_t, AsyncShader> g_async;
+std::condition_variable g_async_done;
+std::deque<AsyncShader> g_async_queue;
+std::unordered_set<nvn::spirv_cache::Key, nvn::spirv_cache::KeyHash> g_async_pending;
+
+void finish_translation(const nvn::spirv_cache::Key& key) {
+    {
+        std::lock_guard lock(g_async_mutex);
+        g_async_pending.erase(key);
+    }
+    g_async_done.notify_all();
+}
 
 void async_shader_loop() {
     pthread_setname_np(pthread_self(), "ShaderAsync");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);
     t_prefetch = true;  // (its failures aren't counted or dumped: the executor translates those itself)
     for (;;) {
-        std::pair<uint64_t, std::pair<uint64_t, const void*>> job;
+        AsyncShader job;
         {
             std::unique_lock lock(g_async_mutex);
             g_async_cv.wait(lock, [] { return !g_async_queue.empty(); });
-            job = g_async_queue.front();
+            job = std::move(g_async_queue.front());
             g_async_queue.pop_front();
         }
-        bool ok = false;
-        Snapshot snap;
-        if (take_snapshot(job.second.first, job.second.second, snap) && known_stage(snap) && !compute_snapshot(snap)) {
-            nvn::ProgramStage stage;
-            stage.code = reinterpret_cast<uint64_t>(snap.code.data());
-            stage.control = snap.control.data();
-            set_stage_constants(stage);
-            ok = translate_stage(stage, ~0ull, 0, snap.code.size());
-            const VkDevice device = nvn::vk()->device;
-            if (stage.module) vkDestroyShaderModule(device, stage.module, nullptr);
-            if (stage.stripped_module) vkDestroyShaderModule(device, stage.stripped_module, nullptr);
-        }
-        std::lock_guard lock(g_async_mutex);
-        g_async[job.first].state = ok ? 2 : 3;
+        nvn::ProgramStage stage;
+        stage.code = reinterpret_cast<uint64_t>(job.snapshot.code.data());
+        stage.control = job.snapshot.control.data();
+        set_stage_constants(stage);
+        translate_stage(stage, ~0ull, 0, job.snapshot.code.size(), 0, 0, TranslationWork::PopulateCache);
+        finish_translation(job.key);
     }
+}
+
+void enqueue_translation(const nvn::spirv_cache::Key& key, Snapshot snapshot) {
+    {
+        std::lock_guard lock(g_async_mutex);
+        if (!g_async_pending.insert(key).second) return;
+        static std::once_flag started;
+        std::call_once(started, [] { std::thread(async_shader_loop).detach(); });
+        g_async_queue.push_back({key, std::move(snapshot)});
+    }
+    g_async_cv.notify_one();
 }
 
 }  // namespace
 
+void nvn::prewarm_graphics(const Program& program) {
+    if (NVN_FLAG("no_async_shaders") || NVN_FLAG("no_spirv_cache")) return;
+    for (const auto& ps : program.stages) {
+        if (ps.tried || ps.queued) continue;
+        Snapshot snapshot;
+        if (!take_snapshot(ps.code, ps.control, snapshot) || !known_stage(snapshot) || compute_snapshot(snapshot)) continue;
+        // The command stream may change the source before binding. Only prime the cache;
+        // the actual bind still checks the key of the live bytes and translation options.
+        ProgramStage probe;
+        probe.code = reinterpret_cast<uintptr_t>(snapshot.code.data());
+        probe.control = snapshot.control.data();
+        set_stage_constants(probe);
+        if (translate_stage(probe, ~0ull, 0, snapshot.code.size(), 0, 0, TranslationWork::FindMissing))
+            enqueue_translation(probe.cache_key, std::move(snapshot));
+    }
+}
+
 int nvn::translate_or_queue(ProgramStage& stage) {
     if (stage.tried) return 0;
+    if (stage.queued) return 1;
     uint32_t magic = 0, type = 0;
     if (stage.code) memcpy(&magic, reinterpret_cast<const void*>(stage.code), 4);
     if (stage.control) memcpy(&type, static_cast<const uint8_t*>(stage.control) + 0x714, 4);
     const bool compute = magic == nvnshader::kNvnComputeCodeMagic || (magic != nvnshader::kNvnCodeMagic && type == 5);
     if (compute || !stage.control || NVN_FLAG("no_async_shaders")) return ensure_translated(stage), 0;
-    const uint64_t id = stage.code ^ (reinterpret_cast<uint64_t>(stage.control) * 0x9E3779B97F4A7C15ull);
-    int state = 0;
-    {
-        std::lock_guard lock(g_async_mutex);
-        if (auto it = g_async.find(id); it != g_async.end()) state = it->second.state;
-    }
-    if (state == 1) return 1;  // (still translating: no need to look in the cache again)
     // From the cache if it's there (a fraction of a ms): the usual case after the first time
     set_stage_constants(stage);
     t_cache_only = true;
@@ -915,29 +961,36 @@ int nvn::translate_or_queue(ProgramStage& stage) {
         stage.tried = true;
         return 0;
     }
-    // Not in the cache: to the thread, unless it already tried (failed, or done and still missing: the executor then
-    // translates it itself, as before) or the cache is off
-    if (!t_cache_missed || state != 0) return ensure_translated(stage), 0;
-    {
-        std::lock_guard lock(g_async_mutex);
-        static bool started = false;
-        if (!started) {
-            started = true;
-            std::thread(async_shader_loop).detach();  // lives as long as the process
-        }
-        g_async[id].state = 1;
-        g_async_queue.emplace_back(id, std::make_pair(stage.code, stage.control));
-    }
-    g_async_cv.notify_one();
+    if (!t_cache_missed) return ensure_translated(stage), 0;
+    Snapshot snapshot;
+    if (!take_snapshot(stage.code, stage.control, snapshot)) return ensure_translated(stage), 0;
+    enqueue_translation(stage.cache_key, std::move(snapshot));
+    stage.queued = true;
     return 1;
 }
 
 bool nvn::ensure_translated(ProgramStage& stage) {
+    std::optional<spirv_cache::Key> claimed;
+    if (stage.queued) {
+        std::unique_lock lock(g_async_mutex);
+        // Translate a queued dependency here while the worker finishes its current job.
+        // If it already owns this dependency, join that translation.
+        const auto it = std::find_if(g_async_queue.begin(), g_async_queue.end(),
+            [&](const AsyncShader& job) { return job.key == stage.cache_key; });
+        if (it != g_async_queue.end()) {
+            claimed = it->key;
+            g_async_queue.erase(it);
+        } else {
+            g_async_done.wait(lock, [&] { return !g_async_pending.contains(stage.cache_key); });
+        }
+        stage.queued = false;
+    }
     if (!stage.tried) {
         stage.tried = true;
         set_stage_constants(stage);
         translate_stage(stage);
     }
+    if (claimed) finish_translation(*claimed);
     return stage.module != VK_NULL_HANDLE;
 }
 

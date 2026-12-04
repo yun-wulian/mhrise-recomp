@@ -245,6 +245,7 @@ static_assert(sizeof(cmd::BindVertexBuffers) <= sizeof(cmd::SetRenderTargets) &&
 
 struct CommandList {
     std::vector<Command> commands;
+    std::vector<Program*> first_binds;  // Start cold translations before replay reaches the first draw.
     // Los elementos de las SmallVector que no caben en su comando: viven lo mismo que la lista.
     std::vector<std::unique_ptr<uint64_t[]>> spilled;
     void* spill(size_t bytes) { return spilled.emplace_back(new uint64_t[(bytes + 7) / 8]).get(); }

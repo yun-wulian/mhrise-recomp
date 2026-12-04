@@ -1216,7 +1216,7 @@ private:
     // Its sets by buffer and offset, for the current descriptor_epoch_ (thousands of multi-draws a frame share a few)
     std::unordered_map<uint64_t, VkDescriptorSet> count_check_sets_;
     uint64_t count_check_sets_epoch_ = 0;
-    const ProgramStage* count_check_stage(const ProgramStage& vs);
+    ProgramStage* count_check_stage(const ProgramStage& vs);
     // ¿Hay que volver a subir una textura que sube la CPU, antes de enlazarla? Vigilada, las páginas escritas desde la
     // última revisión (una vez por envío); si no, la huella muestreada (una vez por frame).
     bool cpu_texture_changed(Texture& t);
@@ -3732,6 +3732,8 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (prof_timing_ && prof_timed_frame_ != frame_) prof_timed_frame_ = frame_, prof_timed_frames_++;
     buffer_cache_.prof = prof_timing_ ? &fine_.vtx : nullptr;
     read_flags();
+    for (const CommandList* list : lists)
+        for (const Program* program : list->first_binds) prewarm_graphics(*program);
     begin();
     for (const auto& [start, end] : flushed) flush_mapped(start, end - start);
     apply_astc_results();
@@ -3936,18 +3938,21 @@ void Executor::apply(const Command& c) {
                 // Bits de etapa: VERTEX 1, FRAGMENT 2, GEOMETRY 4, TESS_CONTROL 8, TESS_EVALUATION 16, COMPUTE 32.
                 static const Stage kBits[] = {Stage::Vertex, Stage::Fragment, Stage::Geometry,
                                               Stage::TessControl, Stage::TessEval, Stage::Compute};
-                for (int b = 0; b < 6; b++)
-                    if (v.stages & (1 << b)) st_.stages[static_cast<int>(kBits[b])] = nullptr;
+                for (int b = 0; b < 6; b++) {
+                    if (!(v.stages & (1 << b))) continue;
+                    const int s = static_cast<int>(kBits[b]);
+                    st_.stages[s] = nullptr;
+                    st_.pending_stages &= ~(1u << s);
+                }
                 if (v.stages & 32) st_.compute = nullptr;
-                st_.pending_stages &= ~static_cast<uint32_t>(v.stages);
                 // El compute va aparte: st_.stages solo lleva las etapas del pipeline gráfico.
                 if (v.program)
                     for (ProgramStage& ps : v.program->stages)
                         if (ps.tried ? ps.module != VK_NULL_HANDLE : [&] {
                                 LoadTimer timer(*this, kLdShader);  // solo la primera vez (traducir o de la caché)
                                 if (translate_or_queue(ps) == 1) {
-                                    st_.pending_stages |= static_cast<uint32_t>(v.stages) & 31u;
-                                    return false;
+                                    st_.pending_stages |= 1u << static_cast<unsigned>(ps.shader.stage);
+                                    return true;
                                 }
                                 return ps.module != VK_NULL_HANDLE;
                             }()) {
@@ -4455,7 +4460,7 @@ bool Executor::astc_level(Texture& t, const LevelLayout& lv, const uint8_t* bloc
     return true;
 }
 
-const ProgramStage* Executor::count_check_stage(const ProgramStage& vs) {
+ProgramStage* Executor::count_check_stage(const ProgramStage& vs) {
     const uint64_t key = vs.code ^ (reinterpret_cast<uint64_t>(vs.control) * 0x9E3779B97F4A7C15ull) ^
                          (vs.spirv_id * 0xC2B2AE3D27D4EB4Full);
     if (auto it = count_check_stages_.find(key); it != count_check_stages_.end()) return it->second.get();
@@ -7933,9 +7938,16 @@ void Executor::draw(const cmd::Draw& in) {
         if (frame_ == trace_frame_) prof_disabled_draws_++;
         return;
     }
-    if (st_.pending_stages) {  // a shader of this program is still translating in the background (translate_or_queue)
-        g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
-        return;
+    if (st_.pending_stages) {
+        LoadTimer timer(*this, kLdShader);
+        while (st_.pending_stages) {
+            const int s = std::countr_zero(st_.pending_stages);
+            if (!ensure_translated(*st_.stages[s])) {
+                g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            st_.pending_stages &= ~(1u << s);
+        }
     }
     maybe_split();
     const VkContext& context = *vk();
@@ -8059,7 +8071,7 @@ void Executor::draw(const cmd::Draw& in) {
     // Draw count check (count_check.h): the vertex stage with it stands in for the game's until draw() returns
     struct VertexSwap {
         QueueState& st;
-        const ProgramStage* saved = nullptr;
+        ProgramStage* saved = nullptr;
         ~VertexSwap() {
             if (saved) st.stages[static_cast<int>(Stage::Vertex)] = saved;
         }
@@ -8084,11 +8096,11 @@ void Executor::draw(const cmd::Draw& in) {
         // (no multiDrawIndirect, so each knows its index), a plain vertex stage (a geometry or tessellation one could
         // make vertices of its own). On by default there; <data>/no_count_check turns it off, <data>/count_check forces it
         // (Graphics → Exact draw counts).
-        const ProgramStage* game_vs = st_.stages[static_cast<int>(Stage::Vertex)];
+        ProgramStage* game_vs = st_.stages[static_cast<int>(Stage::Vertex)];
         if (count_fallback && count_buf && (NVN_FLAG("count_check") || !NVN_FLAG("no_count_check")) && !context.multi_draw_indirect && game_vs &&
             !st_.stages[static_cast<int>(Stage::Geometry)] && !st_.stages[static_cast<int>(Stage::TessControl)] &&
             !st_.stages[static_cast<int>(Stage::TessEval)])
-            if (const ProgramStage* checked = count_check_stage(*game_vs)) {
+            if (ProgramStage* checked = count_check_stage(*game_vs)) {
                 vertex_swap.saved = game_vs;
                 st_.stages[static_cast<int>(Stage::Vertex)] = checked;
                 check_buf = count_buf;

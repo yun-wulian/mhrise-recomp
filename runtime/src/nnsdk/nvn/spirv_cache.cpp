@@ -300,6 +300,11 @@ void Cache::write_loop() {
     }
 }
 
+bool Cache::known_missing(const Key& key) {
+    std::lock_guard lock(mutex_);
+    return loaded_ && !entries_.contains(key);
+}
+
 bool Cache::find(const Key& key, nvnshader::Translated& out) {
     std::unique_lock lock(mutex_);
     if (opened_ && !loaded_ && !gave_up_ &&

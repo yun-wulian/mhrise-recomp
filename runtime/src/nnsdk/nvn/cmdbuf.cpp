@@ -135,6 +135,7 @@ CommandList* new_list(size_t hint) {
     }
     if (CommandList* list = take_list(hint)) {
         list->commands.clear();
+        list->first_binds.clear();
         list->spilled.clear();
         list->reset_inline();
         return list;
@@ -405,7 +406,12 @@ void nvnCommandBufferBindVertexStreamState(void* cmd, int count, const VertexStr
 // --- Programas, buffers, texturas ---
 
 void nvnCommandBufferBindProgram(void* cmd, const void* program, int stages) {
-    record(cmd, cmd::BindProgram{program ? find_program(program) : nullptr, stages});
+    if (auto* list = recording(cmd)) {
+        bool first = false;
+        Program* bound = program ? find_program(program, &first) : nullptr;
+        if (first) list->first_binds.push_back(bound);
+        add(*list, cmd::BindProgram{bound, stages});
+    }
 }
 void nvnCommandBufferBindVertexBuffers(void* cmd, int first, int count, const BufferRange* ranges) {
     if (CommandList* list = recording(cmd))
