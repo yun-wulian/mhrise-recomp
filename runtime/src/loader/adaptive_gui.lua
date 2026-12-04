@@ -3,6 +3,10 @@
 local aspect = ...
 local stretch, contain, cover = 1, 2, 3
 local center, leftBottom, rightBottom = 4, 2, 8
+local canvasWidth, canvasHeight = 1920, 1080
+local canvasAspect = canvasWidth / canvasHeight
+local scaleX = math.max(1, aspect / canvasAspect)
+local scaleY = math.max(1, canvasAspect / aspect)
 local transform = sdk.find_type_definition("via.gui.TransformObject")
 local setAdjust = transform:get_method("set_ResolutionAdjust(System.Boolean)")
 local setScale = transform:get_method("set_ResAdjustScale(via.gui.ResolutionAdjustScale)")
@@ -35,6 +39,39 @@ local function yesNo(buttonPanel)
     adjust(buttonPanel, contain, center)
 end
 
+local function lobbyMap(artwork)
+    -- The warp cursor is part of the artwork. The destination list is separate.
+    adjust(artwork, stretch, center)
+end
+
+local backgroundWidth = canvasWidth * scaleX
+local backgroundSize = ValueType.new(sdk.find_type_definition("via.Size"))
+backgroundSize:set_field("w", backgroundWidth)
+backgroundSize:set_field("h", canvasHeight * scaleY)
+
+local function questMap(title)
+    local node = title:call("get_Parent"):call("get_Child")
+    while node do
+        local name = node:call("get_Name")
+        if name == "tex_Bg0" or name == "tex_Bg" then
+            node:call("set_Size", backgroundSize)
+            if scaleX > 1 then
+                -- The map view fits the canvas at the top center.
+                local pos = node:call("get_Position")
+                node:call("set_Position", Vector3f.new((canvasWidth - backgroundWidth) / 2, pos.y, pos.z))
+            end
+        elseif name == "pnl_Map" then
+            -- Fill the edge mask while keeping the terrain and its markers on the same canvas.
+            local mask = node:call("get_Child")
+            while mask and mask:call("get_Name") ~= "pnl_mask" do
+                mask = mask:call("get_Next")
+            end
+            if mask then adjust(mask, stretch, center) end
+        end
+        node = node:call("get_Next")
+    end
+end
+
 local function controller(className, field, layout)
     local typeDef = sdk.find_type_definition(className)
     local panelField = typeDef:get_field(field)
@@ -58,8 +95,6 @@ end
 local detailMap = sdk.find_type_definition("snow.gui.GuiQuestMapDetailWindow")
 local mapCorner = detailMap:get_field("MapLeftTopPos")
 local rampageCampCorner = detailMap:get_field("MapHyakuryuCampLeftTopPos")
-local scaleX = math.max(1, aspect / (16 / 9))
-local scaleY = math.max(1, (16 / 9) / aspect)
 
 -- The map updater scales the corner around the canvas center. Icons and
 -- fast-travel cursors use the corner in the original 1920x1080 coordinates.
@@ -78,8 +113,8 @@ local function hookMapCorner(method, fields)
             local corner = field:get_data(storage.instance)
             if corner.x ~= previous.x or corner.y ~= previous.y then
                 field:set_data(storage.instance, Vector3f.new(
-                    960 + (corner.x - 960) * scaleX,
-                    540 + (corner.y - 540) * scaleY,
+                    canvasWidth / 2 + (corner.x - canvasWidth / 2) * scaleX,
+                    canvasHeight / 2 + (corner.y - canvasHeight / 2) * scaleY,
                     corner.z))
             end
         end
@@ -89,13 +124,21 @@ end
 
 local applyLoading = controller("snow.gui.GuiLoading", "guiScreenLoad_pnl", loading)
 local applyYesNo = controller("snow.gui.GuiCommonYNInfoWindow", "_YNInfoWindowPanel", yesNo)
+local applyLobbyMap = controller("snow.gui.GuiLobbyHudMapWindow", "_MapAnimPanel", lobbyMap)
+local applyQuestMap = controller("snow.gui.GuiQuestMapDetailWindow", "MapNamePanel", questMap)
 hookMapCorner("updateMapPos()", {mapCorner})
 hookMapCorner("updateMapPosForHyakuryu()", {mapCorner, rampageCampCorner})
 
 -- The GUI scene can already exist when the script runtime starts or reloads.
 local manager = sdk.get_managed_singleton("snow.gui.GuiManager")
-local dialog = manager and manager:call("get_refGuiCommonYNInfoWindow")
-if dialog then applyYesNo(dialog) end
+if manager then
+    local dialog = manager:call("get_refGuiCommonYNInfoWindow")
+    local lobby = manager:call("get_refguiLobbyHudMapWindow")
+    local detail = manager:call("get_refGuiQuestMapDetailWindow")
+    if dialog then applyYesNo(dialog) end
+    if lobby then applyLobbyMap(lobby) end
+    if detail then applyQuestMap(detail) end
+end
 local scene = sdk.find_type_definition("via.SceneManager"):get_method("get_CurrentScene()"):call(nil)
 if scene then
     local instances = scene:call("findComponents(System.Type)", sdk.typeof("snow.gui.GuiLoading"))
