@@ -83,7 +83,10 @@ double configure_game_window(Module& main, int width, int height) {
     for (const auto& s : sites)
         *reinterpret_cast<uint32_t*>(main.addr(s.offset)) = mov(s.reg, s.value);
     printf("[display] Android %dx%d; RE window handheld %dx%d, docked %dx%d\n", width, height, hw, hh, dw, dh);
-    return hw * 9 != hh * 16 || dw * 9 != dh * 16 ? aspect : 0;
+    // GUI rectangles are drawn in the rounded RE window before Android scales the frame.
+    const bool docked = nnsdk::ini::on("dock_mode");
+    const int window_width = docked ? dw : hw, window_height = docked ? dh : hh;
+    return window_width * 9 != window_height * 16 ? double(window_width) / window_height : 0;
 }
 
 // Orden de arranque del SDK: nninitStartup (monta el heap) antes de los constructores, luego nnMain.

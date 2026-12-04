@@ -49,17 +49,22 @@ local backgroundSize = ValueType.new(sdk.find_type_definition("via.Size"))
 backgroundSize:set_field("w", backgroundWidth)
 backgroundSize:set_field("h", canvasHeight * scaleY)
 
+-- Both map paper and the results screen's save backdrop start at the top left
+-- of a canvas that the view centers horizontally.
+local function fillBackdrop(rect)
+    rect:call("set_Size", backgroundSize)
+    if scaleX > 1 then
+        local pos = rect:call("get_Position")
+        rect:call("set_Position", Vector3f.new((canvasWidth - backgroundWidth) / 2, pos.y, pos.z))
+    end
+end
+
 local function questMap(title)
     local node = title:call("get_Parent"):call("get_Child")
     while node do
         local name = node:call("get_Name")
         if name == "tex_Bg0" or name == "tex_Bg" then
-            node:call("set_Size", backgroundSize)
-            if scaleX > 1 then
-                -- The map view fits the canvas at the top center.
-                local pos = node:call("get_Position")
-                node:call("set_Position", Vector3f.new((canvasWidth - backgroundWidth) / 2, pos.y, pos.z))
-            end
+            fillBackdrop(node)
         elseif name == "pnl_Map" then
             -- Fill the edge mask while keeping the terrain and its markers on the same canvas.
             local mask = node:call("get_Child")
@@ -126,6 +131,7 @@ local applyLoading = controller("snow.gui.GuiLoading", "guiScreenLoad_pnl", load
 local applyYesNo = controller("snow.gui.GuiCommonYNInfoWindow", "_YNInfoWindowPanel", yesNo)
 local applyLobbyMap = controller("snow.gui.GuiLobbyHudMapWindow", "_MapAnimPanel", lobbyMap)
 local applyQuestMap = controller("snow.gui.GuiQuestMapDetailWindow", "MapNamePanel", questMap)
+local applyResultBackdrop = controller("snow.gui.GuiResultPayOff", "Rect_Back", fillBackdrop)
 hookMapCorner("updateMapPos()", {mapCorner})
 hookMapCorner("updateMapPosForHyakuryu()", {mapCorner, rampageCampCorner})
 
@@ -135,9 +141,11 @@ if manager then
     local dialog = manager:call("get_refGuiCommonYNInfoWindow")
     local lobby = manager:call("get_refguiLobbyHudMapWindow")
     local detail = manager:call("get_refGuiQuestMapDetailWindow")
+    local payoff = manager:call("get_refGuiResultPayOff")
     if dialog then applyYesNo(dialog) end
     if lobby then applyLobbyMap(lobby) end
     if detail then applyQuestMap(detail) end
+    if payoff then applyResultBackdrop(payoff) end
 end
 local scene = sdk.find_type_definition("via.SceneManager"):get_method("get_CurrentScene()"):call(nil)
 if scene then
