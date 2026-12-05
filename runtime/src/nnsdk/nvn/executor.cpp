@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/experiment/record_prep/cold/budget.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ejecutor: reproduce en Vulkan los comandos que el juego envía a la cola NVN. El estado (render
 // targets, programas, buffers, texturas…) es de la cola y persiste entre listas, como en NVN.
@@ -1258,7 +1259,7 @@ private:
     // El de layout() a partir de lo traducido de cada etapa y su identidad (el precalentado no tiene ProgramStage).
     Layout& layout_for(const nvnshader::Translated* const* shaders, const uint64_t* ids);
     VkPipeline pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, uint32_t color_count, VkSampleCountFlagBits samples,
-                        bool probe_face = false);
+                        bool probe_face = false, const cmd::Draw* original = nullptr);
     VkPipeline face_pipeline(const PipelineKey& key, uint64_t inputs, Layout& layout, VkRenderPass pass);
     bool resolve_texture(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
     bool resolve_bindless(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
@@ -2502,7 +2503,8 @@ private:
     std::unordered_set<uint64_t> warm_done_;
     bool warm_started_ = false;             // solo el hilo del ejecutor
     uint64_t prof_warm_taken_ = 0, prof_warm_waits_ = 0;
-    std::optional<PipelineBuild> warm_take(uint64_t h);
+    std::optional<PipelineBuild> warm_take(uint64_t h, bool* optional_timeout=nullptr);
+    bool deferred_empty_pipeline_ = false;
     PipelineBuild await_pipeline(const PipelineFuture& build);
     void warm_up();
 
@@ -7492,7 +7494,7 @@ VkPipeline Executor::face_pipeline(const PipelineKey& key, uint64_t inputs, Layo
 }
 
 VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, uint32_t color_count,
-                              VkSampleCountFlagBits samples, bool probe_face) {
+                              VkSampleCountFlagBits samples, bool probe_face, const cmd::Draw* original) {
     if (prof_timing_) fine_.pipe_lookups++;
     const VkContext& context = *vk();
     PipelineKey key;
@@ -7596,7 +7598,14 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     std::optional<PipelineBuild> warm;
     if (!per_stage_keys_) {
         LoadTimer timer(*this, kLdWarm);
-        warm = warm_take(h);
+        bool timeout=false;
+        const bool empty=cold_first::budget_on() && original && !original->indirect && !original->draw_count && original->count==0 &&
+            !probe_face && !tracing_face() && !draw_resources_.writes_storage && draw_resources_.images.empty() &&
+            !st_.masks.masks && !st_.depth_stencil.depth_write && !st_.depth_stencil.stencil_test &&
+            !st_.stages[static_cast<int>(Stage::Geometry)] && !st_.stages[static_cast<int>(Stage::TessControl)] &&
+            !st_.stages[static_cast<int>(Stage::TessEval)];
+        warm=warm_take(h,empty?&timeout:nullptr);
+        if(timeout){deferred_empty_pipeline_=true;return VK_NULL_HANDLE;}
         if (warm && warm->pipeline) {
             ++prof_warm_taken_;
             return pipelines_[h] = warm->pipeline;
@@ -7720,7 +7729,8 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             p = result.pipeline;
             created = result.status;
         } else {
-            const auto result = build();
+            PipelineBuild result;
+            if(cold_first::measure())cold_first::frame.synchronous([&]{result=build();});else result=build();
             p = result.pipeline;
             created = result.status;
         }
@@ -7854,6 +7864,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     }
     if (pipelines_.size() % 100 == 99) NVN_LOG("%zu pipelines\n", pipelines_.size() + 1);
     if (p) driver_cache_.note_created(frame_);
+    if(cold_first::observe()){++cold_first::pipes;cold_first::pso_us+=created_us;if(!p)++cold_first::pipe_errors;}
     return pipelines_[h] = p;
 }
 
@@ -8313,6 +8324,13 @@ void Executor::draw(const cmd::Draw& in) {
         LoadTimer timer(*this, kLdShader);
         while (st_.pending_stages) {
             const int s = std::countr_zero(st_.pending_stages);
+            if(cold_first::budget_on() && shadow_pass() && NVN_FLAG("no_shadows") &&
+               !cold_shadow_stage_ready(*st_.stages[s])){
+                // This draw already returns below under the existing shadow policy.
+                // Do not reevaluate a mutable flag after deciding to defer.
+                maybe_split();
+                return;
+            }
             if (!ensure_translated(*st_.stages[s])) {
                 if (hunt_.probe) ++hunt_.shader_failures;
                 g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -8962,10 +8980,11 @@ void Executor::draw(const cmd::Draw& in) {
         }
     }
     const bool face_probed = p != VK_NULL_HANDLE;
-    if (!p) p = pipeline(d, rp_, l, rp_color_count_, rp_samples_);
+    if (!p) p = pipeline(d, rp_, l, rp_color_count_, rp_samples_,false,&in);
     st_.color.blend_enable = saved_blend;
     st_.depth_stencil = saved_depth;
     if (!p) {
+        if(deferred_empty_pipeline_){deferred_empty_pipeline_=false;return;}
         skip_draw(7);  // (pipeline)
         return;
     }
@@ -12256,7 +12275,7 @@ long available_kb() {
 }  // namespace
 
 // Claim the key before a foreground build. If warm-up already owns it, join its publication.
-std::optional<Executor::PipelineBuild> Executor::warm_take(uint64_t h) {
+std::optional<Executor::PipelineBuild> Executor::warm_take(uint64_t h, bool* optional_timeout) {
     if (!warm_started_) return {};
     PipelineFuture build;
     {
@@ -12264,8 +12283,14 @@ std::optional<Executor::PipelineBuild> Executor::warm_take(uint64_t h) {
         warm_done_.insert(h);
         auto it = warm_builds_.find(h);
         if (it == warm_builds_.end()) return {};
-        build = std::move(it->second);
-        warm_builds_.erase(it);
+        build = it->second;
+        if(!optional_timeout)warm_builds_.erase(it);
+    }
+    if(optional_timeout){
+        const bool done=cold_first::frame.bounded(1,[&]{return build.wait_for(std::chrono::seconds(0))==std::future_status::ready;},
+            [&](auto deadline){return build.wait_until(deadline)==std::future_status::ready;});
+        if(!done){*optional_timeout=true;return {};}
+        std::lock_guard lock(warm_mutex_);warm_builds_.erase(h);
     }
     if (build.wait_for(std::chrono::seconds(0)) != std::future_status::ready) ++prof_warm_waits_;
     return await_pipeline(build);
@@ -12273,7 +12298,10 @@ std::optional<Executor::PipelineBuild> Executor::warm_take(uint64_t h) {
 
 Executor::PipelineBuild Executor::await_pipeline(const PipelineFuture& build) {
     const auto start = std::chrono::steady_clock::now();
-    auto result = build.get();
+    PipelineBuild result;
+    if(cold_first::measure() && build.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
+        cold_first::frame.mandatory(1,[&]{result=build.get();});
+    else result=build.get();
     g_drop_stats.pipeline_wait_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - start).count(), std::memory_order_relaxed);
     return result;
@@ -13961,6 +13989,8 @@ void next_frame() {
     note_max(g_drop_stats.run_max_ns, g_executor.frame_run_ns_);
     g_last_frame_run_ns.store(g_executor.frame_run_ns_, std::memory_order_relaxed);
     g_executor.frame_run_ns_ = 0;
+    if(cold_first::measure()){auto& b=cold_first::frame;cold_first::joins_us+=b.required.count()/1000;cold_first::synchronous_us+=b.sync.count()/1000;cold_first::deferred+=b.late[0]+b.late[1];b.finish(g_executor.frame_);if(cold_first::observe())cold_first::progress(g_executor.frame_);}
+    if(cold_first::pretranslate())cold_first::created_report(g_executor.frame_);
     g_executor.frame_++;
     g_executor.profile_frame();
 }

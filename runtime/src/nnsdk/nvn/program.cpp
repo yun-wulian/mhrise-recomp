@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/experiment/record_prep/cold/budget.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nvnProgram*: el motor usa un programa por etapa. Cada etapa trae su código (dirección de GPU =
 // de CPU, dentro de un memory pool) y su sección de control. Al fijar los shaders se traducen a
@@ -38,6 +39,7 @@
 #include "nvn_shader.h"
 #include "nvn_traductor_huella.h"  // NVN_TRADUCTOR_HUELLA (la genera runtime/recompiler/CMakeLists.txt)
 
+#include "nnsdk/nvn/experiment/record_prep/cold/created_state.inc"
 namespace {
 
 struct ShaderData {
@@ -635,6 +637,15 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     }
     // The graphics worker only fills the translation cache. The consuming stage builds its
     // Vulkan module once; compute prefetch still needs a module to warm its pipeline.
+    if(cold_first::observe()){
+        if(!ok)++cold_first::shader_errors;
+        else if(cached)++cold_first::shader_hits;
+        else if(t_prefetch){++cold_first::shaders_bg;cold_first::shader_bg_us+=us;}
+        else{++cold_first::shaders_fg;cold_first::shader_fg_us+=us;}
+    }
+    if((cold_first::certify() || cold_first::pretranslate()) && work==TranslationWork::Module && ok && cacheable &&
+       out.shader.stage!=nvnshader::Stage::Compute && previous_stores==~0ull && !input_topology && !safe && !input_types)
+        created_test::observe_module({key.a,key.b},cached);
     if (work == TranslationWork::PopulateCache || (!ok && t_prefetch)) return ok;
     if (!ok) {
         int n = g_failed++;
@@ -877,6 +888,7 @@ void prefetch(uint64_t code, const void* control) {
 struct AsyncShader {
     nvn::spirv_cache::Key key;
     Snapshot snapshot;
+    bool created{};
 };
 std::mutex g_async_mutex;
 std::condition_variable g_async_cv;
@@ -908,18 +920,34 @@ void async_shader_loop() {
         stage.code = reinterpret_cast<uint64_t>(job.snapshot.code.data());
         stage.control = job.snapshot.control.data();
         set_stage_constants(stage);
-        translate_stage(stage, ~0ull, 0, job.snapshot.code.size(), 0, 0, TranslationWork::PopulateCache);
+        const bool ok=translate_stage(stage, ~0ull, 0, job.snapshot.code.size(), 0, 0, TranslationWork::PopulateCache);
+        if(cold_first::pretranslate()){
+            std::lock_guard guard(created_test::mu);created_test::Id id{job.key.a,job.key.b};
+            if(created_test::issued.contains(id)){if(ok)created_test::completed.insert(id);created_test::event(ok?"worker_cached":"worker_failed",id);}
+        }
         finish_translation(job.key);
     }
 }
 
-void enqueue_translation(const nvn::spirv_cache::Key& key, Snapshot snapshot) {
+void enqueue_translation(const nvn::spirv_cache::Key& key, Snapshot snapshot, bool created=false) {
     {
         std::lock_guard lock(g_async_mutex);
-        if (!g_async_pending.insert(key).second) return;
+        if(created){
+            size_t bytes=snapshot.code.size()+snapshot.control.size();
+            for(const auto& job:g_async_queue)bytes+=job.snapshot.code.size()+job.snapshot.control.size();
+            if(g_async_queue.size()>=8 || bytes>2u*1024*1024){created_test::event("queue_full",{key.a,key.b});return;}
+        }
+        if(!g_async_pending.insert(key).second){if(created)created_test::event("already_pending",{key.a,key.b});return;}
+        if(created){
+            std::lock_guard guard(created_test::mu);created_test::issued.emplace(key.a,key.b);created_test::event("queued",{key.a,key.b});
+        }
         static std::once_flag started;
         std::call_once(started, [] { std::thread(async_shader_loop).detach(); });
-        g_async_queue.push_back({key, std::move(snapshot)});
+        if(created || !cold_first::pretranslate())g_async_queue.push_back({key,std::move(snapshot),created});
+        else {
+            auto first_optional=std::find_if(g_async_queue.begin(),g_async_queue.end(),[](const AsyncShader& s){return s.created;});
+            g_async_queue.insert(first_optional,{key,std::move(snapshot),false});
+        }
     }
     g_async_cv.notify_one();
 }
@@ -969,6 +997,16 @@ int nvn::translate_or_queue(ProgramStage& stage) {
     return 1;
 }
 
+bool nvn::cold_shadow_stage_ready(ProgramStage& stage){
+    if(!stage.queued)return true;
+    // Queued flags and cache keys stay intact on timeout. The next real bind/draw
+    // still joins, claims, or retries the exact original compilation.
+    std::unique_lock lock(g_async_mutex,std::try_to_lock);
+    if(!lock.owns_lock()){++cold_first::frame.late[0];return false;}
+    auto done=[&]{return !g_async_pending.contains(stage.cache_key);};
+    return cold_first::frame.bounded(0,done,[&](auto deadline){return g_async_done.wait_until(lock,deadline,done);});
+}
+
 bool nvn::ensure_translated(ProgramStage& stage) {
     std::optional<spirv_cache::Key> claimed;
     if (stage.queued) {
@@ -981,14 +1019,16 @@ bool nvn::ensure_translated(ProgramStage& stage) {
             claimed = it->key;
             g_async_queue.erase(it);
         } else {
-            g_async_done.wait(lock, [&] { return !g_async_pending.contains(stage.cache_key); });
+            auto done=[&]{return !g_async_pending.contains(stage.cache_key);};
+            if(cold_first::measure() && !done())cold_first::frame.mandatory(0,[&]{g_async_done.wait(lock,done);});
+            else g_async_done.wait(lock,done);
         }
         stage.queued = false;
     }
     if (!stage.tried) {
         stage.tried = true;
         set_stage_constants(stage);
-        translate_stage(stage);
+        if(cold_first::measure())cold_first::frame.synchronous([&]{translate_stage(stage);});else translate_stage(stage);
     }
     if (claimed) finish_translation(*claimed);
     return stage.module != VK_NULL_HANDLE;
@@ -1275,6 +1315,7 @@ void nvnProgramFinalize(void* program) {
     if (auto entry = g_programs.take(program)) release_program_stages(entry->program);
 }
 
+#include "nnsdk/nvn/experiment/record_prep/cold/created_func.inc"
 nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* stages) {
     if (count < 0 || (count && !stages)) return 0;
     static std::atomic<uint64_t> serial{0};
@@ -1297,7 +1338,10 @@ nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* st
         release_program_stages(entry->program);
         install(*entry);
     }
-    for (int k = 0; k < count; ++k) prefetch(stages[k].code, stages[k].control);
+    for(int k=0;k<count;++k){
+        prefetch(stages[k].code,stages[k].control);
+        if(cold_first::pretranslate())created_graphics(stages[k]);
+    }
     return 1;
 }
 void nvnProgramSetDebugLabel(void*, const char*) {}
