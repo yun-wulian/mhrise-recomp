@@ -1,0 +1,4 @@
+[nvn] switch watch_per_page: off
+[nvn] switch no_print_prefetch: off
+LOOK_SELFTEST OK hazards=8 clean=3 CPU-alias/kernel-write/remap/publication invalidated; sampled/vertex/index/full/command summary verified
+selftest rc=0

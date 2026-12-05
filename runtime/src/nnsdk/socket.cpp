@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/lookahead/io_scope.h"
 // nn::socket (y su API en C, nnsocket*): una consola sin red. Los descriptores son fds reales de bionic, así
 // Poll/Select/Close valen igual para sockets y para los eventfd que el juego sí necesita sin red: el
 // PhysicalSocketServer de WebRTC aborta si EventFd falla y gRPC despierta su poller con otro.
@@ -384,6 +385,7 @@ int do_sockname(int fd, void* addr, unsigned* len, bool peer) {
 }
 
 ssize_t do_recvfrom(int fd, void* buf, size_t n, int flags, void* addr, unsigned* len) {
+    nnsdk::watch::BlockWrite inflight(uintptr_t(buf),n);
     nnsdk::watch::before_kernel_write(buf, n);
     sockaddr_storage ss{};
     socklen_t sl = sizeof ss;

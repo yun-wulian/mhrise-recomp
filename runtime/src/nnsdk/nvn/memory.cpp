@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/lookahead/look_source.h"
 // nvnMemoryPool*: la memoria la pone el juego (SetStorage). Como dirección de GPU usamos la
 // misma dirección de CPU: así cualquier dirección que el juego pase en un comando se lee directo.
 //
@@ -191,6 +192,7 @@ nvn::Boolean nvnMemoryPoolMapVirtual(void* pool, int count, const MappingRequest
         if (!nvn::publish_virtual_pool(pool)) return 0;
         mapping.lock();
     }
+    ahead::Publication remapping;
     for (int k = 0; k < count; k++) {
         const MappingRequest& r = requests[k];
         if (r.virtual_offset < 0 || r.size > v->size || static_cast<uint64_t>(r.virtual_offset) > v->size - r.size) {

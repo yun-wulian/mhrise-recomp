@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/lookahead/look_source.h"
 // nvnTextureBuilder*, nvnTexture*, nvnTextureView*, nvnTexturePool*, nvnSamplerBuilder*, nvnSampler*,
 // nvnSamplerPool* y los handles del dispositivo. Las imágenes de Vulkan las crea el ejecutor cuando
 // hacen falta; aquí solo se guarda la descripción y dónde están los texels en memoria del juego.
@@ -127,6 +128,7 @@ void write_texels(nvn::Texture& t, const TextureViewDesc* view, const nvn::CopyR
         return;
     }
     if (!nvn::before_guest_texture_access(t.storage, t.layout.total_size())) return;
+    ahead::Publication texel_write;
     const auto* src = static_cast<const uint8_t*>(data);
     for (uint32_t k = 0; k < r.layers; k++) {
         uint8_t* level = level_storage(t, r, r.layer + k);
@@ -731,7 +733,8 @@ void nvnTexturePoolRegisterTexture(void* pool, int id, const void* texture, cons
     if (!p || id < 0 || id >= p->count) return;
     const auto owner = nvn::g_textures.acquire(texture);
     const auto entry = nvn::TexturePoolEntry{owner ? owner->ref : nvn::ResourceRef<nvn::Texture>{}, view ? *view : TextureViewDesc{}};
-    p->register_texture(id, entry);
+    {ahead::Publication registering;
+    p->register_texture(id, entry);}
     {  // DEPURACIÓN: ¿limita el juego los niveles al registrar (streaming)?
         static std::atomic<unsigned> with_levels{}, total{};
         const unsigned registered = total.fetch_add(1, std::memory_order_relaxed) + 1;

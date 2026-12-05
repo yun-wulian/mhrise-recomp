@@ -1,0 +1,823 @@
+{
+  "scene": "Elgado port, game save clone, 1280x720 offscreen Turnip. No frequency, affinity or priority overrides.",
+  "fresh_order": [
+    "final-b1",
+    "final-a1",
+    "final-a2",
+    "final-b2",
+    "mip-b1",
+    "mip-a1",
+    "mip-b2"
+  ],
+  "frames_per_fresh_run": 1536,
+  "fresh_groups": {
+    "baseline": {
+      "critical_ms": 12.556938,
+      "commands_ms": 12.2531705,
+      "cmdwall_ms": 12.4394295,
+      "cpu_ms": 12.37262125,
+      "worker_ms": 0.0,
+      "sum_cpu_ms": 12.37262125,
+      "process_ms": 48.05894975,
+      "frame_ms": 16.6667425,
+      "draws": 2866.085,
+      "dispatch": 104.015,
+      "texture_hits": 0.0,
+      "vertex_hits": 0.0,
+      "index_hits": 0.0,
+      "compact_lists": 0.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 998400.0,
+      "cpu6_khz": 4396800.0,
+      "cmd_cycles_draw": 17628.617160275906,
+      "worker_cycles_draw": 0.0,
+      "submit_cycles_draw": 17764.611823892574,
+      "process_user_Gcycles_per_s": 5.236742444980175,
+      "process_user_cycles_per_draw_estimate": 30443.76576206547,
+      "render_cycles_draw": 17764.611823892574,
+      "critical_p95_ms": 14.21115,
+      "critical_p99_ms": 16.6613,
+      "frame_p95_ms": 17.43485,
+      "frame_p99_ms": 18.87265,
+      "critical_p50_ms": 12.405850000000001,
+      "over20_frames": 23,
+      "total_frames": 3072
+    },
+    "lookahead": {
+      "critical_ms": 12.35774325,
+      "commands_ms": 11.21722575,
+      "cmdwall_ms": 11.9226485,
+      "cpu_ms": 11.64607475,
+      "worker_ms": 6.497061,
+      "sum_cpu_ms": 18.18953,
+      "process_ms": 45.95069075000001,
+      "frame_ms": 16.71214075,
+      "draws": 2962.8925,
+      "dispatch": 104.015,
+      "texture_hits": 721.1425,
+      "vertex_hits": 963.265,
+      "index_hits": 1.8675,
+      "compact_lists": 2.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 1891200.0,
+      "cpu6_khz": 4483200.0,
+      "cmd_cycles_draw": 15205.284180496446,
+      "worker_cycles_draw": 4417.781452252591,
+      "submit_cycles_draw": 15789.317056902735,
+      "process_user_Gcycles_per_s": 6.506619750857668,
+      "process_user_cycles_per_draw_estimate": 36702.05791033266,
+      "render_cycles_draw": 20207.098509155327,
+      "critical_p95_ms": 19.3882,
+      "critical_p99_ms": 21.67745,
+      "frame_p95_ms": 20.843449999999997,
+      "frame_p99_ms": 22.135550000000002,
+      "critical_p50_ms": 10.915849999999999,
+      "over20_frames": 259,
+      "total_frames": 3072
+    },
+    "baseline_mip_comparison": {
+      "critical_ms": 12.8458005,
+      "commands_ms": 12.598829,
+      "cmdwall_ms": 12.735546,
+      "cpu_ms": 12.71182,
+      "worker_ms": 0.0,
+      "sum_cpu_ms": 12.71182,
+      "process_ms": 48.456241500000004,
+      "frame_ms": 16.6668015,
+      "draws": 2894.075,
+      "dispatch": 104.0,
+      "texture_hits": 0.0,
+      "vertex_hits": 0.0,
+      "index_hits": 0.0,
+      "compact_lists": 0.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 998400.0,
+      "cpu6_khz": 4396800.0,
+      "cmd_cycles_draw": 17766.782796744723,
+      "worker_cycles_draw": 0.0,
+      "submit_cycles_draw": 17892.353302998206,
+      "process_user_Gcycles_per_s": 5.35683710275908,
+      "process_user_cycles_per_draw_estimate": 30849.69831794984,
+      "render_cycles_draw": 17892.353302998206,
+      "critical_p95_ms": 14.0076,
+      "critical_p99_ms": 15.7875,
+      "frame_p95_ms": 16.6884,
+      "frame_p99_ms": 16.7298,
+      "critical_p50_ms": 12.7128,
+      "over20_frames": 1,
+      "total_frames": 1536
+    },
+    "lookahead_with_mip": {
+      "critical_ms": 11.96553675,
+      "commands_ms": 11.1709295,
+      "cmdwall_ms": 11.53099825,
+      "cpu_ms": 11.593324500000001,
+      "worker_ms": 6.740445,
+      "sum_cpu_ms": 18.450982500000002,
+      "process_ms": 46.807565749999995,
+      "frame_ms": 16.702928,
+      "draws": 2982.6400000000003,
+      "dispatch": 104.015,
+      "texture_hits": 727.6025,
+      "vertex_hits": 981.335,
+      "index_hits": 1.9849999999999999,
+      "compact_lists": 2.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 1785600.0,
+      "cpu6_khz": 4353600.0,
+      "cmd_cycles_draw": 14991.136951371293,
+      "worker_cycles_draw": 4509.02179410892,
+      "submit_cycles_draw": 15570.695593919141,
+      "process_user_Gcycles_per_s": 6.542643678430313,
+      "process_user_cycles_per_draw_estimate": 36648.79588139772,
+      "full_hits": 7.1433333333333335,
+      "full_calls": 29.229791666666667,
+      "render_cycles_draw": 20079.71738802806,
+      "critical_p95_ms": 19.080350000000003,
+      "critical_p99_ms": 21.93795,
+      "frame_p95_ms": 20.1948,
+      "frame_p99_ms": 22.140900000000002,
+      "critical_p50_ms": 11.101199999999999,
+      "over20_frames": 208,
+      "total_frames": 3072
+    }
+  },
+  "individual_runs": {
+    "final-b1": {
+      "critical_ms": 12.382404000000001,
+      "commands_ms": 11.248139,
+      "cmdwall_ms": 11.959662999999999,
+      "cpu_ms": 11.667888000000001,
+      "worker_ms": 6.594926,
+      "sum_cpu_ms": 18.285541000000002,
+      "process_ms": 46.0609885,
+      "frame_ms": 16.696984,
+      "draws": 3006.58,
+      "dispatch": 104.0,
+      "texture_hits": 726.72,
+      "vertex_hits": 982.905,
+      "index_hits": 2.0,
+      "compact_lists": 2.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 1785600.0,
+      "cpu6_khz": 4512000.0,
+      "cmd_cycles_draw": 15062.07659556473,
+      "worker_cycles_draw": 4522.162762093386,
+      "submit_cycles_draw": 15634.229137505532,
+      "process_user_Gcycles_per_s": 6.58456805399791,
+      "process_user_cycles_per_draw_estimate": 36567.271599130654,
+      "tails": {
+        "critical": {
+          "n": 1536.0,
+          "p50_ms": 10.9017,
+          "p95_ms": 19.3137,
+          "p99_ms": 21.7528,
+          "over20": 55.0
+        },
+        "commands": {
+          "n": 1536.0,
+          "p50_ms": 10.4206,
+          "p95_ms": 18.2616,
+          "p99_ms": 20.8524,
+          "over20": 37.0
+        },
+        "frame": {
+          "n": 1536.0,
+          "p50_ms": 16.6671,
+          "p95_ms": 20.8192,
+          "p99_ms": 22.1176,
+          "over20": 116.0
+        }
+      },
+      "rails": [
+        {
+          "name": "power.cpu-l_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.cpu-m_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-0_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-2_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-4_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.gpu_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.nsp_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        }
+      ],
+      "render_cycles_draw": 20156.39189959892
+    },
+    "final-a1": {
+      "critical_ms": 13.044982000000001,
+      "commands_ms": 12.7622575,
+      "cmdwall_ms": 12.9255835,
+      "cpu_ms": 12.879542,
+      "worker_ms": 0.0,
+      "sum_cpu_ms": 12.879542,
+      "process_ms": 48.532289,
+      "frame_ms": 16.66675,
+      "draws": 2942.825,
+      "dispatch": 104.03,
+      "texture_hits": 0.0,
+      "vertex_hits": 0.0,
+      "index_hits": 0.0,
+      "compact_lists": 0.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 998400.0,
+      "cpu6_khz": 4396800.0,
+      "cmd_cycles_draw": 17737.70284663357,
+      "worker_cycles_draw": 0.0,
+      "submit_cycles_draw": 17867.51495815136,
+      "process_user_Gcycles_per_s": 5.432978918222835,
+      "process_user_cycles_per_draw_estimate": 30769.788004822047,
+      "tails": {
+        "critical": {
+          "n": 1536.0,
+          "p50_ms": 12.8912,
+          "p95_ms": 13.9231,
+          "p99_ms": 16.0011,
+          "over20": 1.0
+        },
+        "commands": {
+          "n": 1536.0,
+          "p50_ms": 12.6718,
+          "p95_ms": 13.393,
+          "p99_ms": 15.4483,
+          "over20": 0.0
+        },
+        "frame": {
+          "n": 1536.0,
+          "p50_ms": 16.6668,
+          "p95_ms": 16.6933,
+          "p99_ms": 17.4427,
+          "over20": 3.0
+        }
+      },
+      "rails": [
+        {
+          "name": "power.cpu-l_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.cpu-m_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-0_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-2_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-4_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.gpu_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.nsp_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        }
+      ],
+      "render_cycles_draw": 17867.51495815136
+    },
+    "final-a2": {
+      "critical_ms": 12.068894,
+      "commands_ms": 11.744083499999999,
+      "cmdwall_ms": 11.9532755,
+      "cpu_ms": 11.865700499999999,
+      "worker_ms": 0.0,
+      "sum_cpu_ms": 11.865700499999999,
+      "process_ms": 47.5856105,
+      "frame_ms": 16.666735000000003,
+      "draws": 2789.3450000000003,
+      "dispatch": 104.0,
+      "texture_hits": 0.0,
+      "vertex_hits": 0.0,
+      "index_hits": 0.0,
+      "compact_lists": 0.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 998400.0,
+      "cpu6_khz": 4396800.0,
+      "cmd_cycles_draw": 17519.531473918243,
+      "worker_cycles_draw": 0.0,
+      "submit_cycles_draw": 17661.708689633786,
+      "process_user_Gcycles_per_s": 5.040505971737516,
+      "process_user_cycles_per_draw_estimate": 30117.743519308893,
+      "tails": {
+        "critical": {
+          "n": 1536.0,
+          "p50_ms": 11.9205,
+          "p95_ms": 14.4992,
+          "p99_ms": 17.3215,
+          "over20": 3.0
+        },
+        "commands": {
+          "n": 1536.0,
+          "p50_ms": 11.6934,
+          "p95_ms": 13.4785,
+          "p99_ms": 15.2014,
+          "over20": 1.0
+        },
+        "frame": {
+          "n": 1536.0,
+          "p50_ms": 16.6669,
+          "p95_ms": 18.1764,
+          "p99_ms": 20.3026,
+          "over20": 20.0
+        }
+      },
+      "rails": [
+        {
+          "name": "power.cpu-l_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.cpu-m_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-0_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-2_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-4_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.gpu_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.nsp_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        }
+      ],
+      "render_cycles_draw": 17661.708689633786
+    },
+    "final-b2": {
+      "critical_ms": 12.3330825,
+      "commands_ms": 11.1863125,
+      "cmdwall_ms": 11.885634,
+      "cpu_ms": 11.6242615,
+      "worker_ms": 6.399196,
+      "sum_cpu_ms": 18.093519,
+      "process_ms": 45.840393000000006,
+      "frame_ms": 16.7272975,
+      "draws": 2919.205,
+      "dispatch": 104.03,
+      "texture_hits": 715.565,
+      "vertex_hits": 943.625,
+      "index_hits": 1.7349999999999999,
+      "compact_lists": 2.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 1996800.0,
+      "cpu6_khz": 4454400.0,
+      "cmd_cycles_draw": 15348.491765428163,
+      "worker_cycles_draw": 4313.400142411796,
+      "submit_cycles_draw": 15944.404976299938,
+      "process_user_Gcycles_per_s": 6.428671447717426,
+      "process_user_cycles_per_draw_estimate": 36836.84422153466,
+      "tails": {
+        "critical": {
+          "n": 1536.0,
+          "p50_ms": 10.93,
+          "p95_ms": 19.4627,
+          "p99_ms": 21.6021,
+          "over20": 58.0
+        },
+        "commands": {
+          "n": 1536.0,
+          "p50_ms": 10.4038,
+          "p95_ms": 18.2161,
+          "p99_ms": 20.6676,
+          "over20": 33.0
+        },
+        "frame": {
+          "n": 1536.0,
+          "p50_ms": 16.667,
+          "p95_ms": 20.8677,
+          "p99_ms": 22.1535,
+          "over20": 143.0
+        }
+      },
+      "rails": [
+        {
+          "name": "power.cpu-l_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.cpu-m_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-0_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-2_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-4_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.gpu_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.nsp_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        }
+      ],
+      "render_cycles_draw": 20257.805118711734
+    },
+    "mip-b1": {
+      "critical_ms": 12.440409500000001,
+      "commands_ms": 11.3565155,
+      "cmdwall_ms": 12.0001915,
+      "cpu_ms": 11.777803,
+      "worker_ms": 6.5874635,
+      "sum_cpu_ms": 18.4276125,
+      "process_ms": 46.5890115,
+      "frame_ms": 16.738776,
+      "draws": 2943.53,
+      "dispatch": 104.0,
+      "texture_hits": 727.985,
+      "vertex_hits": 979.3900000000001,
+      "index_hits": 2.0,
+      "compact_lists": 2.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 1785600.0,
+      "cpu6_khz": 4339200.0,
+      "cmd_cycles_draw": 15344.618641574401,
+      "worker_cycles_draw": 4579.901090622368,
+      "submit_cycles_draw": 15923.434260779923,
+      "process_user_Gcycles_per_s": 6.5700626895647485,
+      "process_user_cycles_per_draw_estimate": 37361.537904007055,
+      "tails": {
+        "critical": {
+          "n": 1536.0,
+          "p50_ms": 11.0033,
+          "p95_ms": 19.6947,
+          "p99_ms": 21.9121,
+          "over20": 66.0
+        },
+        "commands": {
+          "n": 1536.0,
+          "p50_ms": 10.4989,
+          "p95_ms": 18.6084,
+          "p99_ms": 20.9156,
+          "over20": 39.0
+        },
+        "frame": {
+          "n": 1536.0,
+          "p50_ms": 16.667,
+          "p95_ms": 20.9098,
+          "p99_ms": 22.1358,
+          "over20": 146.0
+        }
+      },
+      "full_hits": 6.871666666666667,
+      "full_calls": 29.221666666666668,
+      "rails": [
+        {
+          "name": "power.cpu-l_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.cpu-m_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-0_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-2_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-4_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.gpu_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.nsp_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        }
+      ],
+      "render_cycles_draw": 20503.33535140229
+    },
+    "mip-a1": {
+      "critical_ms": 12.8458005,
+      "commands_ms": 12.598829,
+      "cmdwall_ms": 12.735546,
+      "cpu_ms": 12.71182,
+      "worker_ms": 0.0,
+      "sum_cpu_ms": 12.71182,
+      "process_ms": 48.456241500000004,
+      "frame_ms": 16.6668015,
+      "draws": 2894.075,
+      "dispatch": 104.0,
+      "texture_hits": 0.0,
+      "vertex_hits": 0.0,
+      "index_hits": 0.0,
+      "compact_lists": 0.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 998400.0,
+      "cpu6_khz": 4396800.0,
+      "cmd_cycles_draw": 17766.782796744723,
+      "worker_cycles_draw": 0.0,
+      "submit_cycles_draw": 17892.353302998206,
+      "process_user_Gcycles_per_s": 5.35683710275908,
+      "process_user_cycles_per_draw_estimate": 30849.69831794984,
+      "tails": {
+        "critical": {
+          "n": 1536.0,
+          "p50_ms": 12.7128,
+          "p95_ms": 14.0076,
+          "p99_ms": 15.7875,
+          "over20": 0.0
+        },
+        "commands": {
+          "n": 1536.0,
+          "p50_ms": 12.5101,
+          "p95_ms": 13.4045,
+          "p99_ms": 15.0528,
+          "over20": 0.0
+        },
+        "frame": {
+          "n": 1536.0,
+          "p50_ms": 16.6668,
+          "p95_ms": 16.6884,
+          "p99_ms": 16.7298,
+          "over20": 1.0
+        }
+      },
+      "rails": [
+        {
+          "name": "power.cpu-l_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.cpu-m_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-0_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-2_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-4_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.gpu_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.nsp_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        }
+      ],
+      "render_cycles_draw": 17892.353302998206
+    },
+    "mip-b2": {
+      "critical_ms": 11.490663999999999,
+      "commands_ms": 10.985343499999999,
+      "cmdwall_ms": 11.061805,
+      "cpu_ms": 11.408846,
+      "worker_ms": 6.8934265,
+      "sum_cpu_ms": 18.474352500000002,
+      "process_ms": 47.02612,
+      "frame_ms": 16.66708,
+      "draws": 3021.75,
+      "dispatch": 104.03,
+      "texture_hits": 727.22,
+      "vertex_hits": 983.28,
+      "index_hits": 1.97,
+      "compact_lists": 2.0,
+      "scanned_lists": 0.0,
+      "cpu0_khz": 1785600.0,
+      "cpu6_khz": 4368000.0,
+      "cmd_cycles_draw": 14637.655261168184,
+      "worker_cycles_draw": 4438.142497595472,
+      "submit_cycles_draw": 15217.95692705836,
+      "process_user_Gcycles_per_s": 6.515224667295878,
+      "process_user_cycles_per_draw_estimate": 35936.05385878838,
+      "tails": {
+        "critical": {
+          "n": 1536.0,
+          "p50_ms": 11.1991,
+          "p95_ms": 18.466,
+          "p99_ms": 21.9638,
+          "over20": 48.0
+        },
+        "commands": {
+          "n": 1536.0,
+          "p50_ms": 10.7185,
+          "p95_ms": 16.1598,
+          "p99_ms": 21.1139,
+          "over20": 32.0
+        },
+        "frame": {
+          "n": 1536.0,
+          "p50_ms": 16.6668,
+          "p95_ms": 19.4798,
+          "p99_ms": 22.146,
+          "over20": 62.0
+        }
+      },
+      "full_hits": 7.415,
+      "full_calls": 29.237916666666667,
+      "rails": [
+        {
+          "name": "power.cpu-l_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.cpu-m_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-0_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-2_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.debug-4_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.gpu_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        },
+        {
+          "name": "power.nsp_uws",
+          "n": "145",
+          "low": "0.000000",
+          "high": "0.000000"
+        }
+      ],
+      "render_cycles_draw": 19656.099424653832
+    }
+  },
+  "field_windows": {
+    "near_3075draw_20ms": {
+      "fps": 46.349999999999994,
+      "draws": 3077.25,
+      "commands_cpu_ms": 20.2255,
+      "fingerprint_stage_ms": 3.473
+    },
+    "30_to_40fps_at_least_2500_draws": {
+      "fps": 34.6,
+      "draws": 3114.6,
+      "commands_cpu_ms": 27.128,
+      "fingerprint_stage_ms": 4.06
+    }
+  },
+  "baseline_sha256": "c0ecc0cce13b79e6f33f1382c05c1117bac81be55abe09cdb275bd4283ea25ef",
+  "candidate_sha256": "b9ed01de5b6807345f604f2c8b9855fd5863a83b528b93fba963575829347250",
+  "full_mip_variant_sha256": "d3915228a319e9f1e7702db15fa4da5b2a0e5f759ad821e41c9d276faee88d99",
+  "measurement": "cycles_draw = hardware cpu-cycles:u on thread divided by all actual draws, includes dispatch and other commands. Combined render cycles omit guest recorder threads. process_user_Gcycles_per_s is a separate 28 s process-wide simpleperf reading. Per-cluster frequencies are snapshots in kHz. Compare medians of adjacent ABBA/BAAB blocks for paired data. Fresh-group figures average per-process medians of 32-frame means; tails use individual frames. Use fresh groups to charge page protections, recording and startup choices to the corresponding implementation. All observed rail counters zero; power unavailable.",
+  "flags": {
+    "1": "texture",
+    "2": "vertex and index",
+    "8": "plan only",
+    "16": "validated prior digest",
+    "32": "executor only",
+    "64": "record-time declaration summary",
+    "128": "large resources only",
+    "256": "due-date scheduling of full per-mip audits"
+  }
+}

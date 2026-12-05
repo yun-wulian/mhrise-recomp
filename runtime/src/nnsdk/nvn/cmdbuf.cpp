@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/lookahead/record_summary.h"
 // nvnCommandBuffer*: graba los comandos en una CommandList propia (commands.h). La memoria de
 // comandos y de control que aporta el juego no se usa; el handle que recibe es el puntero a la lista.
 
@@ -165,6 +166,7 @@ template <typename T>
 void add(CommandList& list, T&& c) {
     if (list.commands.size() == list.commands.capacity()) [[unlikely]]
         grow(list);
+    nvn::ahead_lists::note(list,c);
     list.commands.emplace_back(std::in_place_type<std::decay_t<T>>, std::forward<T>(c));
 }
 template <typename T>
@@ -209,6 +211,7 @@ void clear_texture(void* cmd, const void* texture, const void* view, const CopyR
 
 void nvn::recycle_command_list(CommandList* list) {
     if (!list) return;
+    nvn::ahead_lists::release(list);
     if (!g_recycle.load(std::memory_order_relaxed) || list->commands.capacity() == 0) {  // sin memoria: no sirve
         delete list;
         return;
@@ -271,6 +274,7 @@ void nvnCommandBufferBeginRecording(void* cmd) {
     if (CommandBuffer* cb = find(cmd)) {
         recycle_command_list(cb->recording);  // una grabación sin EndRecording: nunca llegó a la cola
         cb->recording = new_list(cb->last_size);
+    nvn::ahead_lists::begin(cb->recording);
     }
 }
 uint64_t nvnCommandBufferEndRecording(void* cmd) {
@@ -278,6 +282,7 @@ uint64_t nvnCommandBufferEndRecording(void* cmd) {
     if (!cb || !cb->recording) return 0;
     CommandList* list = cb->recording;
     cb->recording = nullptr;
+    nvn::ahead_lists::end(list);
     cb->last_size = list->commands.size();
     cb->lists.push_back({cb->control, list});
     int64_t live = ++g_live_lists;

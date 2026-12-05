@@ -1,3 +1,5 @@
+#include "nnsdk/nvn/lookahead/look_source.h"
+#include "nnsdk/nvn/lookahead/io_scope.h"
 // El heap de la aplicación (SetMemoryHeapSize / AllocateMemoryBlock) y QueryMemoryInfo. El nninitStartup de MH Rise
 // pide toda la memoria libre como heap ((disponible - usada) redondeado a 2 MB), saca de ahí 8 MB para su malloc
 // (StandardAllocator) y el motor se queda luego con todo lo que sobra del heap (total - asignado) en un bloque.
@@ -101,6 +103,7 @@ bool reserve() {
     g_map = reinterpret_cast<uintptr_t>(p);
     g_base = round_up(g_map, kHeapUnit);
     if (g_fd >= 0) nnsdk::watch::init_heap(g_map, size);
+    if(g_fd>=0) ahead::open_reader(g_fd,size);
     printf("[nnsdk] heap: %zu MB de memoria virtual reservados en 0x%lx%s\n", kTotalMemory / kMB, g_base,
            g_fd >= 0 ? " (memfd)" : "");
     return true;
@@ -125,6 +128,7 @@ void add_free(uintptr_t address, size_t size) {
 }
 
 void discard(uintptr_t address, size_t size) {
+    nnsdk::watch::BlockWrite inflight(uintptr_t(address),size);
     nnsdk::watch::heap_changed(address, size);  // las páginas pasan a ceros sin que nadie escriba
     if (g_fd >= 0 &&
         fallocate(g_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(address - g_map), static_cast<off_t>(size)) == 0)
@@ -164,13 +168,16 @@ void QueryMemoryInfo(MemoryInfo* info) {
 }
 
 Result SetMemoryHeapSize(size_t size) {
+    ahead::Publication changing;
     size = round_up(size, kHeapUnit);
     std::lock_guard lock(g_m);
     if (size > kTotalMemory || !reserve()) return Result{kResultOutOfMemory};
     const uintptr_t old_end = g_base + g_heap_size, new_end = g_base + size;
     if (size > g_heap_size) {
+        nnsdk::watch::BlockWrite opening(old_end,size-g_heap_size);
         if (mprotect(reinterpret_cast<void*>(old_end), size - g_heap_size, PROT_READ | PROT_WRITE) != 0)
             return Result{kResultOutOfMemory};
+        nnsdk::watch::heap_opened(old_end,size-g_heap_size);
         add_free(old_end, size - g_heap_size);
     } else if (size < g_heap_size) {
         // Solo si el último hueco cubre toda la cola que se quita.
@@ -186,6 +193,7 @@ Result SetMemoryHeapSize(size_t size) {
     }
     printf("[nnsdk] SetMemoryHeapSize %zu MB (antes %zu MB)\n", size / kMB, g_heap_size / kMB);
     g_heap_size = size;
+    ahead::resize_reader(g_base,size);
     return ResultSuccess;
 }
 

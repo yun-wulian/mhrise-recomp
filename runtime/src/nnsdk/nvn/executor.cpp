@@ -1,3 +1,11 @@
+#include "nnsdk/nvn/lookahead/look_source.h"
+#include "nnsdk/nvn/lookahead/counts.h"
+#include "nnsdk/nvn/lookahead/io_scope.h"
+#include "nnsdk/nvn/lookahead/record_summary.h"
+#include <sys/mman.h>
+#include <unordered_set>
+#include <condition_variable>
+#include <thread>
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ejecutor: reproduce en Vulkan los comandos que el juego envía a la cola NVN. El estado (render
 // targets, programas, buffers, texturas…) es de la cola y persiste entre listas, como en NVN.
@@ -289,11 +297,9 @@ bool prefetch_hashes() { return !NVN_FLAG("no_print_prefetch"); }
 
 // Huella de la memoria de una textura: entera si es pequeña; si no, 64 bytes de cada página de 4 KB
 // (los frames de vídeo cambian enteros; las texturas estáticas no cambian).
-uint64_t content_hash(const Texture& t) {
+uint64_t texture_digest(const uint8_t* p,size_t size,bool prefetch) {
     constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL, kP2 = 0xC2B2AE3D27D4EB4FULL;
-    const size_t size = t.layout.total_size();
-    const uint8_t* p = t.storage;
-    if (size > 64 * 1024) return fingerprint::sampled<4096, 64>(p, size, prefetch_hashes());
+    if (size > 64 * 1024) return fingerprint::sampled<4096, 64>(p, size, prefetch);
     // The small texture signature uses complete 64-bit words.
     if (size >= fingerprint::kMinBytes) return fingerprint::contiguous(p, size & ~size_t{7}, size);
     uint64_t v[4] = {size ^ kP1, size + kP2, size, size - kP1};
@@ -319,6 +325,8 @@ uint64_t content_hash(const Texture& t) {
     h *= kP2;
     return h ^ (h >> 29);
 }
+
+uint64_t content_hash(const Texture& t){return texture_digest(t.storage,t.layout.total_size(),prefetch_hashes());}
 
 // Claves de las cachés (pipelines, vistas, layouts): 8 bytes por paso y mezcla final. Byte a byte, la
 // clave de pipeline (casi 400 bytes) costaba ~0,3 ms por frame en la fábrica.
@@ -714,8 +722,8 @@ uint64_t astc_disk_hash(const uint8_t* p, size_t size) {
     return hash_level_chunks(p, size, nullptr, [](const uint8_t* data, size_t bytes) { return range_hash(data, bytes); });
 }
 
-uint64_t vertex_hash(const uint8_t* p, size_t size) {
-    if (size > kDigestChunk) return fingerprint::sampled<2048, 256>(p, size, prefetch_hashes());
+uint64_t vertex_digest(const uint8_t* p,size_t size,bool prefetch) {
+    if (size > kDigestChunk) return fingerprint::sampled<2048, 256>(p, size, prefetch);
     return level_chunk_hash(p, size);
 }
 
@@ -737,6 +745,11 @@ bool watch_candidate(const Texture& t, bool changed_before) {
     return changed_before || std::max(t.desc.levels, 1) == 1;
 }
 
+uint64_t vertex_hash(const uint8_t* p,size_t n){return vertex_digest(p,n,prefetch_hashes());}
+#include "nnsdk/nvn/lookahead/plan.inc"
+#include "nnsdk/nvn/lookahead/worker.inc"
+#include "nnsdk/nvn/lookahead/bench.inc"
+#include "nnsdk/nvn/lookahead/selftest.inc"
 class BufferCache {
 public:
     struct Entry {
@@ -807,7 +820,7 @@ public:
         uint64_t h;
         {
             HuntCpu::ScopedPhase phase(sampled_draw, HuntCpu::VertexHash);
-            h = vertex_hash(src, size);
+            if (!forecast::worker().use({address,size,0,index_type<0?forecast::vertex:forecast::index},h))h=vertex_hash(src,size);
         }
         if (prof) {
             prof->hashes++;
@@ -3802,6 +3815,8 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (!ready_ && !init()) return false;
     if (deferred_failed_.load(std::memory_order_acquire) && !publish_virtual_pool(nullptr)) return false;
     if (frame_ == trace_frame_ && !retire_fence_copy(true)) return false;
+    auto& bench=forecast::bench;auto& ahead_worker=forecast::worker();std::optional<acount::Start> run_cost,cmd_cost;
+    if(bench.active)run_cost.emplace();
     cpu_publication_ok_ = true;
     auto t0 = std::chrono::steady_clock::now();
     // Perfil de cargas: lo de este envío (lo de fuera de run, p. ej. presentar, también cae aquí).
@@ -3842,6 +3857,19 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (prof_timing_ && prof_timed_frame_ != frame_) prof_timed_frame_ = frame_, prof_timed_frames_++;
     buffer_cache_.prof = prof_timing_ ? &fine_.vtx : nullptr;
     read_flags();
+    ahead_worker.reset(bench.mode,bench.verify,frame_);
+    if(ahead_worker.mode && !ahead_worker.order.empty() && !deferred_submit_.load(std::memory_order_acquire)
+       && !deferred_failed_.load(std::memory_order_acquire) && !g_texel_writes.load(std::memory_order_acquire)){
+        auto& plan=ahead_worker.plan;plan.inherit(st_);
+        for(const auto& [a,o]:overlays_)plan.danger.add(a,o.size);
+        {std::lock_guard lock(wb_mutex_);for(const auto& wb:pending_wb_)plan.danger.add(wb.address,wb.size);}
+        for(const auto& c:pending_clears_)plan.danger.tex(c.texture);
+        for(const auto* t:linear_written_)plan.danger.tex(t);
+        for(const auto& [_,entries]:virtual_writes_)for(const auto& [tex,levels]:entries)plan.danger.tex(tex);
+        {std::lock_guard lock(fence_mutex_);for(const auto& slot:inflight_)for(const auto& st:slot.stamps)plan.danger.add(st.address,16);}
+        g_textures.for_each([&](Texture& t){if(t.gpu_levels || t.no_watch || __atomic_load_n(&t.raw_alias,__ATOMIC_ACQUIRE))plan.danger.tex(&t);});
+        ahead_worker.start(lists);
+    }
     for (const CommandList* list : lists)
         for (const Program* program : list->first_binds) prewarm_graphics(*program);
     begin();
@@ -3849,12 +3877,15 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     apply_astc_results();
     if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
     const auto commands_start_cpu = hunt_.probe ? HuntCpu::now() : 0;
+    if(bench.active)cmd_cost.emplace();
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
     for (cur_list_ = 0; cur_list_ < lists.size(); cur_list_++)
         for (cur_index_ = 0; cur_index_ < lists[cur_list_]->commands.size(); cur_index_++)
             apply(lists[cur_list_]->commands[cur_index_]);
     run_lists_ = nullptr;
+    acount::Work cmd_span{};if(bench.active)cmd_span=cmd_cost->stop();
+    ahead_worker.finish();
     const auto commands_end_cpu = hunt_.probe ? HuntCpu::now() : 0;
     if (!virtual_writes_.empty() && !publish_virtual_pool(nullptr, nullptr, Visibility::Submission)) cpu_publication_ok_ = false;
     finish();
@@ -3915,6 +3946,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     load_period_slow_ += slow;
     load_period_run_ns_ += run_ns;
     load_period_worst_ns_ = std::max(load_period_worst_ns_, run_ns);
+    if(bench.active)bench.add(run_cost->stop(),cmd_span,draws_-draws0,dispatches_-dispatches0);
     load_run_ = LoadProf{};
     return cpu_publication_ok_;
 }
@@ -5232,7 +5264,12 @@ bool Executor::cpu_texture_changed(Texture& t) {
                 const LevelLayout& lv = t.layout.levels[level];
                 const uint8_t* src = t.storage + size_t{layer} * t.layout.layer_size + lv.offset;
                 prof_full_hash_bytes_ += lv.size;
-                if (full_hash(src, lv.size) != t.level_full_hash[size_t{layer} * levels + level]) {
+                uint64_t hash;
+                const auto next=frame_<t.full_check_until ? frame_+1 : t.next_full_check;
+                if(t.gpu_levels || t.no_watch || __atomic_load_n(&t.raw_alias,__ATOMIC_ACQUIRE) ||
+                   !forecast::worker().use({uintptr_t(src),lv.size,t.serial,forecast::full_texture},hash,next))
+                    hash=full_hash(src,lv.size);
+                if(hash!=t.level_full_hash[size_t{layer} * levels + level]) {
                     ++prof_audit_changes_;
                     return true;
                 }
@@ -5240,9 +5277,9 @@ bool Executor::cpu_texture_changed(Texture& t) {
         }
         return false;
     }
-    if (!prof_timing_) return content_hash(t) != t.content_hash;
+    if (!prof_timing_) return forecast::checked_texture(t) != t.content_hash;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool changed = content_hash(t) != t.content_hash;
+    const bool changed = forecast::checked_texture(t) != t.content_hash;
     fine_.tex_hashes++;
     fine_.tex_hash_bytes += t.layout.total_size();
     fine_.tex_hash_ns += ns_since(t0);
@@ -13961,6 +13998,7 @@ void next_frame() {
     note_max(g_drop_stats.run_max_ns, g_executor.frame_run_ns_);
     g_last_frame_run_ns.store(g_executor.frame_run_ns_, std::memory_order_relaxed);
     g_executor.frame_run_ns_ = 0;
+    forecast::bench.onframe(g_executor.frame_);
     g_executor.frame_++;
     g_executor.profile_frame();
 }

@@ -1,0 +1,3 @@
+Performance counter statistics,
+152126821621,cpu-cycles:u,1.861078,GHz,
+Total test time,28.000628,seconds,
