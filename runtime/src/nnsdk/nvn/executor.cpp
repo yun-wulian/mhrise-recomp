@@ -1,3 +1,5 @@
+#include "nnsdk/nvn/page_watch/block_watch.h"
+#include "nnsdk/nvn/page_watch/counts.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ejecutor: reproduce en Vulkan los comandos que el juego envía a la cola NVN. El estado (render
 // targets, programas, buffers, texturas…) es de la cola y persiste entre listas, como en NVN.
@@ -729,13 +731,107 @@ uint32_t upload_layers(const Texture& t) { return std::min(t.layout.layers, t.la
 // lo que se pinta en la CPU), de más de 64 KB (hasta ahí content_hash ya las mira enteras), que caben en el staging, no
 // sparse (el streaming llega por MapVirtual y por niveles enteros, que la huella sí ve) y sin no_watch. Las de un nivel
 // desde su primera subida; las demás cuando ya han cambiado una vez.
+struct PageStats {
+    uint64_t tex_clean{}, tex_dirty{}, tex_unknown{}, tex_updated{}, vertex_clean{}, vertex_same{}, vertex_dirty{}, vertex_unknown{};
+} page_stats;
+bool page_watch_enabled(){
+    static const bool enabled=[] {const char* val=getenv("LOOK_FIXED");return val && atoi(val)==1;}();
+    return enabled;
+}
+static bool page_textures(){
+    static const bool enabled=[](){const char* mode=getenv("MHR_PAGE_COMPONENT");return !mode || strcmp(mode,"vertex");}();
+    return page_watch_enabled() && enabled;
+}
+static bool page_vertices(){
+    static const bool enabled=[](){const char* mode=getenv("MHR_PAGE_COMPONENT");return !mode || strcmp(mode,"texture");}();
+    return page_watch_enabled() && enabled;
+}
 bool watch_candidate(const Texture& t, bool changed_before) {
     const size_t size = t.layout.total_size();
     if (t.gpu_levels || t.no_watch || !t.storage || (t.desc.flags & 0x20) || size <= 64 * 1024 || size > kStagingChunk)
         return false;
+    if (page_textures() && !__atomic_load_n(&t.raw_alias,__ATOMIC_ACQUIRE) && !t.buffer_overlap)
+        return true;
     if (t.layout.block_w != 1 || t.layout.block_h != 1) return false;
     return changed_before || std::max(t.desc.levels, 1) == 1;
 }
+
+namespace forecast{
+using acount::Work;
+struct Bench{
+    Work submit,cmd,bg,scan;
+    uint64_t draws{},dispatch{},hits[4]{},calls[4]{},prior{},member{},hazard{},unmapped{},started{},finished{},canceled{},stale{},verified{},errors{};
+    uint64_t process0{},wall0{},boot0{},reused{},compact{},fallback{};
+    uint64_t frame_run{},frame_commands{},last_boundary{};
+    std::vector<uint64_t> run_times,command_times,frame_times;
+    int samples=16,warm=4;
+    int a{},b{},mode{},step{},frame{},n{};bool active{},verify{};
+    Bench(){if(const char* v=getenv("LOOK_FIXED")){mode=atoi(v);fprintf(stderr,"LOOK_FIXED mode=%d\n",mode);}}
+    void add(Work run,Work commands,uint64_t d,uint64_t cs){
+        if(frame<warm)return;
+        submit+=run;cmd+=commands;draws+=d;dispatch+=cs;frame_run+=run.wall;frame_commands+=commands.cpu;
+    }
+    void onframe(uint64_t fr){
+        if(!active){
+            if(fr%20!=0)return;
+            if(auto* f=fopen("next.arm","r")){
+                int v=0,ignored=0;if(fscanf(f,"%d%d%d%d",&a,&b,&v,&ignored)!=4)abort();
+                fclose(f);unlink("next.arm");active=true;mode=a;verify=v;step=frame=0;errors=0;
+                samples=ignored?std::clamp(ignored,16,300):16;warm=samples/4;
+                run_times.clear();command_times.clear();frame_times.clear();
+                run_times.reserve(48*samples);command_times.reserve(48*samples);frame_times.reserve(48*samples);
+                last_boundary=acount::clock(CLOCK_MONOTONIC);frame_run=frame_commands=0;
+                fprintf(stderr,"NEXT_BEGIN frame=%llu A=%d B=%d verify=%d\n",(unsigned long long)fr,a,b,v);
+            }
+            return;
+        }
+        const auto boundary=acount::clock(CLOCK_MONOTONIC);
+        if(frame>=warm){++n;run_times.push_back(frame_run);command_times.push_back(frame_commands);frame_times.push_back(boundary-last_boundary);}
+        last_boundary=boundary;frame_run=frame_commands=0;
+        if(++frame==warm){process0=acount::clock(CLOCK_PROCESS_CPUTIME_ID);wall0=acount::clock(CLOCK_MONOTONIC);boot0=acount::clock(CLOCK_BOOTTIME);}
+        if(frame!=warm+samples)return;
+        auto ms=[&](uint64_t v){return v/(1e6*n);};auto avg=[&](uint64_t v){return double(v)/n;};
+        auto print_hw=[](const char* label,const Work& w){
+            fprintf(stderr," %s_cycles=%llu %s_enabled=%llu %s_running=%llu",label,(unsigned long long)w.cycles,label,(unsigned long long)w.enabled,label,(unsigned long long)w.running);
+        };
+        fprintf(stderr,"NEXT block=%d step=%d arm=%d n=%d critical_ms=%.6f cpu_ms=%.6f commands_ms=%.6f cmdwall_ms=%.6f worker_ms=%.6f sum_cpu_ms=%.6f scan_ms=%.6f process_ms=%.6f frame_ms=%.6f draws=%.2f dispatch=%.2f",
+          step/4,step%4,mode,n,ms(submit.wall),ms(submit.cpu),ms(cmd.cpu),ms(cmd.wall),ms(bg.cpu),ms(submit.cpu+bg.cpu),ms(scan.cpu),ms(acount::clock(CLOCK_PROCESS_CPUTIME_ID)-process0),ms(acount::clock(CLOCK_MONOTONIC)-wall0),avg(draws),avg(dispatch));
+        fprintf(stderr," texture_hits=%.2f vertex_hits=%.2f index_hits=%.2f texture_calls=%.2f vertex_calls=%.2f index_calls=%.2f prior=%.2f member=%.2f hazard=%.2f unmapped=%.2f started=%.2f finished=%.2f canceled=%.2f stale=%.2f checked=%llu errors=%llu",
+          avg(hits[0]),avg(hits[1]),avg(hits[2]),avg(calls[0]),avg(calls[1]),avg(calls[2]),avg(prior),avg(member),avg(hazard),avg(unmapped),avg(started),avg(finished),avg(canceled),avg(stale),(unsigned long long)verified,(unsigned long long)errors);
+        fprintf(stderr," boot0=%llu boot1=%llu memo_hits=%.2f compact_lists=%.2f scanned_lists=%.2f",(unsigned long long)boot0,(unsigned long long)acount::clock(CLOCK_BOOTTIME),avg(reused),avg(compact),avg(fallback));reused=compact=fallback=0;
+        fprintf(stderr," full_hits=%.2f full_calls=%.2f",avg(hits[3]),avg(calls[3]));
+        print_hw("submit",submit);print_hw("cmd",cmd);print_hw("worker",bg);
+        for(int cluster:{0,6}){char path[128];snprintf(path,sizeof(path),"/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq",cluster);if(auto* f=fopen(path,"r")){int khz=0;if(fscanf(f,"%d",&khz)==1)fprintf(stderr," cpu%d_khz=%d",cluster,khz);fclose(f);}}
+        fprintf(stderr,"\n");
+        n=frame=0;submit=cmd=bg=scan={};draws=dispatch=prior=member=hazard=unmapped=started=finished=canceled=stale=verified=0;
+        for(int i=0;i<4;++i)hits[i]=calls[i]=0;
+        if(++step==48){active=false;mode=0;
+            if(a==b)for(auto [name,values]:{std::pair{"critical",&run_times},{"commands",&command_times},{"frame",&frame_times}}){
+                std::sort(values->begin(),values->end());
+                auto q=[&](unsigned percentile){return (*values)[(values->size()*percentile+99)/100-1]/1e6;};
+                fprintf(stderr,"LOOK_TAIL kind=%s n=%zu p50_ms=%.4f p95_ms=%.4f p99_ms=%.4f over20=%zu\n",name,values->size(),q(50),q(95),q(99),
+                        size_t(values->end()-std::upper_bound(values->begin(),values->end(),20000000ull)));
+            }
+            if(a!=b)for(auto [name,values]:{std::pair{"critical",&run_times},{"commands",&command_times},{"frame",&frame_times}})
+                for(int arm:{a,b}){
+                    std::vector<uint64_t> selected;
+                    for(size_t i=0;i<values->size();++i){
+                        unsigned phase=i/samples;
+                        int actual=((phase%4==1 || phase%4==2)^bool((phase/4)&1))?b:a;
+                        if(actual==arm)selected.push_back((*values)[i]);
+                    }
+                    std::sort(selected.begin(),selected.end());
+                    auto q=[&](int pct){return selected[(selected.size()*pct+99)/100-1]/1e6;};
+                    fprintf(stderr,"LOOK_ARM_TAIL arm=%d kind=%s n=%zu p50_ms=%.4f p95_ms=%.4f p99_ms=%.4f over20=%zu\n",
+                        arm,name,selected.size(),q(50),q(95),q(99),size_t(selected.end()-std::upper_bound(selected.begin(),selected.end(),20000000ull)));
+                }
+            fprintf(stderr,"NEXT_DONE errors=%llu\n",(unsigned long long)errors);fflush(stderr);}
+        else mode=(((step%4==1 || step%4==2)^bool((step/4)&1))?b:a);
+    }
+};
+Bench bench;
+}
+
 
 class BufferCache {
 public:
@@ -743,6 +839,7 @@ public:
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;
         uint64_t hash = 0, checked = 0;
+        const uint8_t* uploaded_bytes=nullptr;
         uint32_t changes = 0, min_index = 0, max_index = 0;  // índices: el menor y el mayor (sin el de reinicio)
         bool dynamic = false;
         // <datos>/watch_vertices: revisiones seguidas sin cambios; pasadas kWatchAfter (y de más de kWatchMin), sus
@@ -786,10 +883,26 @@ public:
         Entry& e = entry(address, (uint64_t{static_cast<uint32_t>(index_type + 1)} << 56) | size);
         if (e.dynamic) return nullptr;
         if (e.buffer && e.checked == submit) return &e;
+        bool unequal_bytes=false;
         if (e.buffer && e.watched && watch) {  // vigilada: sin páginas escritas desde la última revisión, sigue igual
             watch_runs_.clear();
-            nnsdk::watch::collect(address, size, e.watch_keys, &watch_runs_);
-            if (watch_runs_.empty()) {
+            if(page_vertices()){
+                const auto result=nnsdk::watch::collect_blocks(address,size,e.watch_keys,watch_runs_);
+                if(result==nnsdk::watch::BlockResult::digest){++page_stats.vertex_unknown;watch_runs_.assign(1,{0,size});}
+                else if(watch_runs_.empty())++page_stats.vertex_clean;
+            } else nnsdk::watch::collect(address,size,e.watch_keys,&watch_runs_);
+            if(page_vertices() && !watch_runs_.empty()){
+                auto* src=reinterpret_cast<const uint8_t*>(address);
+                for(auto [off,bytes]:watch_runs_){
+                    if(index_type==0){
+                        auto* indices=reinterpret_cast<const uint16_t*>(e.uploaded_bytes)+off;
+                        unequal_bytes=!std::equal(src+off,src+off+bytes,indices);
+                    }else unequal_bytes=memcmp(src+off,e.uploaded_bytes+off,bytes)!=0;
+                    if(unequal_bytes)break;
+                }
+                if(unequal_bytes)++page_stats.vertex_dirty;else ++page_stats.vertex_same;
+            }
+            if(watch_runs_.empty() || (page_vertices()&&!unequal_bytes)) {
                 e.checked = submit;
                 if (prof) prof->watched++;
                 return &e;
@@ -801,6 +914,11 @@ public:
             e.watch_keys.clear();
             nnsdk::watch::collect(address, size, e.watch_keys, nullptr);
             e.watched = true;
+            if(page_vertices()){
+                const auto* bytes=reinterpret_cast<const uint8_t*>(address);
+                unequal_bytes=index_type==0?!std::equal(bytes,bytes+size,reinterpret_cast<const uint16_t*>(e.uploaded_bytes)):
+                                             memcmp(bytes,e.uploaded_bytes,size)!=0;
+            }
         }
         const auto* src = reinterpret_cast<const uint8_t*>(address);
         const auto hash_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -815,7 +933,7 @@ public:
             prof->hash_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - hash_t0).count();
         }
         e.checked = submit;
-        if (e.buffer && h == e.hash) {
+        if (e.buffer && !unequal_bytes && h == e.hash) {
             if (e.stable < 255) e.stable++;
             return &e;
         }
@@ -842,6 +960,7 @@ public:
         if (index_type >= 0) index_range(src, size, index_type, &e.min_index, &e.max_index);
         e.buffer = a.buffer;
         e.offset = a.offset;
+        e.uploaded_bytes = a.data;
         e.hash = h;
         return &e;
     }
@@ -3802,6 +3921,8 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (!ready_ && !init()) return false;
     if (deferred_failed_.load(std::memory_order_acquire) && !publish_virtual_pool(nullptr)) return false;
     if (frame_ == trace_frame_ && !retire_fence_copy(true)) return false;
+    auto& bench=forecast::bench;std::optional<acount::Start> run_cost,cmd_cost;
+    if(bench.active)run_cost.emplace();
     cpu_publication_ok_ = true;
     auto t0 = std::chrono::steady_clock::now();
     // Perfil de cargas: lo de este envío (lo de fuera de run, p. ej. presentar, también cae aquí).
@@ -3849,12 +3970,14 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     apply_astc_results();
     if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
     const auto commands_start_cpu = hunt_.probe ? HuntCpu::now() : 0;
+    if(bench.active)cmd_cost.emplace();
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
     for (cur_list_ = 0; cur_list_ < lists.size(); cur_list_++)
         for (cur_index_ = 0; cur_index_ < lists[cur_list_]->commands.size(); cur_index_++)
             apply(lists[cur_list_]->commands[cur_index_]);
     run_lists_ = nullptr;
+    acount::Work cmd_span{};if(bench.active)cmd_span=cmd_cost->stop();
     const auto commands_end_cpu = hunt_.probe ? HuntCpu::now() : 0;
     if (!virtual_writes_.empty() && !publish_virtual_pool(nullptr, nullptr, Visibility::Submission)) cpu_publication_ok_ = false;
     finish();
@@ -3915,6 +4038,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     load_period_slow_ += slow;
     load_period_run_ns_ += run_ns;
     load_period_worst_ns_ = std::max(load_period_worst_ns_, run_ns);
+    if(bench.active)bench.add(run_cost->stop(),cmd_span,draws_-draws0,dispatches_-dispatches0);
     load_run_ = LoadProf{};
     return cpu_publication_ok_;
 }
@@ -3966,7 +4090,7 @@ void Executor::read_flags() {
     templates_ = NVN_FLAG("templates");
     skip_set1_ = !NVN_FLAG("no_skip_set1");
     memo_layout_ = !NVN_FLAG("no_layout_memo");
-    buffer_cache_.watch = NVN_FLAG("watch_vertices");
+    buffer_cache_.watch = page_vertices() || NVN_FLAG("watch_vertices");
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
     watch_overlays_ = NVN_FLAG("watch_overlays");
     memo_pipeline_ = !NVN_FLAG("no_pipeline_memo");
@@ -5135,7 +5259,15 @@ void Executor::upload(Texture& t) {
 bool Executor::collect_texture_writes(Texture& t) {
     t.watch_submit = submit_index_;
     std::vector<std::pair<size_t, size_t>> runs;  // (offset, bytes) desde t.storage
+    if (page_textures()) {
+        using nnsdk::watch::BlockResult;
+        const auto result=nnsdk::watch::collect_blocks(reinterpret_cast<uintptr_t>(t.storage),t.layout.total_size(),t.watch_keys,runs);
+        if(result==BlockResult::digest){ ++page_stats.tex_unknown; runs.assign(1,{0,t.layout.total_size()}); }
+        else if(runs.empty()) ++page_stats.tex_clean;
+        else ++page_stats.tex_dirty;
+    } else {
     nnsdk::watch::collect(reinterpret_cast<uintptr_t>(t.storage), t.layout.total_size(), t.watch_keys, &runs);
+    }
     if (runs.empty()) return false;
     const TextureLayout& L = t.layout;
     const uint32_t levels = upload_levels(t), layers = upload_layers(t);
@@ -5160,6 +5292,7 @@ bool Executor::collect_texture_writes(Texture& t) {
     // que saltaría en cada página de cada frame; la huella muestreada ya ve esos cambios. Lo de ahora sí se sube. Un cambio
     // pequeño (un glifo) vuelve a contar desde cero; páginas dadas por escritas sin cambiar (alias) no cuentan.
     if (any) {
+        ++page_stats.tex_updated;
         size_t written = 0;
         for (auto [at, len] : runs) written += len;
         t.watch_rewrites = written * 2 >= t.layout.total_size() ? t.watch_rewrites + 1 : 0;
@@ -13961,6 +14094,14 @@ void next_frame() {
     note_max(g_drop_stats.run_max_ns, g_executor.frame_run_ns_);
     g_last_frame_run_ns.store(g_executor.frame_run_ns_, std::memory_order_relaxed);
     g_executor.frame_run_ns_ = 0;
+    if(forecast::bench.active && forecast::bench.frame==19){
+        fprintf(stderr,"PAGE_CHECK tex_clean=%llu tex_dirty=%llu tex_unknown=%llu tex_updated=%llu vb_clean=%llu vb_same=%llu vb_dirty=%llu vb_unknown=%llu faults=%llu protects=%llu\n",
+                (unsigned long long)page_stats.tex_clean,(unsigned long long)page_stats.tex_dirty,(unsigned long long)page_stats.tex_unknown,(unsigned long long)page_stats.tex_updated,
+                (unsigned long long)page_stats.vertex_clean,(unsigned long long)page_stats.vertex_same,(unsigned long long)page_stats.vertex_dirty,(unsigned long long)page_stats.vertex_unknown,
+                (unsigned long long)nnsdk::watch::faults(),(unsigned long long)nnsdk::watch::protects());
+        page_stats={};
+    }
+    forecast::bench.onframe(g_executor.frame_);
     g_executor.frame_++;
     g_executor.profile_frame();
 }

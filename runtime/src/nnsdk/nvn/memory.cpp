@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/page_watch/block_watch.h"
 // nvnMemoryPool*: la memoria la pone el juego (SetStorage). Como dirección de GPU usamos la
 // misma dirección de CPU: así cualquier dirección que el juego pase en un comando se lee directo.
 //
@@ -164,6 +165,7 @@ void nvnMemoryPoolFinalize(void* pool) {
         if (!nvn::publish_virtual_pool(pool)) return;
     }
     if (std::unique_ptr<nvn::MemoryPool> p = nvn::g_memory_pools.take(pool); p && p->reserved) {
+        nnsdk::watch::remove_virtual_range(reinterpret_cast<uintptr_t>(p->storage));
         munmap(p->storage, (p->size + page_size() - 1) & ~(page_size() - 1));
     }
 }
