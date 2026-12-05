@@ -731,6 +731,7 @@ void nvnTexturePoolRegisterTexture(void* pool, int id, const void* texture, cons
     if (!p || id < 0 || id >= p->count) return;
     const auto owner = nvn::g_textures.acquire(texture);
     const auto entry = nvn::TexturePoolEntry{owner ? owner->ref : nvn::ResourceRef<nvn::Texture>{}, view ? *view : TextureViewDesc{}};
+    if (owner && view && (view->flags & nvn::kViewFormat)) nvn::declare_texture_view_format(*owner, *view);
     p->register_texture(id, entry);
     {  // DEPURACIÓN: ¿limita el juego los niveles al registrar (streaming)?
         static std::atomic<unsigned> with_levels{}, total{};

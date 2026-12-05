@@ -123,6 +123,9 @@ struct Texture {
     uint32_t layers = 1;
     bool vk_failed = false;    // no se pudo crear en Vulkan (formato sin soporte…): no reintentar
     bool mutable_format = true;  // imagen con MUTABLE_FORMAT: admite vistas con otro formato (ejecutor)
+    bool hdr_target = false;  // observed in the 720p HDR color pair
+    bool hdr_wide_views = false;  // an explicit view needs the unrestricted mutable allocation
+    bool hdr_listed = false;  // actual backing uses the two-format list
     uint64_t retry_frame = 0;  // sin memoria al crearla: no se reintenta antes de este frame
     // Layer-major mip slots whose Vulkan image may contain newer bytes than guest memory.
     // Single-subresource images use only the count.
@@ -201,6 +204,7 @@ extern std::atomic<uint64_t> g_mapping_serial;
 
 // Libera la imagen de Vulkan de una textura (texture.cpp); el objeto sigue siendo válido.
 void release_texture_gpu(Texture& t);
+void declare_texture_view_format(Texture& t, const TextureViewDesc& view);
 uint64_t next_texture_serial();
 // Memoria de GPU de las texturas vivas (DEPURACIÓN/perfil).
 extern std::atomic<uint64_t> g_texture_gpu_bytes, g_texture_gpu_images;

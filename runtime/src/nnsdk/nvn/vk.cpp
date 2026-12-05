@@ -217,6 +217,9 @@ bool create(VkContext& c, bool system_driver) {
         } else if (strcmp(e.extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) == 0) {
             device_ext.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             c.push_descriptor = true;
+        } else if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0) {
+            device_ext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+            c.image_format_list = true;
         } else if (strcmp(e.extensionName, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME) == 0) {
             device_ext.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
             draw_indirect_count = true;

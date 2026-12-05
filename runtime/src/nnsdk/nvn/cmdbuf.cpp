@@ -193,12 +193,20 @@ TextureViewDesc view_of(const void* view) {
     return view ? *static_cast<const TextureViewDesc*>(view) : TextureViewDesc{};
 }
 
+ResourceRef<Texture> attachment_ref(const void* handle, const TextureViewDesc& view) {
+    if (!(view.flags & kViewFormat)) return g_textures.reference(handle);
+    auto owner = g_textures.acquire(handle);
+    if (!owner) return {};
+    declare_texture_view_format(*owner, view);
+    return owner->ref;
+}
+
 // Borrado de una región de una textura: el color son 4 valores de 32 bits (float, int o uint) que se guardan tal cual.
 void clear_texture(void* cmd, const void* texture, const void* view, const CopyRegion* region, const void* color, int mask) {
     if (!texture || !region || !color) return;
     cmd::ClearTexture c{};
-    c.texture = g_textures.reference(texture);
     c.view = view_of(view);
+    c.texture = attachment_ref(texture, c.view);
     c.region = *region;
     memcpy(c.color, color, sizeof c.color);
     c.mask = mask;
@@ -296,8 +304,8 @@ void nvnCommandBufferSetRenderTargets(void* cmd, int count, void* const* colors,
     cmd::SetRenderTargets c{};
     c.count = count > 8 ? 8 : count;
     for (int k = 0; k < c.count; k++) {
-        c.colors[k] = colors && colors[k] ? g_textures.reference(colors[k]) : nullptr;
         c.color_views[k] = view_of(color_views ? color_views[k] : nullptr);
+        c.colors[k] = colors && colors[k] ? attachment_ref(colors[k], c.color_views[k]) : nullptr;
     }
     c.depth = depth ? g_textures.reference(depth) : nullptr;
     c.depth_view = view_of(depth_view);

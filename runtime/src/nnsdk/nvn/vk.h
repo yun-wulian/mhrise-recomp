@@ -44,6 +44,7 @@ struct VkContext {
     bool fill_non_solid = true;        // the fillModeNonSolid feature: point and line polygon modes
     bool present_fences = false;
     bool load_op_none = false;
+    bool image_format_list = false;
 };
 
 // Se crea en la primera llamada; nullptr si Vulkan no arranca.

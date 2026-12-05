@@ -555,6 +555,73 @@ extern "C" int test_mixed_draw_snapshot() {
 
 #include "page_watch/texture_case.inc"
 
+static bool test_hdr_format_list(nvn::Executor& e) {
+    using namespace nvn;
+    if (!vk()->image_format_list) return true;
+    Texture textures[3]{};
+    const int base[]{0x3f, 0x29, 0x01}, integer[]{0x0b, 0x2c, 0x03}, extra[]{0x0a, 0x2a, 0x02};
+    std::vector<uint8_t> bytes[3];
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {1280, 720, 1};
+    for (int i = 0; i < 3; ++i) {
+        Texture& t = textures[i];
+        t.serial = next_texture_serial();
+        t.desc.target = kTarget2D;
+        t.desc.format = base[i];
+        t.desc.width = 1280;
+        t.desc.height = 720;
+        t.desc.depth = t.desc.levels = 1;
+        if (!e.ensure_image(t, e.cmd_) || t.hdr_listed) return false;
+        bytes[i].resize(1280 * 720 * (i == 0 ? 4 : i == 1 ? 8 : 1));
+        for (size_t j = 0; j < bytes[i].size(); ++j) bytes[i][j] = uint8_t(j * 41 + j / 251 + i);
+        auto src = e.staging_->alloc_contiguous(bytes[i].size(), 256);
+        if (!src.data || !e.view(t, {}, ViewUse::Sampled)) return false;
+        memcpy(src.data, bytes[i].data(), bytes[i].size());
+        region.bufferOffset = src.offset;
+        vkCmdCopyBufferToImage(e.cmd_, src.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    }
+    cmd::SetRenderTargets rt{};
+    rt.count = 2;
+    rt.colors[0] = &textures[0];
+    for (int i : {1, 2}) {
+        rt.colors[1] = &textures[i];
+        e.observe_hdr_targets(rt);
+    }
+    auto equal = [&](int i) {
+        auto dst = e.staging_->alloc_contiguous(bytes[i].size(), 256);
+        if (!dst.data) return false;
+        region.bufferOffset = dst.offset;
+        vkCmdCopyImageToBuffer(e.cmd_, textures[i].image, VK_IMAGE_LAYOUT_GENERAL, dst.buffer, 1, &region);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(e.cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+        e.finish(true);
+        const bool same = memcmp(dst.data, bytes[i].data(), bytes[i].size()) == 0;
+        e.begin();
+        return same;
+    };
+    for (int i = 0; i < 3; ++i) {
+        Texture& t = textures[i];
+        TextureViewDesc view{};
+        view.flags = kViewFormat;
+        view.format = integer[i];
+        auto listed = t.image;
+        declare_texture_view_format(t, view);
+        if (!t.hdr_listed || t.image != listed || !e.view(t, view, ViewUse::Sampled) || !equal(i)) return false;
+        view.format = extra[i];
+        e.finish();
+        declare_texture_view_format(t, view);  // registration between submissions
+        e.begin();
+        if (t.hdr_listed || t.image == listed || !e.view(t, view, ViewUse::Sampled) || !equal(i)) return false;
+        if (!e.view(t, {}, ViewUse::Sampled)) return false;
+        e.retire_texture(t);
+    }
+    fprintf(stderr, "HDR format list: integers, late views and texels verified\n");
+    return true;
+}
+
 extern "C" int test_texture_sync() {
     using namespace nvn;
     auto& e = g_executor;
@@ -594,6 +661,7 @@ extern "C" int test_texture_sync() {
         return value;
     };
 
+    if (!test_hdr_format_list(e)) return 80;
     if (!test_virtual_page_replacement(e, read_byte)) return 20;
     e.watch_textures_ = watch_textures;
     if (int rc = verify_page_textures(e)) return rc;

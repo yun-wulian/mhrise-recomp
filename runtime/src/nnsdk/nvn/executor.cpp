@@ -358,7 +358,7 @@ struct BytesKeyHash {
     size_t operator()(const BytesKey<T>& k) const { return static_cast<size_t>(hash_bytes(&k.value, sizeof k.value)); }
 };
 struct ViewKeyData {
-    uint64_t texture;  // Texture::serial
+    VkImage image;
     ImageViewSpec spec;
 };
 struct LayoutKeyData {
@@ -1124,6 +1124,7 @@ public:
         deliver_write_backs(~0ull);  // todo terminado (nvnQueueFinish): todo lo escrito, en la memoria del juego
     }
     void retire_texture(Texture& t);
+    void require_wide_hdr_views(Texture& t);
     void retire_sampler(VkSampler s);
     PicturePath blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat format, VkExtent2D extent, VkCommandBuffer cmd);
     void dump_frame(Texture* presented);
@@ -1160,6 +1161,9 @@ private:
     bool ensure_render_pass(bool full_area = false, const cmd::SetRenderTargets* planned = nullptr);
     void end_render_pass();
     bool ensure_image(Texture& t, VkCommandBuffer cmd);
+    void observe_hdr_targets(const cmd::SetRenderTargets& rt);
+    void replace_hdr_backing(Texture& t);
+    void log_hdr_view(const Texture& t, VkFormat view);
     enum class PriorContents { Preserve, Replace };
     bool prepare_contents(Texture& t, PriorContents prior, bool inspect_guest = false);
     void upload(Texture& t);
@@ -1542,7 +1546,7 @@ private:
     std::condition_variable fence_cv_;  // waiters volvió a 0
     // Recursos que el juego soltó, pendientes de que la GPU termine el último envío que pudo usarlos.
     struct Retired {
-        uint64_t serial = 0;  // textura: sus vistas (y los framebuffers que las usan) caen con ella
+        // Views and framebuffers stay live until the last submission using this image completes.
         VkImage image = VK_NULL_HANDLE;
         GpuAllocation memory;
         uint64_t bytes = 0;
@@ -3530,7 +3534,7 @@ void Executor::retire_texture(Texture& t) {
                           pending_clears_.end());
     if (t.image || t.memory.memory) {
         Retired r;
-        r.serial = t.serial;
+        t.view_memo = VK_NULL_HANDLE;
         r.image = t.image;
         r.memory = t.memory;
         r.bytes = t.memory.memory ? t.gpu_bytes : 0;
@@ -3554,13 +3558,13 @@ void Executor::retire_sampler(VkSampler s) {
     retired_.push_back(r);
 }
 
-// Destruye lo retirado cuyo último envío ya terminó. Las vistas de una textura van por su serial; los
+// Destruye lo retirado cuyo último envío ya terminó. Las vistas van por imagen; los
 // framebuffers, por los handles de las vistas que llevan en la clave (el pase de render, las vistas y el
 // tamaño): un handle de vista destruido puede volver a salir en una vista nueva.
 void Executor::reap_retired() {
     if (retired_.empty()) return;
     VkContext* c = vk();
-    std::vector<uint64_t> serials;
+    std::vector<VkImage> images;
     size_t keep = 0;
     const uint64_t completed = completed_.load(std::memory_order_acquire);
     for (const Retired& r : retired_) {
@@ -3576,14 +3580,14 @@ void Executor::reap_retired() {
             g_texture_gpu_images--;
         }
         if (r.sampler) vkDestroySampler(c->device, r.sampler, nullptr);
-        if (r.serial) serials.push_back(r.serial);
+        if (r.image) images.push_back(r.image);
     }
     retired_.resize(keep);
-    if (serials.empty()) return;
-    std::sort(serials.begin(), serials.end());
+    if (images.empty()) return;
+    std::sort(images.begin(), images.end());
     std::unordered_set<VkImageView> dead;
     for (auto it = views_.begin(); it != views_.end();) {
-        if (!std::binary_search(serials.begin(), serials.end(), it->first.value.texture)) {
+        if (!std::binary_search(images.begin(), images.end(), it->first.value.image)) {
             ++it;
             continue;
         }
@@ -4029,6 +4033,7 @@ void Executor::apply(const Command& c) {
         [&](const auto& v) {
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, cmd::SetRenderTargets>) {
+                if (v.count == 2) observe_hdr_targets(v);
                 // Los mismos targets con las mismas vistas: el pase abierto sigue (NieR vuelve a enlazar los suyos).
                 const bool same = opt_.rt_igual && same_targets(v, st_.rt);
                 if (same && in_render_pass_ && !targets_changed_) prof_rt_kept_++;
@@ -4371,6 +4376,93 @@ void Executor::apply(const Command& c) {
 
 // --- Imágenes ---
 
+static VkFormat hdr_integer_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return VK_FORMAT_R32_UINT;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: return VK_FORMAT_R16G16B16A16_UINT;
+        case VK_FORMAT_R8_UNORM: return VK_FORMAT_R8_UINT;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static bool hdr_surface(const TextureDesc& d) {
+    return d.target == kTarget2D && d.width == 1280 && d.height == 720 && d.levels == 1 && d.samples <= 1;
+}
+
+void Executor::log_hdr_view(const Texture& t, VkFormat view) {
+    static std::set<std::pair<VkFormat, VkFormat>> observed;
+    if (observed.emplace(t.vk_format, view).second)
+        NVN_LOG("hdr view base=%d view=%d integer=%d listed=%d frame=%llu texture=%llu\n",
+                int(t.vk_format), int(view), int(hdr_integer_format(t.vk_format)), t.hdr_listed,
+                (unsigned long long)frame_, (unsigned long long)t.serial);
+}
+
+void Executor::observe_hdr_targets(const cmd::SetRenderTargets& rt) {
+    Texture* a = rt.colors[0];
+    Texture* b = rt.colors[1];
+    if (!a || !b || (a->hdr_target && b->hdr_target) || !hdr_surface(a->desc) || !hdr_surface(b->desc)) return;
+    const auto* fa = format_info(a->desc.format);
+    const auto* fb = format_info(b->desc.format);
+    if (!fa || !fb || fa->vk != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+        (fb->vk != VK_FORMAT_R8_UNORM && fb->vk != VK_FORMAT_R16G16B16A16_SFLOAT)) return;
+    for (Texture* t : {a, b}) {
+        if (t->hdr_target) continue;
+        t->hdr_target = true;
+        if (!t->image) continue;
+        if (!t->hdr_wide_views && vk()->image_format_list) replace_hdr_backing(*t);
+        if (!t->hdr_listed) {
+            // A view may already be cached before the game first binds the HDR pair.
+            for (const auto& [key, view] : views_)
+                if (key.value.image == t->image) log_hdr_view(*t, key.value.spec.format);
+        }
+    }
+}
+
+void Executor::require_wide_hdr_views(Texture& t) {
+    t.hdr_wide_views = true;
+    if (t.image && t.hdr_listed) replace_hdr_backing(t);
+}
+
+// A texture can contain GPU-only data before its HDR pair or an extra view is
+// known. Copy its single subresource in queue order and retire the old backing.
+void Executor::replace_hdr_backing(Texture& t) {
+    const bool standalone = !recording_;
+    if (standalone) begin();
+    Texture next{};
+    next.desc = t.desc;
+    next.hdr_target = t.hdr_target;
+    next.hdr_wide_views = t.hdr_wide_views;
+    if (!ensure_image(next, cmd_)) {
+        if (standalone) finish();
+        return;
+    }
+    end_render_pass();
+    targets_changed_ = true;
+    flush_clears(&t);
+    VkImageCopy copy{};
+    copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.extent = {uint32_t(t.desc.width), uint32_t(t.desc.height), 1};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    sync_image(cmd_, t.image, range, prior_writes, transfer_read);
+    note_gpu_work();
+    vkCmdCopyImage(cmd_, t.image, VK_IMAGE_LAYOUT_GENERAL, next.image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+    sync_image(cmd_, next.image, range, transfer_write, later_access);
+    Retired old{};
+    old.image = t.image;
+    old.memory = t.memory;
+    old.bytes = t.gpu_bytes;
+    old.submit = submitted_.load(std::memory_order_relaxed) + 1;
+    retired_.push_back(old);
+    if (t.level_hash_image == t.image) t.level_hash_image = next.image;
+    t.image = next.image;
+    t.memory = next.memory;
+    t.gpu_bytes = next.gpu_bytes;
+    t.hdr_listed = next.hdr_listed;
+    t.hdr_wide_views = next.hdr_wide_views;
+    t.view_memo = VK_NULL_HANDLE;
+    if (standalone) finish();
+}
+
 bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     if (t.image) return true;
     if (t.vk_failed || frame_ < t.retry_frame) return false;
@@ -4460,16 +4552,29 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
         if (t.storage_image) ii.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
     if (cube) ii.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-    // MUTABLE_FORMAT (vistas con otro formato) probablemente le quita al Adreno la compresión UBWC. En Vulkan cada
-    // formato de profundidad/stencil es su propia clase de compatibilidad: sin MUTABLE no se pierde ninguna vista
-    // válida. Las de color sí se reinterpretan (NVN lo permite y no sabemos con qué formatos), y las comprimidas no
-    // llevan UBWC: esas se quedan como estaban.
+    // Depth/stencil formats have independent compatibility classes. NVN color views can reinterpret their backing.
     t.mutable_format = !(depth && opt_.ubwc);
     if (t.mutable_format) ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if (extended_usage) ii.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    const VkFormat hdr_formats[]{format, hdr_integer_format(format)};
+    VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    t.hdr_listed = t.hdr_target && !t.hdr_wide_views && c->image_format_list;
+    if (t.hdr_listed) {
+        list.viewFormatCount = 2;
+        list.pViewFormats = hdr_formats;
+        ii.pNext = &list;
+    }
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (VkResult r = vkCreateImage(c->device, &ii, nullptr, &t.image); r != VK_SUCCESS) {
-        NVN_LOG("vkCreateImage %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(r));
+    VkResult created = vkCreateImage(c->device, &ii, nullptr, &t.image);
+    if (created == VK_ERROR_FORMAT_NOT_SUPPORTED && t.hdr_listed) {
+        NVN_LOG("hdr format list unsupported for format %d\n", int(format));
+        t.hdr_wide_views = true;
+        t.hdr_listed = false;
+        ii.pNext = nullptr;
+        created = vkCreateImage(c->device, &ii, nullptr, &t.image);
+    }
+    if (created != VK_SUCCESS) {
+        NVN_LOG("vkCreateImage %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(created));
         t.vk_failed = true;
         t.storage_image = false;
         return false;
@@ -5279,13 +5384,21 @@ VkImageView Executor::view(Texture& t, const TextureViewDesc& v, ViewUse use, Im
     }
     if (!spec.range.levelCount) return VK_NULL_HANDLE; // no resident mip in the requested view
     BytesKey<ViewKeyData> key;
-    key.value.texture = t.serial;
+    key.value.image = t.image;
     key.value.spec = spec;
     auto it = views_.find(key);
     VkImageView iv = VK_NULL_HANDLE;
     if (it != views_.end()) {
         iv = it->second;
     } else {
+        if (t.hdr_target) {
+            log_hdr_view(t, spec.format);
+            if (t.hdr_listed && spec.format != t.vk_format && spec.format != hdr_integer_format(t.vk_format)) {
+                require_wide_hdr_views(t);
+                if (t.hdr_listed) return VK_NULL_HANDLE;
+                key.value.image = t.image;
+            }
+        }
         if (use == ViewUse::Storage && !storage_capable(spec.format)) return VK_NULL_HANDLE;
         VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
         usage.usage = spec.usage;
@@ -14002,6 +14115,18 @@ void note_executor_lock_wait(uint64_t ns) {
     g_executor_lock_waits.fetch_add(1, std::memory_order_relaxed);
     g_executor_lock_wait_ns.fetch_add(ns, std::memory_order_relaxed);
 }
+void declare_texture_view_format(Texture& t, const TextureViewDesc& v) {
+    if (!hdr_surface(t.desc) || v.format == t.desc.format) return;
+    const auto* base = format_info(t.desc.format);
+    const auto* requested = format_info(v.format);
+    if (!base || !requested || requested->vk == VK_FORMAT_UNDEFINED || requested->vk == base->vk) return;
+    const auto integer = hdr_integer_format(base->vk);
+    if (integer == VK_FORMAT_UNDEFINED || requested->vk == integer) return;
+    // Change the backing before publishing the descriptor or recorded attachment.
+    std::lock_guard lock(g_mutex);
+    g_executor.require_wide_hdr_views(t);
+}
+
 void retire_texture_gpu(Texture& t) { g_executor.retire_texture(t); }
 bool sync_texture_storage(Texture& t, const Texture::TexelWrite& region) {
     g_submit_queue.drain();
