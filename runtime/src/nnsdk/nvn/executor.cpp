@@ -56,6 +56,7 @@
 #include "nnsdk/nvn/hunt_cpu.h"
 #include "nnsdk/nvn/memory_fingerprint.h"
 #include "nnsdk/watch.h"
+#include "nnsdk/nvn/page_watch/block_watch.h"
 #include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/texture_region.h"
 #include "nnsdk/nvn/hud.h"
@@ -725,14 +726,13 @@ uint32_t upload_levels(const Texture& t) {
 }
 uint32_t upload_layers(const Texture& t) { return std::min(t.layout.layers, t.layers); }
 
-// ¿Se vigila la memoria de esta textura (Texture::watched)? Las que sube la CPU sin comprimir (el atlas de glifos, LUTs,
-// lo que se pinta en la CPU), de más de 64 KB (hasta ahí content_hash ya las mira enteras), que caben en el staging, no
-// sparse (el streaming llega por MapVirtual y por niveles enteros, que la huella sí ve) y sin no_watch. Las de un nivel
-// desde su primera subida; las demás cuando ya han cambiado una vez.
+// Guest-backed textures can share physical page stamps across submits, including compressed mip chains.
+// For raw or buffer aliases retain the existing single-level/previously changed eligibility.
 bool watch_candidate(const Texture& t, bool changed_before) {
     const size_t size = t.layout.total_size();
     if (t.gpu_levels || t.no_watch || !t.storage || (t.desc.flags & 0x20) || size <= 64 * 1024 || size > kStagingChunk)
         return false;
+    if (!__atomic_load_n(&t.raw_alias, __ATOMIC_ACQUIRE) && !t.buffer_overlap) return true;
     if (t.layout.block_w != 1 || t.layout.block_h != 1) return false;
     return changed_before || std::max(t.desc.levels, 1) == 1;
 }
@@ -2698,6 +2698,9 @@ private:
     struct HuntWindow {
         bool probe = false;
         HuntCpu stages;
+        struct {
+            unsigned clean = 0, dirty = 0, untracked = 0, changed = 0;
+        } texture_pages;
         struct {
             unsigned calls = 0, hit = 0, key = 0, epoch = 0, events = 0, mapping = 0;
             unsigned trace = 0, loading = 0, clears = 0, writes = 0, disabled = 0, pending_max = 0;
@@ -5135,8 +5138,17 @@ void Executor::upload(Texture& t) {
 bool Executor::collect_texture_writes(Texture& t) {
     t.watch_submit = submit_index_;
     std::vector<std::pair<size_t, size_t>> runs;  // (offset, bytes) desde t.storage
-    nnsdk::watch::collect(reinterpret_cast<uintptr_t>(t.storage), t.layout.total_size(), t.watch_keys, &runs);
-    if (runs.empty()) return false;
+    const size_t size = t.layout.total_size();
+    const auto result = nnsdk::watch::collect_blocks(reinterpret_cast<uintptr_t>(t.storage), size, t.watch_keys, runs);
+    if (result == nnsdk::watch::BlockResult::digest) {
+        ++hunt_.texture_pages.untracked;
+        runs.assign(1, {0, size});
+    } else if (runs.empty()) {
+        ++hunt_.texture_pages.clean;
+        return false;
+    } else {
+        ++hunt_.texture_pages.dirty;
+    }
     const TextureLayout& L = t.layout;
     const uint32_t levels = upload_levels(t), layers = upload_layers(t);
     const size_t slots = size_t{layers} * levels;
@@ -5160,6 +5172,7 @@ bool Executor::collect_texture_writes(Texture& t) {
     // que saltaría en cada página de cada frame; la huella muestreada ya ve esos cambios. Lo de ahora sí se sube. Un cambio
     // pequeño (un glifo) vuelve a contar desde cero; páginas dadas por escritas sin cambiar (alias) no cuentan.
     if (any) {
+        ++hunt_.texture_pages.changed;
         size_t written = 0;
         for (auto [at, len] : runs) written += len;
         t.watch_rewrites = written * 2 >= t.layout.total_size() ? t.watch_rewrites + 1 : 0;
@@ -13849,9 +13862,10 @@ void Executor::log_hunt_probe() const {
     const uint64_t frames = frame_ - h.first_frame + 1;
     const double ms = 1e-6 / frames;
     NVN_LOG("hunt cpu frame=%llu wall_ms=%lld frames=%llu submits=%llu setup_ms=%.3f commands_ms=%.3f "
-            "finish_ms=%.3f thermal_headroom=%.2f\n",
+            "finish_ms=%.3f thermal_headroom=%.2f tex_page_clean=%u tex_page_dirty=%u tex_page_untracked=%u tex_page_changed=%u\n",
             (unsigned long long)frame_, (long long)wall_ms, (unsigned long long)frames, (unsigned long long)c.submits,
-            c.setup * ms, c.commands * ms, c.finish * ms, thermal_headroom());
+            c.setup * ms, c.commands * ms, c.finish * ms, thermal_headroom(),
+            h.texture_pages.clean, h.texture_pages.dirty, h.texture_pages.untracked, h.texture_pages.changed);
     NVN_LOG("hunt cpu sampled frame=%llu draw_calls=%llu draw_samples=%llu dispatch_calls=%llu dispatch_samples=%llu "
             "draw_clock_ns=%.0f interrupted_draws=%llu interrupted_draw_cpu_ms=%.3f "
             "draw_setup_ms=%.3f textures_ms=%.3f overlays_ms=%.3f geometry_ms=%.3f bindless_ms=%.3f "

@@ -1,0 +1,9 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D image_in;
+layout(set=0,binding=1,std430) writeonly buffer Result{uint rgba[];} output_data;
+void main(){
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size=textureSize(image_in,0);
+    if(all(lessThan(xy,size))) output_data.rgba[xy.y*size.x+xy.x]=packUnorm4x8(texelFetch(image_in,xy,0));
+}

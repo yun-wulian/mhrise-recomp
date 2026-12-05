@@ -553,11 +553,15 @@ extern "C" int test_mixed_draw_snapshot() {
     return 0;
 }
 
+#include "page_watch/texture_case.inc"
+
 extern "C" int test_texture_sync() {
     using namespace nvn;
     auto& e = g_executor;
     if (!e.init()) return 1;
     e.begin();
+    e.read_flags();
+    const bool watch_textures = e.watch_textures_;
     e.watch_textures_ = false;
     Texture source{};
     source.serial = next_texture_serial();
@@ -591,6 +595,9 @@ extern "C" int test_texture_sync() {
     };
 
     if (!test_virtual_page_replacement(e, read_byte)) return 20;
+    e.watch_textures_ = watch_textures;
+    if (int rc = verify_page_textures(e)) return rc;
+    e.watch_textures_ = false;
 
     cmd::SetRenderTargets targets{};
     if (e.sample_source(source, {}, ViewUse::Sampled, targets) != &source) return 3;

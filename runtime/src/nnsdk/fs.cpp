@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/page_watch/io_scope.h"
 // nn::fs sobre carpetas de la Flip. Cada punto de montaje del juego ("rom:", "save:"…) se
 // traduce a una carpeta bajo NIER_DATA (por defecto /sdcard/NieR):
 //   rom:   -> romfs/      (RomFS del juego con el update aplicado; solo lectura)
@@ -365,6 +366,7 @@ Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t 
     int fd = static_cast<File*>(h.handle)->fd;
     timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    nnsdk::watch::BlockWrite inflight(uintptr_t(buffer),size);
     nnsdk::watch::before_kernel_write(buffer, size);  // pread en memoria vigilada daría EFAULT
     size_t done = 0;
     while (done < size) {
