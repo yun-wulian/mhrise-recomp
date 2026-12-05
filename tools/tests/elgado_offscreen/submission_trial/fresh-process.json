@@ -1,0 +1,58 @@
+{
+  "fresh-a1": {
+    "mask": 0,
+    "median": {
+      "critical_ms": 13.577548499999999,
+      "draw_us": 4.864,
+      "sum_cpu_ms": 13.321318000000002,
+      "process_ms": 49.9582895,
+      "gpu_ms": 16.273359,
+      "draws": 2835.4700000000003,
+      "faults": 2617.5,
+      "protects": 944.0
+    },
+    "rss": "VmHWM:\t 3932088 kB\n\nVmRSS:\t 3912956 kB\n\n\nVmHWM:\t 3935648 kB\n\nVmRSS:\t 3935648 kB\n\n"
+  },
+  "fresh-b1": {
+    "mask": 6011,
+    "median": {
+      "critical_ms": 13.070273499999999,
+      "draw_us": 5.220000000000001,
+      "sum_cpu_ms": 12.935811000000001,
+      "process_ms": 48.931956,
+      "gpu_ms": 16.395073,
+      "draws": 2930.6549999999997,
+      "faults": 2970.0,
+      "protects": 976.0
+    },
+    "rss": "VmHWM:\t 3928244 kB\n\nVmRSS:\t 3928244 kB\n\n\nVmHWM:\t 3951464 kB\n\nVmRSS:\t 3951464 kB\n\n"
+  },
+  "fresh-b2": {
+    "mask": 6011,
+    "median": {
+      "critical_ms": 13.222514499999999,
+      "draw_us": 3.849,
+      "sum_cpu_ms": 13.081903,
+      "process_ms": 48.093773999999996,
+      "gpu_ms": 16.2768435,
+      "draws": 2885.715,
+      "faults": 2912.0,
+      "protects": 1039.0
+    },
+    "rss": "VmHWM:\t 3932596 kB\n\nVmRSS:\t 3932596 kB\n\n\nVmHWM:\t 3956040 kB\n\nVmRSS:\t 3956040 kB\n\n"
+  },
+  "fresh-a2": {
+    "mask": 0,
+    "median": {
+      "critical_ms": 13.6647625,
+      "draw_us": 4.761,
+      "sum_cpu_ms": 13.444595,
+      "process_ms": 49.720569999999995,
+      "gpu_ms": 16.280856,
+      "draws": 2885.4700000000003,
+      "faults": 2797.0,
+      "protects": 1040.0
+    },
+    "rss": "VmHWM:\t 3894680 kB\n\nVmRSS:\t 3894680 kB\n\n\nVmHWM:\t 3920668 kB\n\nVmRSS:\t 3920668 kB\n\n"
+  }
+}
