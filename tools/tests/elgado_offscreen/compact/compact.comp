@@ -1,0 +1,40 @@
+#version 450
+layout(local_size_x=32) in;
+// Constant SSBO bindings work without shaderStorageBufferArrayDynamicIndexing.
+layout(std430,set=0,binding=0) readonly buffer A { uint a[]; };
+layout(std430,set=0,binding=1) readonly buffer B { uint b[]; };
+layout(std430,set=0,binding=2) readonly buffer C { uint c[]; };
+layout(std430,set=0,binding=3) buffer Work { uint w[]; };
+uint load_word(uint source, uint at, uint base) {
+    switch (source) {
+    case 0: return a[at];
+    case 1: return b[at];
+    case 2: return c[at];
+    default: return w[base+at]; // transfer-only inputs gathered into this group's scratch
+    }
+}
+shared uint visible, prefix;
+void main(){
+    uint lane=gl_LocalInvocationIndex;
+    uint emitted=0;
+    uint base=w[0]==0xffffffffu ? w[1+gl_WorkGroupID.x] : 0;
+    uint calls=w[base], output_base=w[base+1], count_at=w[base+2], owner_base=w[base+3];
+    for(uint i=0;i<calls;++i) {
+        uint r=base+4+(owner_base==0?6:7)*i;
+        if(lane==0) {
+            visible=min(load_word(w[r+2],w[r+3],base),w[r+4]);
+            prefix=emitted;
+            emitted+=visible;
+        }
+        barrier();
+        uint dst=base+output_base+5*prefix;
+        for(uint j=lane;j<visible*5;j+=32) {
+            uint src=w[r+1]+(j/5)*w[r+5]+j%5;
+            w[dst+j]=load_word(w[r],src,base);
+        }
+        if(owner_base!=0)for(uint j=lane;j<visible;j+=32)
+            w[base+owner_base+prefix+j]=w[r+6];
+        barrier();
+    }
+    if(lane==0)w[base+count_at]=emitted;
+}

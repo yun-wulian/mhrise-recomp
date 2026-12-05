@@ -1,0 +1,32 @@
+[
+  {
+    "file": "strict.csv",
+    "mode": "strict",
+    "samples": 16,
+    "sha256": "996b195807af80a19ab92f046f5ab3fbdb5ba79b2119ee973e4e54bfc75585d6"
+  },
+  {
+    "file": "variant-1.csv",
+    "mode": "raw",
+    "samples": 16,
+    "sha256": "b9038462170886101c84452235ca7f63ee0416ace488d684ef796dfc04c72f32"
+  },
+  {
+    "file": "packed-1.csv",
+    "mode": "packed",
+    "samples": 49,
+    "sha256": "2413c49de91477f551cdcdd64078b2f379c4b666df15437518b962e59a142cf8"
+  },
+  {
+    "file": "packed-2.csv",
+    "mode": "packed",
+    "samples": 65,
+    "sha256": "16328cf7142357193df7456601ed3408788f20389e807ebf5e090b623c440908"
+  },
+  {
+    "file": "live-1.csv",
+    "mode": "packed-live",
+    "samples": 100,
+    "sha256": "e08092ead700b032490410d51c7dc6a1fce140f20ef082b4bcf423ea36f6e3b3"
+  }
+]
