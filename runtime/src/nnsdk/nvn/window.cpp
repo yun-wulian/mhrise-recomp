@@ -772,6 +772,7 @@ struct AsyncPresenter {
 AsyncPresenter g_presenter_thread;
 }  // namespace
 
+namespace nvn {void captured_present(Texture*,const VkRect2D&);}
 void nvn::present(Window& w, int index) {
     VkContext* c = vk();
     if (!c || index < 0 || index >= static_cast<int>(w.textures.size())) return;
@@ -825,6 +826,7 @@ void nvn::present(Window& w, int index) {
         }
         next = std::max(next + period, clock::now() + period / 2);
     }
+    captured_present(t, w.crop);
     capture_loading_present(w.swapchain ? t : nullptr, w.crop);
     if (!w.swapchain) {  // sin ventana (en segundo plano): el juego sigue a su ritmo, sin presentar
         std::lock_guard executor_lock(executor_mutex());

@@ -272,6 +272,7 @@ bool create(VkContext& c, bool system_driver) {
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.pEnabledFeatures = &features;
+    for (const auto& ext : exts) if (!strcmp(ext.extensionName,"VK_EXT_calibrated_timestamps")) device_ext.push_back("VK_EXT_calibrated_timestamps");
     // shaderFloat16 (solo eso de VK_KHR_shader_float16_int8): lo piden los shaders FP16 de LSFG (lsfg/); sin él,
     // LSFG usa los FP32. El resto del dispositivo no cambia.
     VkPhysicalDeviceShaderFloat16Int8FeaturesKHR float16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};

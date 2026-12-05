@@ -2914,6 +2914,8 @@ void Executor::wait_slot(InFlight& f) {
     f.pending = false;
 }
 
+#include "elgado_replay/replay.inc"
+
 void Executor::wait_all() {
     for (int k = 1; k <= kInFlight; k++) wait_slot(inflight_[(cur_ + k) % kInFlight]);  // del más antiguo
 }
@@ -2921,6 +2923,7 @@ void Executor::wait_all() {
 void Executor::begin() {
     if (recording_) return;
     InFlight& f = inflight_[cur_];
+    gr::begin_cb(f.cmd);
     {
         LoadTimer timer(*this, kLdGpuWait);
         wait_slot(f);  // su staging y sus descriptores ya no los lee la GPU
@@ -2948,7 +2951,7 @@ void Executor::begin() {
             else
                 running = true;  // los posteriores tampoco
         }
-        if (!o.pending && o.staging.bytes() > kStagingChunk) {
+        if (!gr::active && !o.pending && o.staging.bytes() > kStagingChunk) {
             o.staging.reset();
             o.staging.trim(1);
         }
@@ -2956,8 +2959,7 @@ void Executor::begin() {
     {
         LoadTimer timer(*this, kLdReap);
         buffer_cache_.reap(completed_.load(std::memory_order_acquire), generations_);
-        reap_retired();
-        reap_mirrors();
+        if (!gr::active) {reap_retired(); reap_mirrors();}
     }
     while (f.pools.size() > kKeptDescriptorPools) {  // como el staging: no guardar el pico de un envío enorme
         vkDestroyDescriptorPool(vk()->device, f.pools.back(), nullptr);
@@ -2979,9 +2981,10 @@ void Executor::begin() {
     graphics_c2_valid_.fill(0);
     staging_ = &f.staging;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    bi.flags = gr::active ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT : VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(cmd_, 0);
-    vkBeginCommandBuffer(cmd_, &bi);
+    gr::check(vkBeginCommandBuffer(cmd_, &bi),"begin game cb");
+    gr::cb_stats_begin(cmd_);
     recording_ = true;
     // Copias de lectura de lo que escribió el envío anterior, al empezar este (al final de cada command buffer
     // coincidían con pérdidas de la GPU). Se entregan cuando termine este envío.
@@ -3022,7 +3025,8 @@ void Executor::finish(bool wait) {
     end_render_pass();
     flush_clears(nullptr);  // borrados diferidos: presentar (otro command buffer) o la CPU pueden leer la textura
     readback_pending_ = NVN_FLAG("use_return") || any_cpu_reads_;  // las copias de lectura de este envío, al principio del siguiente
-    vkEndCommandBuffer(cmd_);
+    gr::cb_stats_end(cmd_);
+    gr::check(vkEndCommandBuffer(cmd_),"end game cb");
     InFlight& f = inflight_[cur_];
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -3071,6 +3075,7 @@ void Executor::finish(bool wait) {
     // (~26 + ~32 MB en una cacería), demasiado cerca de 64.
     const bool overlays_full = !splitting_ && (overlay_used_ > (128ull << 20) || overlay_arena_.failed());
     const bool cache_reset = !generations_ && buffer_cache_.needs_reset(frame_);  // con generaciones no se espera
+    if (gr::active && (cache_reset || overlays_full))gr::die("cache reset in capture");
     if (cache_reset || overlays_full) {
         const auto t0 = std::chrono::steady_clock::now();
         wait_all();
@@ -3498,6 +3503,7 @@ void Executor::write_stamps(InFlight& f) {
             frame_start_ticks_ = t;
         } else if (frame_start_ticks_ && t > frame_start_ticks_) {
             const auto gpu_ns = static_cast<int64_t>((t - frame_start_ticks_) * vk()->props.limits.timestampPeriod);
+            gr::live_frame(frame_,frame_start_ticks_,t);
             frame_gpu_ns_.store(gpu_ns, std::memory_order_relaxed);
             g_drop_stats.gpu_sum_ns.fetch_add(static_cast<uint64_t>(gpu_ns), std::memory_order_relaxed);
             g_drop_stats.gpu_frames.fetch_add(1, std::memory_order_relaxed);
@@ -3805,6 +3811,11 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (!ready_ && !init()) return false;
     if (deferred_failed_.load(std::memory_order_acquire) && !publish_virtual_pool(nullptr)) return false;
     if (frame_ == trace_frame_ && !retire_fence_copy(true)) return false;
+    if(!gr::active && access("arm-replay",F_OK)==0 && !frame_run_ns_ && !recording_){
+        unlink("arm-replay");wait_all();
+        gr::arm(frame_,draws_,dispatches_);gr::snapshot(*this);
+    }
+    if(gr::active)++gr::runs;
     cpu_publication_ok_ = true;
     auto t0 = std::chrono::steady_clock::now();
     // Perfil de cargas: lo de este envío (lo de fuera de run, p. ej. presentar, también cae aquí).
@@ -13968,6 +13979,12 @@ void Executor::hunt_frame(const HuntPresentTimes* times) {
     h.gpu_serial = g_game_gpu_serial.load(std::memory_order_acquire);
 }
 
+void captured_present(Texture* t,const VkRect2D& crop){
+    if(!gr::active)return;
+    std::lock_guard lock(g_mutex);
+    if(!t || g_executor.frame_!=gr::frame || g_executor.recording_) gr::die("incomplete frame at present");
+    gr::run(*t,crop,g_executor.draws_-gr::draw0,g_executor.dispatches_-gr::cs0);
+}
 void record_hunt_frame(const HuntPresentTimes* times) { g_executor.hunt_frame(times); }
 
 void next_frame() {
