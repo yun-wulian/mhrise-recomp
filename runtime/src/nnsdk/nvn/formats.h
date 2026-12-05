@@ -34,4 +34,11 @@ struct VertexInput {
 VertexInput vertex_input(uint8_t nvn_format);
 VkFormat vertex_format(uint8_t nvn_format);
 
+// Dynamic layouts share a pipeline by fetch type. Widened formats keep their shader fixup.
+inline uint8_t pipeline_vertex_format(uint8_t format) {
+    constexpr uint8_t representative[]{0, 0x04, 0x03, 0x56, 0x55};
+    const uint8_t fetch = format ? vertex_input(format).fetch : 0;
+    return fetch & kFetchWIsOne ? format : representative[fetch];
+}
+
 }  // namespace nvn

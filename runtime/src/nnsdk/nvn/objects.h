@@ -379,6 +379,7 @@ int translate_or_queue(ProgramStage& stage);
 // Precarga (program.cpp): el hilo que traduce los shaders al fijarlos le pasa al ejecutor cada compute traducido, para
 // crear su pipeline antes del primer dispatch (la toma warm_take).
 void prefetch_compute_pipeline(const ProgramStage& stage);
+void invalidate_draw_resources(); // called with executor_mutex() before releasing shader reflection
 // What has a range of the game's memory on our side (executor.cpp): for a log line
 std::string describe_memory(const void* p, size_t size);
 

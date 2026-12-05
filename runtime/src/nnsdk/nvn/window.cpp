@@ -776,8 +776,9 @@ void nvn::present(Window& w, int index) {
     VkContext* c = vk();
     if (!c || index < 0 || index >= static_cast<int>(w.textures.size())) return;
     using HuntClock = std::chrono::steady_clock;
-    const bool hunt = NVN_FLAG("hunt_pace");
     HuntPresentTimes times;
+    times.probe = NVN_FLAG("hunt_probe");
+    const bool hunt = times.probe || NVN_FLAG("hunt_pace");
     auto started = hunt ? HuntClock::now() : HuntClock::time_point{};
     auto elapsed_ns = [](HuntClock::time_point since) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(HuntClock::now() - since).count();

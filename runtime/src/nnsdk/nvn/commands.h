@@ -309,6 +309,7 @@ PicturePath blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage sw
 void next_frame();
 struct HuntPresentTimes {
     uint64_t previous_present_ns = 0, pacing_sleep_ns = 0, show_or_post_ns = 0;
+    bool probe = false;
 };
 void record_hunt_frame(const HuntPresentTimes* times);
 // Para la resolución dinámica (window.cpp): la GPU del último frame del juego que ya se leyó (sus timestamps de
