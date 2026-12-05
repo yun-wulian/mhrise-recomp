@@ -13,6 +13,7 @@ def notices(*, vendor=None, lua_deps=None):
         "libadrenotools.txt": ROOT / "runtime/external/libadrenotools/LICENSE",
         "linkernsbypass.txt": ROOT / "runtime/external/libadrenotools/lib/linkernsbypass/LICENSE",
         "volk.txt": ROOT / "runtime/external/volk/LICENSE.md",
+        "xxhash.txt": ROOT / "android/assets/licenses/xxhash.txt",
         "astcenc.txt": ROOT / "runtime/external/astcenc/LICENSE.txt",
         "SPIRV-Tools.txt": ROOT / "runtime/recompiler/LICENSE.SPIRV-Tools",
         "FFmpeg-LGPL-2.1.txt": ROOT / "android/assets/licenses/FFmpeg-LGPL-2.1.txt",

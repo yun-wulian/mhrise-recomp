@@ -1,8 +1,11 @@
 #version 450
+#ifndef FETCH_LOCATION
+#define FETCH_LOCATION 4
+#endif
 #ifdef UINT_TO_FLOAT_REFERENCE
-layout(location=4) in uvec4 attribute_value;
+layout(location=FETCH_LOCATION) in uvec4 attribute_value;
 #else
-layout(location=4) in vec4 attribute_value;
+layout(location=FETCH_LOCATION) in vec4 attribute_value;
 #endif
 layout(location=0) flat out uvec4 words;
 void main() {

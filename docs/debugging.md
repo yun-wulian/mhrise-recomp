@@ -22,6 +22,25 @@
 stack when the game stops responding (`INSTANTÁNEA`). It's noticeably slower, so turn it off when measuring
 performance.
 
+For a long hunt, set `hunt_probe = 1` and turn off `perf_stats` and `verbose_log`. Every five seconds
+`hunt pace` reports frame timing, and `hunt memo` gives the wall time in Unix milliseconds and bindless
+cache outcomes sampled every eighth frame. Several blocking conditions can apply to one lookup.
+`hunt cpu` splits the executor's thread CPU time into submit setup, command processing and submit
+completion in milliseconds per frame. The three add up to `exec_cpu_ms`. The Android thermal
+headroom is the latest available reading (negative if unavailable).
+`hunt cpu sampled` estimates per-frame draw and dispatch costs inside command processing.
+It times one randomly positioned draw per 64 calls and one dispatch per 16. Draw phases are
+exclusive, including the texture content check and vertex/index cache hash. Uninterrupted draws
+use elapsed time on the running thread, with back-to-back clock reads to estimate timer cost.
+Draws with a voluntary or involuntary context switch contribute their CPU time to a separate
+interrupted-draw bucket. Dispatches use the thread CPU clock. Check the sample counts
+before interpreting small differences. Other commands and sampling error account for the
+difference from `commands_ms`.
+`hunt fx` counts draw failures and tracks instanced or quad draws reading 160-byte records from vertex
+storage slot 0, the layout seen in the original particle bug. Binding examples record the shader pair,
+buffer source and producer, and a fragment texture and sampler for comparison with the symptom time.
+These examples are bounded per window. Use a frame capture if the fault is visible and persists.
+
 ## Frame capture
 
 In the game: Debug → Bug report → **Capture this frame**, then **Save the report**. That makes

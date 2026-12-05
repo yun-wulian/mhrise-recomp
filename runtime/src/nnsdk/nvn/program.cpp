@@ -1250,6 +1250,7 @@ void nvn::dump_stage_code(const ProgramStage& stage, const std::string& name) {
 }
 
 static void release_program_stages(nvn::Program& program) {
+    nvn::invalidate_draw_resources();
     auto release = [](VkShaderModule module) {
         if (module) vkDestroyShaderModule(nvn::vk()->device, module, nullptr);
     };

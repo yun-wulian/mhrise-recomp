@@ -26,6 +26,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <tuple>
 #include <chrono>
 #include <condition_variable>
@@ -52,6 +53,8 @@
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/nvn/face_nan_probe.h"
 #include "nnsdk/nvn/hunt_cache_path.h"
+#include "nnsdk/nvn/hunt_cpu.h"
+#include "nnsdk/nvn/memory_fingerprint.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/present_image.h"
 #include "nnsdk/nvn/texture_region.h"
@@ -281,49 +284,34 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
 
 // Huellas muestreadas (content_hash, range_hash de más de 16 KB): cuánto antes se piden las muestras que vienen. 64 KB son
 // 16 páginas de una textura o 32 muestras de un buffer: unos 16 fallos en vuelo (el A77 admite unos 20 en L1).
-constexpr size_t kPrefetchAhead = 64 << 10;
+constexpr size_t kPrefetchAhead = fingerprint::kPrefetchAhead;
 bool prefetch_hashes() { return !NVN_FLAG("no_print_prefetch"); }
 
 // Huella de la memoria de una textura: entera si es pequeña; si no, 64 bytes de cada página de 4 KB
 // (los frames de vídeo cambian enteros; las texturas estáticas no cambian).
-// Cuatro cadenas independientes, como range_hash: los mismos bytes, sin esperar cada multiplicación.
 uint64_t content_hash(const Texture& t) {
     constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL, kP2 = 0xC2B2AE3D27D4EB4FULL;
     const size_t size = t.layout.total_size();
     const uint8_t* p = t.storage;
+    if (size > 64 * 1024) return fingerprint::sampled<4096, 64>(p, size, prefetch_hashes());
+    // The small texture signature uses complete 64-bit words.
+    if (size >= fingerprint::kMinBytes) return fingerprint::contiguous(p, size & ~size_t{7}, size);
     uint64_t v[4] = {size ^ kP1, size + kP2, size, size - kP1};
     auto round = [](uint64_t acc, uint64_t w) {
         acc += w * kP2;
         acc = (acc << 31) | (acc >> 33);
         return acc * kP1;
     };
-    auto mix = [&](const uint8_t* q, size_t n) {
-        size_t k = 0;
-        for (; k + 32 <= n; k += 32) {
-            uint64_t w[4];
-            memcpy(w, q + k, 32);
-            v[0] = round(v[0], w[0]), v[1] = round(v[1], w[1]), v[2] = round(v[2], w[2]), v[3] = round(v[3], w[3]);
-        }
-        for (; k + 8 <= n; k += 8) {
-            uint64_t w;
-            memcpy(&w, q + k, 8);
-            v[0] = round(v[0], w);
-        }
-    };
-    if (size <= 64 * 1024) {
-        mix(p, size);
-    } else {
-        // Cada muestra es otra página: un fallo de TLB y otro de caché, que la CPU apenas solapa (cada vuelta espera a la
-        // cadena de la huella). Pedida kPrefetchAhead antes (PRFM no falla aunque la dirección no valga), la espera se
-        // solapa con las siguientes. Mismos bytes y misma huella. <datos>/no_print_prefetch: como antes.
-        const bool prefetch = prefetch_hashes();
-        if (prefetch)
-            for (size_t off = 0; off < kPrefetchAhead && off + 64 <= size; off += 4096) __builtin_prefetch(p + off);
-        for (size_t off = 0; off + 64 <= size; off += 4096) {
-            if (prefetch && off + kPrefetchAhead + 64 <= size) __builtin_prefetch(p + off + kPrefetchAhead);
-            mix(p + off, 64);
-        }
-        mix(p + size - 64, 64);
+    size_t k = 0;
+    for (; k + 32 <= size; k += 32) {
+        uint64_t w[4];
+        memcpy(w, p + k, 32);
+        for (unsigned lane = 0; lane < 4; ++lane) v[lane] = round(v[lane], w[lane]);
+    }
+    for (; k + 8 <= size; k += 8) {
+        uint64_t w;
+        memcpy(&w, p + k, 8);
+        v[0] = round(v[0], w);
     }
     uint64_t h = ((v[0] << 1) | (v[0] >> 63)) + ((v[1] << 7) | (v[1] >> 57)) + ((v[2] << 12) | (v[2] >> 52)) +
                  ((v[3] << 18) | (v[3] >> 46));
@@ -700,19 +688,35 @@ uint64_t range_hash(const uint8_t* p, size_t size, bool all_bytes = false) {
     return h ^ (h >> 29);
 }
 
-// Huella de todos los bytes (range_hash solo mira 64 de cada 2 KB pasados 16 KB): por trozos de 16 KB, que range_hash
-// mira enteros. 1 MB: 0,07 ms medido en un Mac M, ~0,2 ms estimado en la Flip; solo para lo que una escritura exacta
-// marcó (Texture::level_full_hash).
+// The level signature and per-chunk sparse-remap checks cover every byte.
 constexpr size_t kDigestChunk = 16 * 1024;
-uint64_t full_hash(const uint8_t* p, size_t size, std::vector<uint64_t>* chunks = nullptr) {
+uint64_t level_chunk_hash(const uint8_t* data, size_t size) {
+    return size >= fingerprint::kMinBytes ? fingerprint::contiguous(data, size, size) : range_hash(data, size);
+}
+
+template<typename Digest>
+uint64_t hash_level_chunks(const uint8_t* p, size_t size, std::vector<uint64_t>* chunks, Digest digest) {
     uint64_t h = 0x9E3779B97F4A7C15ULL ^ size;
     if (chunks) chunks->resize((size + kDigestChunk - 1) / kDigestChunk);
     for (size_t at = 0; at < size; at += kDigestChunk) {
-        const uint64_t chunk = range_hash(p + at, std::min(kDigestChunk, size - at));
+        const uint64_t chunk = digest(p + at, std::min(kDigestChunk, size - at));
         if (chunks) (*chunks)[at / kDigestChunk] = chunk;
         h = (h ^ chunk) * 0xff51afd7ed558ccdULL;
     }
     return h ^ (h >> 33);
+}
+
+uint64_t full_hash(const uint8_t* p, size_t size, std::vector<uint64_t>* chunks = nullptr) {
+    return hash_level_chunks(p, size, chunks, level_chunk_hash);
+}
+
+uint64_t astc_disk_hash(const uint8_t* p, size_t size) {
+    return hash_level_chunks(p, size, nullptr, [](const uint8_t* data, size_t bytes) { return range_hash(data, bytes); });
+}
+
+uint64_t vertex_hash(const uint8_t* p, size_t size) {
+    if (size > kDigestChunk) return fingerprint::sampled<2048, 256>(p, size, prefetch_hashes());
+    return level_chunk_hash(p, size);
 }
 
 // Layer-major subresource order, shared by upload and the full-content checks.
@@ -772,6 +776,7 @@ public:
         uint64_t lookups = 0, hashes = 0, hash_bytes = 0, hash_ns = 0, watched = 0;
     };
     Prof* prof = nullptr;
+    HuntCpu* sampled_draw = nullptr;
 
     // Devuelve la entrada vigente para [address, address+size), o nullptr si el rango es dinámico o
     // no cabe. index_type >= 0: índices (los de 8 bits se amplían a 16) y se guarda el índice máximo.
@@ -799,7 +804,11 @@ public:
         }
         const auto* src = reinterpret_cast<const uint8_t*>(address);
         const auto hash_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        uint64_t h = range_hash(src, size);
+        uint64_t h;
+        {
+            HuntCpu::ScopedPhase phase(sampled_draw, HuntCpu::VertexHash);
+            h = vertex_hash(src, size);
+        }
         if (prof) {
             prof->hashes++;
             prof->hash_bytes += size;
@@ -1019,10 +1028,8 @@ struct Layout {
     uint64_t memo_epoch = 0;
     VkDescriptorSet memo_set = VK_NULL_HANDLE;
     std::vector<uint64_t> memo_key;
-    // <datos>/templates: los descriptores del set 0 de los draws con vkUpdateDescriptorSetWithTemplate, en el orden en que
-    // los escribe draw(); con la firma (binding y tipo de cada uno) que se comprueba en cada uso. Solo el hilo del ejecutor.
+    // The shader identity includes the ordered descriptor types and binding numbers.
     VkDescriptorUpdateTemplate update_template = VK_NULL_HANDLE;
-    std::vector<uint32_t> template_signature;
     bool template_failed = false;
 };
 
@@ -1227,7 +1234,9 @@ private:
     uint64_t prof_full_hash_bytes_ = 0;  // perfil: bytes por los que pasó full_hash (~0,2 ms por MB en la Flip)
     // storage: para enlazarla como storage image (un nivel, sin swizzle, formato con STORAGE_IMAGE).
     VkImageView view(Texture& t, const TextureViewDesc& v, ViewUse use, ImageViewSpec* result = nullptr);
+    VkImageView resolve_view(Texture& t, const TextureViewDesc& v, ViewUse use, ImageViewSpec* result);
     VkSampler sampler(Sampler* s);
+    VkSampler create_sampler(const SamplerDesc& d, VkSampler& out, bool alternate_af, bool lit);
     VkRenderPass render_pass(const VkFormat* colors, uint32_t count, VkFormat depth, VkSampleCountFlagBits samples,
                              const PassOps& ops = default_pass_ops());
     Layout& layout(const ProgramStage* const* stages);
@@ -1557,6 +1566,29 @@ private:
         uint32_t stencil_ops[2][4];  // per face: fail, pass, depth fail, compare
     };
     DynamicState bound_dynamic_{};
+    bool dynamic_dirty_ = true;
+    template <class T>
+    void set_dynamic(T& current, const T& next) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        if (memcmp(&current, &next, sizeof(T)) == 0) return;
+        memcpy(&current, &next, sizeof(T));
+        dynamic_dirty_ = true;
+    }
+    void emit_dynamic_state(const VkContext& context, bool all);
+    struct {
+        uint32_t inputs = UINT32_MAX;
+        uint32_t extent[kMaxVertexBuffers]{};
+        VertexAttribState pipeline_attribs[16]{};
+        bool pending_bind = true;
+    } vertex_layout_;
+    template<class T, uint32_t N>
+    void set_vertex_state(std::vector<T>& current, const SmallVector<T, N>& incoming) {
+        if (current.size() == incoming.size() &&
+            (incoming.empty() || !memcmp(current.data(), incoming.data(), incoming.size() * sizeof(T)))) return;
+        current.assign(incoming.begin(), incoming.end());
+        vertex_layout_.inputs = UINT32_MAX;
+    }
+    void prepare_vertex_layout(uint32_t inputs, bool dynamic);
     // The vertex layout last set with vkCmdSetVertexInputEXT (valid with dynamic_valid_)
     uint64_t bound_vertex_input_ = 0;  // el puesto en cmd_ (válido si dynamic_valid_)
     VkBuffer bound_vb_buf_[16] = {};  // vertex buffers enlazados en cmd_
@@ -1615,6 +1647,10 @@ private:
     Staging::Alloc graphics_c0_{};
     VkDeviceSize graphics_c0_valid_ = 0;
     Staging::Alloc graphics_c0(VkDeviceSize size, VkDeviceSize alignment);
+    // Prefix still identical to the immutable allocation currently used by each stage.
+    std::array<Staging::Alloc, kStages> graphics_c2_{};
+    std::array<uint32_t, kStages> graphics_c2_valid_{};
+    Staging::Alloc graphics_c2(int stage, uint32_t size, VkDeviceSize alignment);
     void wait_slot(InFlight& f);
     void wait_all();
     void finish(bool wait);
@@ -1857,16 +1893,18 @@ private:
             }
             return nullptr;
         }
-        void insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
+        bool insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
             for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
                 Slot& e = slots_[i];
                 if (e.epoch != epoch_ || (e.address == address && e.size == size)) {
                     e = {address, size, epoch_, stamp(address, size), invalidations_, {buffer, offset}};
-                    return;
+                    return true;
                 }
             }
+            return false;
         }
         void clear() { epoch_++; }
+        uint64_t revision() const { return epoch_ + invalidations_; }
         // La CPU (el ejecutor, por un comando) reescribió [address, address + size): las copias que lo tocan, fuera.
         void invalidate(uint64_t address, uint64_t size) {
             for (uint64_t p = address >> kPageShift, end = (address + std::max<uint64_t>(size, 1) - 1) >> kPageShift; p <= end; p++)
@@ -1942,18 +1980,20 @@ private:
     };
     SetTable sets_cache_;
     bool cache_sets_ = true;   // interruptor no_set_cache (read_flags)
-    bool templates_ = false;   // interruptor plantillas (read_flags; apagado por defecto)
+    bool templates_ = false;   // explicit templates flag
+    bool turnip_templates_ = false;
+    // Layouts live for the process. Retain only a scene's worth of host update templates.
+    std::array<Layout*, 192> draw_template_fifo_{};
+    size_t next_draw_template_ = 0;
     bool skip_set1_ = true;    // interruptor no_skip_set1 (read_flags)
-    // Escribe el set con la plantilla del layout (la crea con la primera escritura): false si no se puede (sin la función,
-    // sin plantilla o con otra firma), y entonces escribe quien llama con vkUpdateDescriptorSets.
-    bool update_with_template(Layout& l, VkDescriptorSet set, const std::vector<VkWriteDescriptorSet>& writes);
-    std::vector<uint32_t> template_signature_;  // la del draw en curso (sin reservas por draw)
-    std::vector<uint8_t> template_data_;
-    // Set 1 enlazado en cmd_ (y con qué layout) y el layout del último set 0: enlazar el set 0 con el mismo layout que el
-    // anterior no toca el 1 (reglas de compatibilidad de Vulkan), así que el mismo set 1 no se vuelve a enlazar. begin() lo
-    // olvida (command buffer nuevo).
+    union DrawDescriptor {
+        VkDescriptorBufferInfo buffer;
+        VkDescriptorImageInfo image;
+    };
+    bool update_draw_template(Layout& l, VkDescriptorSet set, const DrawDescriptor* data);
+    // Set 1 and its compatible layout in the current graphics command buffer.
     VkDescriptorSet bound_set1_ = VK_NULL_HANDLE;
-    VkPipelineLayout bound_set1_layout_ = VK_NULL_HANDLE, bound_set0_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout bound_set1_layout_ = VK_NULL_HANDLE;
     uint64_t prof_copied_bytes_ = 0;
     // DEPURACIÓN (perfil): bytes copiados por (dirección, tamaño, si es SSBO y la etapa), para ver qué rangos pesan.
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> prof_copied_ranges_;  // clave -> (bytes, veces)
@@ -2027,8 +2067,13 @@ private:
     };
     std::vector<LostCount> prof_lost_;
     uint64_t prof_merged_ = 0, prof_merged_parts_ = 0, prof_merged_bytes_ = 0, prof_partial_patched_ = 0, prof_split_ = 0;
-    void note_lost(const Overlay& o) {
+    void note_lost(uint64_t address, const Overlay& o) {
         if (!o.writers) return;  // solo la copia de la memoria del juego: no se pierde nada
+        if (hunt_.probe && (o.writers & kWrittenByCompute) && o.size % 160 == 0 && ++hunt_.lost == 1)
+            NVN_LOG("hunt fx discard frame=%llu ssbo=%#llx+%llu producer=%016llx@%llu by=%#llx+%llu why=%s\n",
+                    (unsigned long long)frame_, (unsigned long long)address, (unsigned long long)o.size,
+                    (unsigned long long)o.producer.shader, (unsigned long long)o.producer.frame,
+                    (unsigned long long)erase_by_, (unsigned long long)erase_by_size_, erase_why_);
         for (LostCount& l : prof_lost_)
             if (l.why == erase_why_ || strcmp(l.why, erase_why_) == 0) {
                 l.count++, l.bytes += o.size;
@@ -2288,7 +2333,7 @@ private:
             delivered_hash_.erase(it->first);
         }
         filter_overlay(it->first, it->second.size, -1);
-        if (lost) note_lost(it->second);
+        if (lost) note_lost(it->first, it->second);
         if (vigilar_nan_ && lost) note_erase(it->first, it->second);  // DEPURACIÓN
         if (!provenance_.empty()) provenance_.erase(it->first);  // DEPURACIÓN (watch_nan)
         // Su hueco, libre cuando la GPU acabe el envío que se graba ahora (puede que ya lo use).
@@ -2371,9 +2416,40 @@ private:
     // en la GPU (cierra el render pass). nullptr si no hace falta (ninguno que conservar) o no se puede (tope, sin sitio,
     // no_keep_overlays). for_read: lo pide una lectura (hasta kMergeReadMax, y sin tirar nada de la GPU).
     const Overlay* merge_overlays(uint64_t address, uint64_t size, VkDeviceSize* offset, bool for_read);
-    // Antes del render pass de un draw: los overlays de lo que escribe (y de los SSBO que lee y caen en parte en lo de la
-    // GPU), unidos ya, para que dentro del pase make_overlay/find_overlay los encuentren sin copiar nada.
-    void prepare_draw_overlays();
+    // Per-draw, immutable bindings for read-only SSBOs spanning guest and GPU data.
+    std::array<uint32_t, kStages> draw_snapshot_slots_{};
+    VkDescriptorBufferInfo draw_snapshots_[kStages][kMaxStorage]{};
+    BufferRange graphics_storage(int stage, const Resource& resource) const;
+    struct DrawStorageResources {
+        uint32_t stages = 0;
+        std::array<std::span<const Resource>, kStages> ranges;
+    };
+    struct DrawBufferBinding {
+        const Resource* resource;
+        const BufferRange* guest_binding;
+        uint32_t size_limit;
+        uint8_t stage;
+        int8_t storage_slot;
+    };
+    struct DrawResourcePlan {
+        // Only the current graphics program. BindProgram invalidates the borrowed reflection,
+        // and a temporary draw-count vertex stage is detected by its own identity.
+        const ProgramStage* vertex = nullptr;
+        DrawStorageResources storage;
+        std::vector<DrawBufferBinding> buffers;
+        std::vector<BoundImage> images;
+        bool writes_storage = false;
+        bool wants_bindless = false;
+    } draw_resources_;
+    struct UniformCopy {
+        uint64_t address = 0, revision = 0;
+        VkDescriptorBufferInfo info{};
+    };
+    static constexpr size_t kUniformBanks = std::extent_v<decltype(nvnshader::Translated::constant_buffer_used)>;
+    std::array<std::array<UniformCopy, kUniformBanks>, kStages> last_uniform_{};
+    VkDescriptorBufferInfo graphics_uniform(const DrawBufferBinding& binding, VkDeviceSize alignment);
+    void prepare_draw_resources(const ProgramStage* vertex);
+    bool prepare_draw_overlays(const DrawStorageResources& storage, bool writes_storage, VkDeviceSize storage_alignment);
     // Lo mismo antes de los descriptores de un dispatch: una unión en su bucle tiraría el overlay al que apunta el
     // descriptor ya grabado de otro SSBO del mismo dispatch (lo que escribiera ahí se perdería).
     uint32_t prepare_dispatch_overlays();
@@ -2392,12 +2468,13 @@ private:
     // CopyBuffer cuyo origen está en un overlay: copia en la GPU a un overlay del destino.
     enum class BufferCopySource { Guest, Snapshot, Copied, Error };
     BufferCopySource copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size, std::vector<uint8_t>& snapshot);
-    Staging::Alloc alloc_read_snapshot(uint64_t address, uint64_t size);
+    Staging::Alloc alloc_read_snapshot(uint64_t address, uint64_t size, VkDeviceSize alignment = 16);
     bool read_vertex_stream(BufferRange range, bool allow_mirror, VkBuffer& buffer, VkDeviceSize& offset, bool& gpu_vertices,
                             bool reuse_snapshot);
     // Called outside the pass. A null buffer on success means the CPU owns the entire range.
     bool gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset,
-                         const uint8_t** host = nullptr, const BufferRange* index_window = nullptr, bool reuse_snapshot = false);
+                         const uint8_t** host = nullptr, const BufferRange* index_window = nullptr, bool reuse_snapshot = false,
+                         VkDeviceSize storage_alignment = 0);
     uint64_t submit_index_ = 0;  // envíos ejecutados: la caché de vértices revisa una vez por envío
     std::vector<Texture*> frame_targets_, frame_uploads_;  // para los volcados de depuración
     void dump(Texture& t, const std::string& name, uint32_t layer = 0, int forced_mip = -1);
@@ -2432,6 +2509,7 @@ private:
 public:
     // Precarga (program.cpp): calienta la caché del driver para un compute recién traducido.
     void prefetch_compute(const ProgramStage& cs);
+    void invalidate_draw_resources() { draw_resources_.vertex = nullptr; }
 
 private:
     // The submitter keeps the modules, layout and pass alive until the worker publishes its VkResult.
@@ -2446,7 +2524,7 @@ private:
     bool low_table_ = true;                                 // read_flags: la tabla baja de c2 (resolve_texture)
     bool separate_tables_ = true;  // read_flags (<datos>/no_split_tables: un array, como antes): StageBindings::combined_textures
     void async_loop();
-    std::vector<PipelineRecord> load_pipeline_records();
+    std::vector<PipelineRecord> load_pipeline_records(std::vector<uint64_t>& recent);
     // Registros de pipelines nuevas para <datos>/pipelines_estado.bin: se añaden desde otro hilo (save_pipeline_records).
     std::mutex records_mutex_;
     std::vector<PipelineRecord> records_pending_;
@@ -2618,6 +2696,24 @@ private:
     };
     LoadProf load_run_, load_period_;
     struct HuntWindow {
+        bool probe = false;
+        HuntCpu stages;
+        struct {
+            unsigned calls = 0, hit = 0, key = 0, epoch = 0, events = 0, mapping = 0;
+            unsigned trace = 0, loading = 0, clears = 0, writes = 0, disabled = 0, pending_max = 0;
+            unsigned transient = 0, missing_views = 0;
+            uint64_t missing_shader = 0, first_clear = 0, drained = 0, last_drained_texture = 0;
+            uint32_t missing_word = 0;
+        } memo;
+        struct ParticleBinding {
+            const char* source = nullptr;
+            uint64_t frame = 0, vs = 0, fs = 0, address = 0, bytes = 0, producer = 0, producer_frame = 0;
+            uint64_t texture = 0, version = 0, sampler = 0;
+            int binding = -1, width = 0, height = 0, mip = 0, layer = 0;
+            bool dummy = false;
+        } particle_sample[3];  // regular binding, guest-backed storage, image/sampler fallback
+        unsigned particles = 0, particle_guest = 0, dummy_particles = 0, default_samplers = 0;
+        unsigned split = 0, shared = 0, lost = 0, skipped[12]{}, shader_failures = 0;
         uint64_t start_ns = 0, last_ns = 0, first_frame = 0, gpu_serial = 0;
         uint64_t over20 = 0, over33 = 0, max_gap = 0, gap_frame = 0;
         uint64_t run = 0, cpu = 0, max_run = 0, run_frame = 0, gpu = 0, gpu_samples = 0;
@@ -2626,7 +2722,9 @@ private:
         uint64_t mixed_hits = 0, mixed_builds = 0, mixed_saved_bytes = 0, mixed_guest_bytes = 0;
         LoadProf costs{}, worst_costs{};
         HuntPresentTimes present{};
+        bool detailed() const { return start_ns && !probe; }
     } hunt_;
+    void log_hunt_probe() const;
     void hunt_mirror(const char* action, uint64_t base, const Mirror& mirror, uint64_t requested = 0,
                      uint64_t requested_size = 0) const;
     uint64_t load_period_runs_ = 0, load_period_slow_ = 0, load_period_run_ns_ = 0, load_period_worst_ns_ = 0;
@@ -2668,6 +2766,7 @@ private:
     void skip_draw(int why) {
         skipped_draws_++;
         skipped_why_[why]++;
+        if (hunt_.probe) ++hunt_.skipped[why];
     }
 };
 
@@ -2712,6 +2811,12 @@ static_assert(std::size(kCommandNames) == std::variant_size_v<Command>);
 bool Executor::init() {
     VkContext* c = vk();
     if (!c) return false;
+    if (vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(c->gpu, &p2);
+        turnip_templates_ = driver.driverID == VK_DRIVER_ID_MESA_TURNIP;
+    }
     driver_cache_.load();
     // PowerVR: su compilador de shaders se cae creando pipelines en varios hilos a la vez (lo vieron los ports de MHGU y
     // MH4U: el juego se cerraba, y en cada arranque siguiente al precalentar los guardados). Ahí todo en el hilo del
@@ -2862,12 +2967,13 @@ void Executor::begin() {
     submit_draws_ = draws_;
     bound_graphics_ = VK_NULL_HANDLE;  // un command buffer nuevo no tiene nada enlazado
     bound_set1_ = VK_NULL_HANDLE;
-    bound_set1_layout_ = bound_set0_layout_ = VK_NULL_HANDLE;
+    bound_set1_layout_ = VK_NULL_HANDLE;
     dynamic_valid_ = false;
     memset(bound_vb_buf_, 0, sizeof bound_vb_buf_);
     bound_index_ = VK_NULL_HANDLE;
     descriptor_epoch_++;
     graphics_c0_valid_ = 0;
+    graphics_c2_valid_.fill(0);
     staging_ = &f.staging;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -3051,7 +3157,7 @@ void Executor::compact_overlays() {
                 continue;
             }
             gpu_lost++;
-            note_lost(o);
+            note_lost(address, o);
             if (vigilar_nan_) note_erase(address, o);  // DEPURACIÓN
         }
     }
@@ -3065,8 +3171,12 @@ void Executor::compact_overlays() {
         if (!a.data) {  // sin sitio ni en la arena vacía: lo de la GPU de estos se pierde
             erase_reason("compactación de la arena (sin sitio al rehacerlo)");  // DEPURACIÓN
             Overlay lost;
-            for (size_t j = restored; j < kept.size(); j++)
-                if (kept[j].writers) lost.writers = kept[j].writers, lost.size = kept[j].bytes.size(), note_lost(lost);
+            for (size_t j = restored; j < kept.size(); j++) {
+                lost.writers = kept[j].writers;
+                lost.size = kept[j].bytes.size();
+                lost.producer = kept[j].producer;
+                note_lost(kept[j].address, lost);
+            }
             break;
         }
         overlay_used_ += k.bytes.size() + 256;
@@ -3738,12 +3848,14 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     for (const auto& [start, end] : flushed) flush_mapped(start, end - start);
     apply_astc_results();
     if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
+    const auto commands_start_cpu = hunt_.probe ? HuntCpu::now() : 0;
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
     for (cur_list_ = 0; cur_list_ < lists.size(); cur_list_++)
         for (cur_index_ = 0; cur_index_ < lists[cur_list_]->commands.size(); cur_index_++)
             apply(lists[cur_list_]->commands[cur_index_]);
     run_lists_ = nullptr;
+    const auto commands_end_cpu = hunt_.probe ? HuntCpu::now() : 0;
     if (!virtual_writes_.empty() && !publish_virtual_pool(nullptr, nullptr, Visibility::Submission)) cpu_publication_ok_ = false;
     finish();
     if (!linear_written_.empty()) return_linear_textures();
@@ -3780,10 +3892,19 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     }
     if (hunt_.start_ns) {
         timespec cpu{};
-        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) == 0)
-            hunt_.cpu += (cpu.tv_sec - cpu0.tv_sec) * 1'000'000'000LL + cpu.tv_nsec - cpu0.tv_nsec;
-        hunt_.costs.add(p);
-        if (run_ns > hunt_.worst_submit) {
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) == 0) {
+            const uint64_t start = uint64_t(cpu0.tv_sec) * 1'000'000'000 + cpu0.tv_nsec;
+            const uint64_t end = uint64_t(cpu.tv_sec) * 1'000'000'000 + cpu.tv_nsec;
+            hunt_.cpu += end - start;
+            if (hunt_.probe) {
+                hunt_.stages.setup += commands_start_cpu - start;
+                hunt_.stages.commands += commands_end_cpu - commands_start_cpu;
+                hunt_.stages.finish += end - commands_end_cpu;
+                ++hunt_.stages.submits;
+            }
+        }
+        if (!hunt_.probe) hunt_.costs.add(p);
+        if (!hunt_.probe && run_ns > hunt_.worst_submit) {
             hunt_.worst_submit = run_ns;
             hunt_.submit_frame = frame_;
             hunt_.worst_costs = p;
@@ -3810,7 +3931,9 @@ void Executor::read_flags() {
     merge_passes_ = NVN_FLAG("merged_passes");
     async_pipelines_ = !NVN_FLAG("no_async_pipelines") && !serial_pipelines_;
     low_table_ = !NVN_FLAG("no_low_table");
-    separate_tables_ = !NVN_FLAG("no_split_tables");
+    const bool split = !NVN_FLAG("no_split_tables");
+    if (split != separate_tables_) graphics_c2_valid_.fill(0);
+    separate_tables_ = split;
     scan_per_pass_ = NVN_FLAG("inspect_per_pass");
     // A full barrier with nothing recorded since the last one orders nothing; the driver still drains the GPU and
     // flushes its caches for it (on Turnip, a wait for idle each). About half of the ~250 a frame in MH Rise are those.
@@ -3925,17 +4048,18 @@ void Executor::apply(const Command& c) {
             } else if constexpr (std::is_same_v<T, cmd::ClearDepthStencil>) {
                 clear_depth_stencil(v);
             } else if constexpr (std::is_same_v<T, cmd::Viewport>) {
-                if (v.index == 0) st_.viewport = {v.x, v.y, v.w, v.h, st_.viewport.minDepth, st_.viewport.maxDepth};
+                if (v.index == 0) set_dynamic(st_.viewport, VkViewport{v.x, v.y, v.w, v.h, st_.viewport.minDepth, st_.viewport.maxDepth});
             } else if constexpr (std::is_same_v<T, cmd::Scissor>) {
                 if (v.index == 0) {
-                    st_.scissor = scissor_rect(v);
-                    st_.scissor_set = true;
+                    set_dynamic(st_.scissor, scissor_rect(v));
+                    set_dynamic(st_.scissor_set, true);
                 }
             } else if constexpr (std::is_same_v<T, cmd::DepthRange>) {
-                st_.viewport.minDepth = v.n;
-                st_.viewport.maxDepth = v.f;
+                set_dynamic(st_.viewport.minDepth, v.n);
+                set_dynamic(st_.viewport.maxDepth, v.f);
             } else if constexpr (std::is_same_v<T, cmd::BindProgram>) {
                 // Bits de etapa: VERTEX 1, FRAGMENT 2, GEOMETRY 4, TESS_CONTROL 8, TESS_EVALUATION 16, COMPUTE 32.
+                draw_resources_.vertex = nullptr;
                 static const Stage kBits[] = {Stage::Vertex, Stage::Fragment, Stage::Geometry,
                                               Stage::TessControl, Stage::TessEval, Stage::Compute};
                 for (int b = 0; b < 6; b++) {
@@ -3982,16 +4106,26 @@ void Executor::apply(const Command& c) {
                     }
                 }
             } else if constexpr (std::is_same_v<T, cmd::BindTexture>) {
-                StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
-                if (v.index >= kMaxTextures) {
+                const int stage = static_cast<int>(from_nvn_stage(v.stage));
+                StageBindings& b = st_.bindings[stage];
+                if (static_cast<unsigned>(v.index) >= kMaxTextures) {
                 } else if (v.combined && separate_tables_) {
+                    if (v.handle != b.combined_textures[v.index])
+                        graphics_c2_valid_[stage] = std::min(graphics_c2_valid_[stage], kLowTextureHandleBase + 8u * v.index);
                     b.combined_textures[v.index] = v.handle;  // la tabla baja de c2 (StageBindings::combined_textures)
                 } else {
+                    if (uint32_t(v.handle) != uint32_t(b.textures[v.index]))
+                        graphics_c2_valid_[stage] = std::min(graphics_c2_valid_[stage], kTextureHandleBase + 8u * v.index);
                     b.textures[v.index] = v.handle, b.combined[v.index] = v.combined;
                 }
             } else if constexpr (std::is_same_v<T, cmd::BindSampler>) {
-                StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
-                if (v.index < kMaxTextures) b.samplers[v.index] = v.handle;
+                const int stage = static_cast<int>(from_nvn_stage(v.stage));
+                StageBindings& b = st_.bindings[stage];
+                if (static_cast<unsigned>(v.index) < kMaxTextures) {
+                    if (uint32_t(v.handle) != uint32_t(b.samplers[v.index]))
+                        graphics_c2_valid_[stage] = std::min(graphics_c2_valid_[stage], kSamplerHandleBase + 8u * v.index);
+                    b.samplers[v.index] = v.handle;
+                }
             } else if constexpr (std::is_same_v<T, BlendState>) {
                 st_.blend[v.target & 7] = v;
             } else if constexpr (std::is_same_v<T, ColorState>) {
@@ -3999,38 +4133,52 @@ void Executor::apply(const Command& c) {
             } else if constexpr (std::is_same_v<T, ChannelMaskState>) {
                 st_.masks = v;
             } else if constexpr (std::is_same_v<T, DepthStencilState>) {
-                st_.depth_stencil = v;
+                set_dynamic(st_.depth_stencil, v);
             } else if constexpr (std::is_same_v<T, PolygonState>) {
-                st_.polygon = v;
+                set_dynamic(st_.polygon, v);
             } else if constexpr (std::is_same_v<T, MultisampleState>) {
                 st_.multisample = v;
             } else if constexpr (std::is_same_v<T, cmd::BindVertexAttribs>) {
-                st_.attribs.assign(v.attribs.begin(), v.attribs.end());
+                set_vertex_state(st_.attribs, v.attribs);
             } else if constexpr (std::is_same_v<T, cmd::BindVertexStreams>) {
-                st_.streams.assign(v.streams.begin(), v.streams.end());
+                set_vertex_state(st_.streams, v.streams);
             } else if constexpr (std::is_same_v<T, cmd::SetPools>) {
                 if (v.textures.assigned()) st_.texture_pool = v.textures;
                 if (v.samplers.assigned()) st_.sampler_pool = v.samplers;
             } else if constexpr (std::is_same_v<T, cmd::PolygonOffset>) {
-                st_.depth_bias[0] = v.units, st_.depth_bias[1] = v.clamp, st_.depth_bias[2] = v.factor;
+                const float bias[]{v.units, v.clamp, v.factor};
+                set_dynamic(st_.depth_bias, bias);
             } else if constexpr (std::is_same_v<T, cmd::Stencil>) {
                 uint32_t* target = v.what == cmd::Stencil::Ref ? st_.stencil_ref
                                    : v.what == cmd::Stencil::Mask ? st_.stencil_mask
                                                                    : st_.stencil_value_mask;
-                if (v.faces & 1) target[0] = v.value;
-                if (v.faces & 2) target[1] = v.value;
+                if (v.faces & 1) set_dynamic(target[0], static_cast<uint32_t>(v.value));
+                if (v.faces & 2) set_dynamic(target[1], static_cast<uint32_t>(v.value));
             } else if constexpr (std::is_same_v<T, cmd::Draw>) {
                 const auto t0 = prof_now();
+                auto& stages = hunt_.stages;
+                const bool sample = hunt_.probe && stages.draws.take();
+                if (sample) {
+                    stages.begin_draw();
+                    buffer_cache_.sampled_draw = &stages;
+                }
                 draw(v);
+                if (sample) {
+                    stages.end_draw();
+                    buffer_cache_.sampled_draw = nullptr;
+                }
                 if (prof_timing_)
                     prof_draw_total_us_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
             } else if constexpr (std::is_same_v<T, cmd::Dispatch>) {
                 const auto t0 = prof_now();
+                const bool sample = hunt_.probe && hunt_.stages.dispatches.take();
+                const auto cpu = sample ? hunt_.stages.begin_dispatch() : 0;
                 dispatch(v);
+                if (sample) hunt_.stages.dispatch_ns += HuntCpu::now() - cpu;
                 if (prof_timing_)
                     prof_dispatch_us_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
             } else if constexpr (std::is_same_v<T, cmd::BlendColor>) {
-                memcpy(st_.blend_color, v.color, sizeof v.color);
+                set_dynamic(st_.blend_color, v.color);
             } else if constexpr (std::is_same_v<T, cmd::RenderEnable>) {
                 if (frame_ == trace_frame_ && v.mode >= 0 && !watch_addr_) watch_addr_ = v.counters;
                 if (frame_ == trace_frame_ && v.mode >= 0) {
@@ -4405,7 +4553,7 @@ bool Executor::astc_level(Texture& t, const LevelLayout& lv, const uint8_t* bloc
         } else {
         // The key: the BC blocks, their kind, size and colour space, and the encoder's version (1 here: change it if the
         // encoder settings change, or old files would be used).
-        uint64_t key = full_hash(slice, slice_bc);
+        uint64_t key = astc_disk_hash(slice, slice_bc);
         key ^= (uint64_t{lv.width} << 40) ^ (uint64_t{lv.height} << 16) ^ (uint64_t{kind} << 8) ^ (srgb ? 0x80 : 0) ^ 1;
         key *= 0x9E3779B97F4A7C15ull;
         bool cached;
@@ -5053,7 +5201,7 @@ static bool remap_matches_image(const Texture& t, const std::vector<Texture::Map
                     const size_t at = i * kDigestChunk;
                     const size_t size = std::min(kDigestChunk, lv.size - at);
                     compared_bytes += size;
-                    if (range_hash(bytes + at, size) != cached.hashes[i]) return false;
+                    if (level_chunk_hash(bytes + at, size) != cached.hashes[i]) return false;
                 }
             }
         }
@@ -5074,6 +5222,7 @@ bool Executor::cpu_texture_changed(Texture& t) {
     // vigiladas tampoco.
     if (t.checked_frame + 1 == frame_ && t.content_hash && NVN_FLAG("print_every_2")) return false;
     t.checked_frame = frame_;
+    HuntCpu::ScopedPhase phase(buffer_cache_.sampled_draw, HuntCpu::TextureCheck);
     if (frame_ <= t.full_check_until || frame_ >= t.next_full_check) {
         t.next_full_check = frame_ + 120;
         const uint32_t levels = upload_levels(t);
@@ -5101,10 +5250,13 @@ bool Executor::cpu_texture_changed(Texture& t) {
 }
 
 VkImageView Executor::view(Texture& t, const TextureViewDesc& v, ViewUse use, ImageViewSpec* result) {
-    const bool sampled = use == ViewUse::Sampled;
-    if (sampled && !result && t.view_memo && t.view_memo_serial == t.serial &&
+    if (use == ViewUse::Sampled && !result && t.view_memo && t.view_memo_serial == t.serial &&
         t.view_memo_revision == t.residency.revision && memcmp(&v, &t.view_memo_desc, sizeof v) == 0)
         return t.view_memo;
+    return resolve_view(t, v, use, result);
+}
+
+[[gnu::noinline]] VkImageView Executor::resolve_view(Texture& t, const TextureViewDesc& v, ViewUse use, ImageViewSpec* result) {
     const ImageViewSpec spec = describe_view(t, v, use);
     if (result) *result = spec;
     if (!spec.range.aspectMask) {
@@ -5139,7 +5291,7 @@ VkImageView Executor::view(Texture& t, const TextureViewDesc& v, ViewUse use, Im
         }
         views_.emplace(key, iv);
     }
-    if (sampled) {
+    if (use == ViewUse::Sampled) {
         t.view_memo = iv;
         t.view_memo_serial = t.serial;
         t.view_memo_revision = t.residency.revision;
@@ -5154,23 +5306,27 @@ VkImageView Executor::view(Texture& t, const TextureViewDesc& v, ViewUse use, Im
 // CLAMP_TO_EDGE 7.
 VkSampler Executor::sampler(Sampler* s) {
     if (!s) return default_sampler_;
-    const SamplerDesc& d = s->desc;
+    const bool compare = s->desc.compare_mode != 0;
+    const bool alternate_af = compare ? sampler_compare_af_ : sampler_game_af_;
+    const bool lit = compare && sampler_no_shadows_;
+    VkSampler& out = lit ? s->vk_lit : alternate_af ? s->vk_af : s->vk;
+    return out ? out : create_sampler(s->desc, out, alternate_af, lit);
+}
+
+[[gnu::noinline]] VkSampler Executor::create_sampler(const SamplerDesc& d, VkSampler& out, bool alternate_af, bool lit) {
     // Comparación (las sombras: el 268 de los mapas de sombra de MH Rise, LINEAR_MIPMAP_NEAREST con 1x): sin el 4x mínimo
     // de abajo, con el anisotrópico que pida el juego, como Eden (TSCEntry::MaxAnisotropy: 1x si depth_compare_enabled y
     // el juego no pide más). Cómo filtra el Adreno una comparación con anisotrópico es cosa del driver: sospechoso de las
     // sombras de árboles a cuadros de las Ruinas (sin probar aún en la Flip). <datos>/af_compare en vivo: el de
     // antes, en su propio VkSampler (vk_af).
-    const bool legacy_af = d.compare_mode != 0 && sampler_compare_af_;
+    const bool legacy_af = d.compare_mode != 0 && alternate_af;
     // <datos>/game_af (en vivo, para medir): sin el 4x mínimo de abajo, solo el anisotrópico que pide el juego, en el
     // otro VkSampler (vk_af, que en los que no son de comparación no se usaba). Cuesta GPU en los pases con muchas texturas
     // (el de la escena a 960x540); la nitidez del suelo en ángulo baja a la de la consola.
-    const bool game_af = d.compare_mode == 0 && sampler_game_af_;
+    const bool game_af = d.compare_mode == 0 && alternate_af;
     // Sombras apagadas (<datos>/no_shadows, en vivo; el menú de opciones): la comparación siempre pasa, así que toda
     // lectura de un mapa de sombras da "iluminado" se haya dibujado o no (los draws de las cascadas se saltan en draw()).
     // En su propio VkSampler, para poder volver al momento.
-    const bool lit = d.compare_mode != 0 && sampler_no_shadows_;
-    VkSampler& out = lit ? s->vk_lit : legacy_af || game_af ? s->vk_af : s->vk;
-    if (out) return out;
     auto wrap = [](int w) {
         switch (w) {
             case 1: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -5720,6 +5876,7 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
     rp_ = rp;
     rp_extent_ = {width, height};
     rp_area_ = area;
+    dynamic_dirty_ = true;  // The effective scissor also depends on the pass area and extent.
     rp_area_full_ = area.offset.x == 0 && area.offset.y == 0 && area.extent.width == width && area.extent.height == height;
     if (!rp_area_full_) prof_area_cut_++;
     rp_color_count_ = static_cast<uint32_t>(rt.count);
@@ -6078,6 +6235,10 @@ bool Executor::apply_texel_writes(Texture& t) {
     }
     ++texture_events_;
     // Sus cajas ya dicen qué cambia: sin vigilancia (cada WriteTexels saltaría en cada página; un frame de vídeo, en todas).
+    if (hunt_.probe) {
+        hunt_.memo.drained += writes.size();
+        hunt_.memo.last_drained_texture = t.serial;
+    }
     if (!t.gpu_levels) t.no_watch = true, t.watched = false;
     if (!t.image || !t.storage) return true;  // la subida al crearla ya lo lleva
     if (!t.gpu_levels) {
@@ -6818,8 +6979,21 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         ++handle_pool_epoch_;
     }
     // The memo (bindless_memo_): its key, from what the resolution below reads
-    const bool memo_ok = !trace && !loading_armed_ && pending_clears_.empty() &&
-                         g_texel_writes.load(std::memory_order_acquire) == 0 && !NVN_FLAG("no_bindless_memo");
+    const auto pending_writes = g_texel_writes.load(std::memory_order_acquire);
+    const bool clears = !pending_clears_.empty();
+    const bool memo_ok = !trace && !loading_armed_ && !clears && !pending_writes && !NVN_FLAG("no_bindless_memo");
+    const bool sampled = hunt_.probe && frame_ % kProfileEvery == 0;
+    auto& stats = hunt_.memo;
+    if (sampled) ++stats.calls;
+    if (sampled && !memo_ok) {
+        stats.trace += trace;
+        stats.loading += loading_armed_;
+        stats.clears += clears;
+        if (clears && !stats.first_clear) stats.first_clear = pending_clears_.front().texture->serial;
+        stats.writes += pending_writes != 0;
+        stats.pending_max = std::max(stats.pending_max, pending_writes);
+        stats.disabled += !trace && !loading_armed_ && !clears && !pending_writes;
+    }
     uint64_t memo_hash = 0;
     const uint64_t memo_mapping = g_mapping_serial.load(std::memory_order_acquire);
     if (memo_ok) {
@@ -6866,11 +7040,19 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         if (m.hash == memo_hash && m.epoch == descriptor_epoch_ && m.events == texture_events_ && m.mapping == memo_mapping &&
             m.set) {
             prof_bindless_memo_++;
+            if (sampled) ++stats.hit;
             return m.set;
+        }
+        if (sampled) {
+            if (!m.set || m.hash != memo_hash) ++stats.key;
+            else if (m.epoch != descriptor_epoch_) ++stats.epoch;
+            else if (m.events != texture_events_) ++stats.events;
+            else ++stats.mapping;
         }
     }
     bool reusable = true;
     auto remember = [&](VkDescriptorSet set) {
+        if (sampled && memo_ok && (!reusable || !pending_clears_.empty())) ++stats.transient;
         if (!memo_ok || !reusable || !set || !pending_clears_.empty()) return;
         bindless_memo_[(memo_hash >> 7) % bindless_memo_.size()] = {memo_hash, descriptor_epoch_, texture_events_, memo_mapping, set};
     };
@@ -6956,6 +7138,10 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
                     }
                 }
                 const VkImageView resolved_view = t && t->image ? view(*t, v, ViewUse::Sampled) : VK_NULL_HANDLE;
+                if (sampled && !resolved_view && stats.missing_views++ == 0) {
+                    stats.missing_shader = stages[s]->print;
+                    stats.missing_word = word;
+                }
                 if (t && !resolved_view) reusable = false;  // retry a failed image or view allocation
                 const VkImageView iv = resolved_view ? resolved_view : missing;
                 if (loading_armed_ && attachments && t && iv && iv != missing)
@@ -7120,6 +7306,17 @@ Layout& Executor::layout(const ProgramStage* const* stages) {
     return l;
 }
 
+static VkDescriptorType descriptor_type(const Resource& r, bool dynamic) {
+    switch (r.kind) {
+        case Resource::UniformBuffer: return dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        case Resource::StorageBuffer: return dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        case Resource::TextureBuffer: return VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        case Resource::ImageBuffer: return VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        case Resource::Texture: return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        default: return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+}
+
 // Desde el ejecutor y desde el precalentado: con objects_mutex_ (las referencias a layouts_ siguen valiendo aunque crezca).
 Layout& Executor::layout_for(const nvnshader::Translated* const* shaders, const uint64_t* ids) {
     BytesKey<LayoutKeyData> key;
@@ -7140,19 +7337,7 @@ Layout& Executor::layout_for(const nvnshader::Translated* const* shaders, const 
         if (!shaders[s]) continue;
         for (const Resource& r : shaders[s]->resources) {
             if (r.set) continue;  // arrays bindless: set 1 (bindless_layout)
-            VkDescriptorType type;
-            switch (r.kind) {
-                case Resource::UniformBuffer:
-                    type = dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-                    break;
-                case Resource::StorageBuffer:
-                    type = dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                    break;
-                case Resource::TextureBuffer: type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; break;
-                case Resource::ImageBuffer: type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER; break;
-                case Resource::Texture: type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; break;
-                default: type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; break;
-            }
+            const VkDescriptorType type = descriptor_type(r, dynamic);
             bindings.push_back({r.binding, type, 1, static_cast<VkShaderStageFlags>(vk_stage(static_cast<Stage>(s))), nullptr});
         }
     }
@@ -7229,10 +7414,37 @@ static uint32_t take_location(uint32_t& used) {
     return location;
 }
 
+void Executor::prepare_vertex_layout(uint32_t inputs, bool dynamic) {
+    vertex_layout_ = {};
+    vertex_layout_.inputs = inputs;
+    for (uint32_t used = inputs; used;) {
+        const auto k = take_location(used);
+        const auto a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
+        if (dynamic) vertex_layout_.pipeline_attribs[k].format = pipeline_vertex_format(a.format);
+        if (a.stream < kMaxVertexBuffers) {
+            const FormatInfo* f = format_info(a.format);
+            const uint32_t bytes = f && f->vk != VK_FORMAT_UNDEFINED ? f->bytes : 16;
+            auto& extent = vertex_layout_.extent[a.stream];
+            extent = std::max(extent, a.offset + bytes);
+        }
+    }
+}
+
 static void apply_fragment_exports(PipelineKey& key, const nvnshader::Translated* fs) {
     const uint32_t exports = fs ? fs->color_outputs : 0;
     key.masks.masks = color_write_channels(key.masks.masks, exports);
     key.color.blend_enable &= exports;
+}
+
+// Only these attachments consume blend factors and equations. Write masks remain independent.
+static uint32_t active_blend_slots(const PipelineKey& key) {
+    const auto count = std::min<uint32_t>(key.color_count, std::size(key.blend));
+    return key.color.blend_enable & ((1u << count) - 1);
+}
+
+static void normalize_stored_blend(PipelineKey& key) {
+    for (uint32_t unused = 0xffu & ~active_blend_slots(key); unused;)
+        key.blend[take_location(unused)] = {};
 }
 
 VkPipeline Executor::face_pipeline(const PipelineKey& key, uint64_t inputs, Layout& layout, VkRenderPass pass) {
@@ -7297,7 +7509,6 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     key.color = st_.color;
     key.masks = st_.masks;
     key.masks.masks &= rp_keep_masks_;  // merged_passes: los adjuntos del pase que no son de los targets del juego, sin escribir
-    memcpy(key.blend, st_.blend, sizeof key.blend);
     key.color_count = color_count;
     key.samples = samples;
     // El geometry shader de la compactación cuesta mucho en el Adreno (traducido por Eden como passthrough emulado: el
@@ -7307,6 +7518,10 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     const ProgramStage* vs_stage = st_.stages[static_cast<int>(Stage::Vertex)];
     const ProgramStage* fs_stage = st_.stages[static_cast<int>(Stage::Fragment)];
     apply_fragment_exports(key, fs_stage ? &fs_stage->shader : nullptr);
+    for (uint32_t slots = active_blend_slots(key); slots;) {
+        const uint32_t slot = take_location(slots);
+        key.blend[slot] = st_.blend[slot];
+    }
     key.skip_gs = gs && gs->compaction_gs && skip_compaction_gs_ && vs_stage &&
                   (!fs_stage || (fs_stage->shader.input_generics & ~vs_stage->shader.output_generics) == 0);
     key.alpha_to_coverage = st_.multisample.alpha_to_coverage;
@@ -7328,22 +7543,18 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     }
     const ProgramStage* vs = st_.stages[static_cast<int>(Stage::Vertex)];
     uint64_t inputs = vs ? vs->shader.input_generics : 0;
-    for (uint32_t used = inputs & 0xffff; used;) {
-        const auto k = take_location(used);
-        VertexAttribState a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
-        key.attribs[k] = a;
-        if (a.stream < st_.streams.size()) {
-            key.strides[k] = st_.streams[a.stream].stride;
-            key.divisors[k] = st_.streams[a.stream].divisor;
-        }
-    }
-    // (the attribute check below still sees the layout: diagnostics)
-    PipelineKey layout_key;
     if (context.vertex_input_dynamic_state) {
-        memcpy(layout_key.attribs, key.attribs, sizeof key.attribs);
-        memcpy(layout_key.strides, key.strides, sizeof key.strides);
-        memcpy(layout_key.divisors, key.divisors, sizeof key.divisors);
-        normalize_vertex_input(key);  // (set per draw: see the dynamic state)
+        memcpy(key.attribs, vertex_layout_.pipeline_attribs, sizeof key.attribs);
+    } else {
+        for (uint32_t used = inputs & 0xffff; used;) {
+            const auto k = take_location(used);
+            const auto a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
+            key.attribs[k] = a;
+            if (a.stream < st_.streams.size()) {
+                key.strides[k] = st_.streams[a.stream].stride;
+                key.divisors[k] = st_.streams[a.stream].divisor;
+            }
+        }
     }
     // La misma clave que la última encontrada: su hash y su pipeline, sin volver a hashear ni buscar.
     if (probe_face) return face_pipeline(key, inputs, l, rp);
@@ -7409,17 +7620,19 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     // eran stubs a 0 y la caché de estado del juego (main+0x77178b0, compara layouts con esos getters) daba por iguales
     // todos los de mismo número de streams y no volvía a enlazar el estado: normales y tangentes de otro vértice (cara
     // oscura y a facetas). Se vigila al crear cada pipeline (una línea por caso, como mucho 16).
-    const PipelineKey& lk = context.vertex_input_dynamic_state ? layout_key : key;
-    for (int k = 0; k < 16; k++) {
-        if (!(inputs & (1ull << k)) || lk.divisors[k] || !lk.strides[k]) continue;
-        const FormatInfo* f = format_info(lk.attribs[k].format);
-        if (!f || f->block != 1 || uint32_t{lk.attribs[k].offset} + f->bytes <= lk.strides[k]) continue;
+    for (uint32_t used = inputs & 0xffff; used;) {
+        const auto k = take_location(used);
+        const auto a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
+        const auto stream = a.stream < st_.streams.size() ? st_.streams[a.stream] : VertexStreamState{};
+        if (stream.divisor || !stream.stride) continue;
+        const FormatInfo* f = format_info(a.format);
+        if (!f || f->block != 1 || uint32_t{a.offset} + f->bytes <= stream.stride) continue;
         static int logged_stride = 0;
         const ProgramStage* ps = st_.stages[static_cast<int>(Stage::Fragment)];
         if (logged_stride++ < 16)
             NVN_LOG("atributo %d (formato %s, %u bytes desde %u) más ancho que la zancada %u de su stream %u: vertex %016llx "
-                    "pixel %016llx (¿estado de streams de otro draw?)\n", k, f->name, f->bytes, lk.attribs[k].offset,
-                    lk.strides[k], lk.attribs[k].stream, static_cast<unsigned long long>(vs ? vs->print : 0),
+                    "pixel %016llx (¿estado de streams de otro draw?)\n", k, f->name, f->bytes, a.offset,
+                    stream.stride, a.stream, static_cast<unsigned long long>(vs ? vs->print : 0),
                     static_cast<unsigned long long>(ps ? ps->print : 0));
     }
 
@@ -7692,53 +7905,42 @@ VkDescriptorSet Executor::descriptor_set(VkDescriptorSetLayout layout) {
     }
 }
 
-// Los descriptores de un set con su plantilla: los datos van seguidos, cada uno en 24 bytes (VkDescriptorBufferInfo y
-// VkDescriptorImageInfo miden lo mismo), en el orden de writes. El driver no tiene que recorrer un VkWriteDescriptorSet por
-// descriptor (~15 por draw). Funciones de Vulkan 1.1 (o de VK_KHR_descriptor_update_template), por vkGetDeviceProcAddr.
-bool Executor::update_with_template(Layout& l, VkDescriptorSet set, const std::vector<VkWriteDescriptorSet>& writes) {
-    static_assert(sizeof(VkDescriptorBufferInfo) == 24 && sizeof(VkDescriptorImageInfo) == 24);
-    constexpr size_t kEntry = 24;
-    auto proc = [](const char* core, const char* khr) {
-        const PFN_vkVoidFunction f = vkGetDeviceProcAddr(vk()->device, core);
-        return f ? f : vkGetDeviceProcAddr(vk()->device, khr);
-    };
-    static const auto create = reinterpret_cast<PFN_vkCreateDescriptorUpdateTemplate>(
-        proc("vkCreateDescriptorUpdateTemplate", "vkCreateDescriptorUpdateTemplateKHR"));
-    static const auto update = reinterpret_cast<PFN_vkUpdateDescriptorSetWithTemplate>(
-        proc("vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR"));
-    if (!create || !update || l.template_failed || writes.empty()) return false;
-    std::vector<uint32_t>& signature = template_signature_;
-    signature.clear();
-    for (const VkWriteDescriptorSet& w : writes) {
-        if (w.descriptorCount != 1 || (!w.pBufferInfo && !w.pImageInfo)) return false;
-        signature.push_back(w.dstBinding << 8 | static_cast<uint32_t>(w.descriptorType));
-    }
+// The set layout and the active draw plan use the same reflected resources. Payload
+// slots are ordered as buffers followed by images, just as in the regular update.
+bool Executor::update_draw_template(Layout& l, VkDescriptorSet set, const DrawDescriptor* data) {
+    static const auto create = vkCreateDescriptorUpdateTemplate ? vkCreateDescriptorUpdateTemplate : vkCreateDescriptorUpdateTemplateKHR;
+    static const auto update = vkUpdateDescriptorSetWithTemplate ? vkUpdateDescriptorSetWithTemplate : vkUpdateDescriptorSetWithTemplateKHR;
+    static const auto destroy = vkDestroyDescriptorUpdateTemplate ? vkDestroyDescriptorUpdateTemplate : vkDestroyDescriptorUpdateTemplateKHR;
+    if (!create || !update || !destroy || l.template_failed) return false;
     if (!l.update_template) {
         std::vector<VkDescriptorUpdateTemplateEntry> entries;
-        for (size_t k = 0; k < writes.size(); k++)
-            entries.push_back({writes[k].dstBinding, 0, 1, writes[k].descriptorType, k * kEntry, kEntry});
+        entries.reserve(draw_resources_.buffers.size() + draw_resources_.images.size());
+        auto add = [&](const Resource& r) {
+            entries.push_back({r.binding, 0, 1, descriptor_type(r, l.dynamic), entries.size() * sizeof(DrawDescriptor), sizeof(DrawDescriptor)});
+        };
+        for (const auto& b : draw_resources_.buffers) add(*b.resource);
+        for (const auto& b : draw_resources_.images) add(*b.r);
         VkDescriptorUpdateTemplateCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
         ci.descriptorUpdateEntryCount = static_cast<uint32_t>(entries.size());
         ci.pDescriptorUpdateEntries = entries.data();
         ci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
         ci.descriptorSetLayout = l.set;
-        if (VkResult r = create(vk()->device, &ci, nullptr, &l.update_template); r != VK_SUCCESS) {
+        if (VkResult result = create(vk()->device, &ci, nullptr, &l.update_template); result != VK_SUCCESS) {
             static int logged = 0;
-            if (logged++ < 4) NVN_LOG("vkCreateDescriptorUpdateTemplate (%zu descriptores): %s\n", entries.size(), vk_result_name(r));
+            if (logged++ < 4) NVN_LOG("vkCreateDescriptorUpdateTemplate (%zu descriptors): %s\n", entries.size(), vk_result_name(result));
             l.update_template = VK_NULL_HANDLE;
             l.template_failed = true;
             return false;
         }
-        l.template_signature = signature;
+        Layout*& oldest = draw_template_fifo_[next_draw_template_];
+        if (oldest) {
+            destroy(vk()->device, oldest->update_template, nullptr);
+            oldest->update_template = VK_NULL_HANDLE;
+        }
+        oldest = &l;
+        next_draw_template_ = (next_draw_template_ + 1) % draw_template_fifo_.size();
     }
-    if (signature != l.template_signature) return false;  // otros descriptores que la primera vez (una imagen sin vista)
-    template_data_.resize(writes.size() * kEntry);
-    for (size_t k = 0; k < writes.size(); k++) {
-        const VkWriteDescriptorSet& w = writes[k];
-        memcpy(template_data_.data() + k * kEntry,
-               w.pBufferInfo ? static_cast<const void*>(w.pBufferInfo) : static_cast<const void*>(w.pImageInfo), kEntry);
-    }
-    update(vk()->device, set, l.update_template, template_data_.data());
+    update(vk()->device, set, l.update_template, data);
     return true;
 }
 
@@ -7933,6 +8135,175 @@ Staging::Alloc Executor::graphics_c0(VkDeviceSize size, VkDeviceSize alignment) 
     return alloc;
 }
 
+Staging::Alloc Executor::graphics_c2(int stage, uint32_t size, VkDeviceSize alignment) {
+    if (size && size <= graphics_c2_valid_[stage]) return graphics_c2_[stage];
+    auto alloc = staging_->alloc(size, alignment);
+    if (!alloc.data) return alloc;
+    memset(alloc.data, 0, size);
+    const StageBindings& bindings = st_.bindings[stage];
+    auto fill = [&](uint32_t base, auto word) {
+        for (uint32_t k = 0; k < kMaxTextures && base + 8 * k + 4 <= size; ++k) {
+            uint32_t value = word(k);
+            memcpy(alloc.data + base + 8 * k, &value, sizeof value);
+        }
+    };
+    fill(kTextureHandleBase, [&](uint32_t k) { return uint32_t(bindings.textures[k]); });
+    fill(kSamplerHandleBase, [&](uint32_t k) { return uint32_t(bindings.samplers[k]); });
+    if (separate_tables_)
+        fill(kLowTextureHandleBase, [&](uint32_t k) {
+            const uint64_t c = bindings.combined_textures[k];
+            return handle_texture_id(c) | (handle_sampler_id(c) << 20);
+        });
+    graphics_c2_[stage] = alloc;
+    graphics_c2_valid_[stage] = size;
+    prof_copied_bytes_ += size;
+    return alloc;
+}
+
+VkDescriptorBufferInfo Executor::graphics_uniform(const DrawBufferBinding& binding, VkDeviceSize alignment) {
+    const int s = binding.stage;
+    const uint32_t bank = binding.resource->cbuf_index;
+    if (bank == 0 || bank == kTextureHandleBank) {
+        const uint32_t size = std::min(binding.size_limit, bank == 0 ? uint32_t(kGraphicsDriverSize) : 0x700u);
+        auto a = bank == 0 ? graphics_c0(size, alignment) : graphics_c2(s, size, alignment);
+        return a.data ? VkDescriptorBufferInfo{a.buffer, a.offset, size} : VkDescriptorBufferInfo{};
+    }
+    BufferRange range = binding.guest_binding ? *binding.guest_binding : BufferRange{};
+    if (bank == kShaderConstantsBank) range = {st_.stages[s]->constants, st_.stages[s]->constants_size};
+    const VkDeviceSize size = std::min<VkDeviceSize>(range.size ? range.size : 256, binding.size_limit);
+    if (range.address) note_read(2, range.address, range.size);
+    const bool guest = range.address && range.size;
+    UniformCopy* last = nullptr;
+    if (guest) {
+        VkDeviceSize offset;
+        // A GPU write can acquire this range within the same submission.
+        if (const auto* ov = find_overlay(range.address, size, &offset))
+            return {ov->buffer, offset, size};
+        if (bank < last_uniform_[s].size()) {
+            last = &last_uniform_[s][bank];
+            // CopiedTable invalidation or a new staging epoch sends us back through its page stamps.
+            if (last->address == range.address && last->info.range == size && last->revision == copied_.revision())
+                return last->info;
+        }
+        if (const auto* hit = copied_.find(range.address, size)) {
+            VkDescriptorBufferInfo info{hit->first, hit->second, size};
+            if (last) *last = {range.address, copied_.revision(), info};
+            return info;
+        }
+    }
+    auto a = staging_->alloc(size, alignment);
+    if (!a.data) return {};
+    if (guest) memcpy(a.data, reinterpret_cast<const void*>(range.address), size);
+    else memset(a.data, 0, size);
+    prof_copied_bytes_ += size;
+    VkDescriptorBufferInfo info{a.buffer, a.offset, size};
+    if (guest && copied_.insert(range.address, size, a.buffer, a.offset) && last)
+        *last = {range.address, copied_.revision(), info};
+    return info;
+}
+
+void Executor::emit_dynamic_state(const VkContext& context, bool all) {
+    // 4. Estado dinámico.
+    // NVN mapea la Y de NDC como OpenGL (+1 arriba) aunque la ventana tenga el origen arriba a la
+    // izquierda (viewport, scissor y gl_FragCoord desde arriba); Vulkan pone -1 arriba. Viewport con
+    // altura negativa (Vulkan 1.1): misma caja, Y invertida.
+    // Persiste en el command buffer (todos los pipelines declaran los mismos estados dinámicos): solo lo que cambia.
+    DynamicState ds{};
+    ds.viewport = st_.viewport;
+    ds.viewport.y += ds.viewport.height;
+    ds.viewport.height = -ds.viewport.height;
+    ds.scissor = st_.scissor_set ? st_.scissor : VkRect2D{{0, 0}, rp_extent_};
+    if (!rp_area_full_) ds.scissor = intersect(ds.scissor, rp_area_);  // nada fuera del renderArea, pase lo que pase
+    memcpy(ds.blend, st_.blend_color, sizeof ds.blend);
+    for (int f = 0; f < 2; f++)
+        ds.ref[f] = st_.stencil_ref[f], ds.write_mask[f] = st_.stencil_mask[f], ds.compare_mask[f] = st_.stencil_value_mask[f];
+    memcpy(ds.bias, st_.depth_bias, sizeof ds.bias);
+    if (!context.depth_bias_clamp) ds.bias[1] = 0.0f;
+    if (all || memcmp(&ds.viewport, &bound_dynamic_.viewport, sizeof ds.viewport)) vkCmdSetViewport(cmd_, 0, 1, &ds.viewport);
+    if (all || memcmp(&ds.scissor, &bound_dynamic_.scissor, sizeof ds.scissor)) vkCmdSetScissor(cmd_, 0, 1, &ds.scissor);
+    if (all || memcmp(ds.blend, bound_dynamic_.blend, sizeof ds.blend)) vkCmdSetBlendConstants(cmd_, ds.blend);
+    if (all || memcmp(ds.bias, bound_dynamic_.bias, sizeof ds.bias)) vkCmdSetDepthBias(cmd_, ds.bias[0], ds.bias[1], ds.bias[2]);
+    constexpr VkStencilFaceFlags kFace[2] = {VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT};
+    for (int f = 0; f < 2; f++) {
+        if (all || ds.ref[f] != bound_dynamic_.ref[f]) vkCmdSetStencilReference(cmd_, kFace[f], ds.ref[f]);
+        if (all || ds.write_mask[f] != bound_dynamic_.write_mask[f]) vkCmdSetStencilWriteMask(cmd_, kFace[f], ds.write_mask[f]);
+        if (all || ds.compare_mask[f] != bound_dynamic_.compare_mask[f])
+            vkCmdSetStencilCompareMask(cmd_, kFace[f], ds.compare_mask[f]);
+    }
+    if (context.extended_dynamic_state) {
+        const DepthStencilState& z = st_.depth_stencil;
+        ds.cull = vk_cull_mode(st_.polygon.cull_face);
+        ds.front = st_.polygon.front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        ds.depth_test = z.depth_test;
+        ds.depth_write = z.depth_write;
+        ds.depth_op = vk_compare_op(z.depth_func);
+        ds.stencil_test = z.stencil_test;
+        const uint32_t ops[2][4] = {{static_cast<uint32_t>(vk_stencil_op(z.front_fail)), static_cast<uint32_t>(vk_stencil_op(z.front_zpass)),
+                                     static_cast<uint32_t>(vk_stencil_op(z.front_zfail)), static_cast<uint32_t>(vk_compare_op(z.front_func))},
+                                    {static_cast<uint32_t>(vk_stencil_op(z.back_fail)), static_cast<uint32_t>(vk_stencil_op(z.back_zpass)),
+                                     static_cast<uint32_t>(vk_stencil_op(z.back_zfail)), static_cast<uint32_t>(vk_compare_op(z.back_func))}};
+        memcpy(ds.stencil_ops, ops, sizeof ops);
+        if (all || ds.cull != bound_dynamic_.cull) vkCmdSetCullModeEXT(cmd_, ds.cull);
+        if (all || ds.front != bound_dynamic_.front) vkCmdSetFrontFaceEXT(cmd_, static_cast<VkFrontFace>(ds.front));
+        if (all || ds.depth_test != bound_dynamic_.depth_test) vkCmdSetDepthTestEnableEXT(cmd_, ds.depth_test);
+        if (all || ds.depth_write != bound_dynamic_.depth_write) vkCmdSetDepthWriteEnableEXT(cmd_, ds.depth_write);
+        if (all || ds.depth_op != bound_dynamic_.depth_op) vkCmdSetDepthCompareOpEXT(cmd_, static_cast<VkCompareOp>(ds.depth_op));
+        if (all || ds.stencil_test != bound_dynamic_.stencil_test) vkCmdSetStencilTestEnableEXT(cmd_, ds.stencil_test);
+        for (int f = 0; f < 2; f++)
+            if (all || memcmp(ds.stencil_ops[f], bound_dynamic_.stencil_ops[f], sizeof ds.stencil_ops[f]))
+                vkCmdSetStencilOpEXT(cmd_, kFace[f], static_cast<VkStencilOp>(ds.stencil_ops[f][0]),
+                                     static_cast<VkStencilOp>(ds.stencil_ops[f][1]), static_cast<VkStencilOp>(ds.stencil_ops[f][2]),
+                                     static_cast<VkCompareOp>(ds.stencil_ops[f][3]));
+    }
+    bound_dynamic_ = ds;
+    dynamic_dirty_ = false;
+}
+
+void Executor::prepare_draw_resources(const ProgramStage* vertex) {
+    auto& plan = draw_resources_;
+    plan.vertex = vertex;
+    plan.storage = {};
+    plan.buffers.clear();
+    plan.images.clear();
+    plan.writes_storage = false;
+    plan.wants_bindless = false;
+    for (int s = 0; s < kStages; ++s) {
+        const ProgramStage* stage = st_.stages[s];
+        if (!stage) continue;
+        plan.wants_bindless |= stage->shader.has_bindless_set;
+        const Resource* first_storage = nullptr;
+        const Resource* storage_end = nullptr;
+        for (const Resource& r : stage->shader.resources) {
+            plan.writes_storage |= shader_writes_storage(r);
+            if (r.kind == Resource::UniformBuffer) {
+                const auto bank = r.cbuf_index;
+                const auto index = bank - kUniformBankBase;
+                const BufferRange* guest = index < kMaxUniforms ? &st_.bindings[s].uniforms[index] : nullptr;
+                uint32_t limit = 65536;
+                if (bank < std::size(stage->shader.constant_buffer_used)) {
+                    const uint32_t used = stage->shader.constant_buffer_used[bank];
+                    if (used) limit = std::min(limit, (used + 15) & ~15u);
+                }
+                plan.buffers.push_back({&r, guest, limit, static_cast<uint8_t>(s), -1});
+            } else if (r.kind == Resource::StorageBuffer) {
+                if (!first_storage) first_storage = &r;
+                storage_end = &r + 1;
+                const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
+                const uint32_t slot = (r.cbuf_offset - base) / 16;
+                const bool bound = r.cbuf_index == 0 && slot < kMaxStorage;
+                plan.buffers.push_back({&r, bound ? &st_.bindings[s].storage[slot] : nullptr, kStagingChunk,
+                                        static_cast<uint8_t>(s), static_cast<int8_t>(bound ? int(slot) : -1)});
+            } else if (!r.set && (r.kind == Resource::Texture || r.kind == Resource::Image)) {
+                plan.images.push_back({&r, static_cast<Stage>(s)});
+            }
+        }
+        if (first_storage) {
+            plan.storage.ranges[s] = {first_storage, storage_end};
+            plan.storage.stages |= 1u << s;
+        }
+    }
+}
+
 void Executor::draw(const cmd::Draw& in) {
     if (!st_.render_enabled) {
         if (frame_ == trace_frame_) prof_disabled_draws_++;
@@ -7943,6 +8314,7 @@ void Executor::draw(const cmd::Draw& in) {
         while (st_.pending_stages) {
             const int s = std::countr_zero(st_.pending_stages);
             if (!ensure_translated(*st_.stages[s])) {
+                if (hunt_.probe) ++hunt_.shader_failures;
                 g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -8275,34 +8647,32 @@ void Executor::draw(const cmd::Draw& in) {
         return;
     }
     auto prof_t = prof_now();  // perfil por secciones (solo en los frames medidos)
+    auto* cpu = buffer_cache_.sampled_draw;
+    if (cpu) cpu->mark(HuntCpu::Textures);
     const uint32_t vertex_inputs = vs->shader.input_generics & 0xffff;
     // 1. Texturas: crear y subir lo que falte (las subidas van fuera del render pass).
-    static std::vector<BoundImage> textures;
-    textures.clear();
+    if (draw_resources_.vertex != vs) prepare_draw_resources(vs);
+    auto& plan = draw_resources_;
+    auto& textures = plan.images;
     if (loading_armed_) loading_matches_.clear();
     // Para la barrera aplazada (nvn_barrier): ¿escribe storage este draw? ¿muestrea un adjunto del pase abierto?
     // writes_target (merged_passes): escribe como imagen un adjunto del pase (uno de los añadidos: el juego no lo tiene de
     // render target aquí); el pase se corta antes, si no lo que guardara al final pisaría lo escrito.
-    bool writes_storage = false, samples_target = false, writes_target = false;
-    for (int s = 0; s < kStages; s++) {
-        if (!st_.stages[s]) continue;
-        for (const Resource& r : st_.stages[s]->shader.resources) {
-            writes_storage |= shader_writes_storage(r);
-            if (r.kind != Resource::Texture && r.kind != Resource::Image) continue;
-            if (r.set) continue;  // arrays bindless: bindless_set
-            BoundImage b{&r, static_cast<Stage>(s)};
-            if (!prepare_shader_image(*st_.stages[s], b)) { skip_draw(8); return; }
-            // Muestrear un adjunto del pase abierto: con una barrera aplazada o con el pase que sigue tras volver a
-            // enlazar los mismos targets (rt_igual), el pase se corta, como cortaba antes el SetRenderTargets.
-            // merged_passes: el pase sigue tras cambiar de targets, como con rt_igual.
-            if (b.tex && in_render_pass_ && (pending_barrier_ || opt_.rt_igual || merge_passes_))
-                samples_target = samples_target || pass_overlaps(b, opt_.solo_escritos);
-            if (merge_passes_ && b.tex && in_render_pass_ && r.kind == Resource::Image && r.is_written && pass_overlaps(b, false))
-                writes_target = true;
-            textures.push_back(b);
-        }
+    const bool writes_storage = plan.writes_storage;
+    const bool wants_bindless = plan.wants_bindless;
+    const auto& storage = plan.storage;
+    bool samples_target = false, writes_target = false;
+    for (BoundImage& b : textures) {
+        // Pool entries, feedback views and storage targets are resolved again for every draw.
+        b = BoundImage{b.r, b.s};
+        if (!prepare_shader_image(*st_.stages[static_cast<int>(b.s)], b)) { skip_draw(8); return; }
+        if (b.tex && in_render_pass_ && (pending_barrier_ || opt_.rt_igual || merge_passes_))
+            samples_target = samples_target || pass_overlaps(b, opt_.solo_escritos);
+        if (merge_passes_ && b.tex && in_render_pass_ && b.r->kind == Resource::Image && b.r->is_written && pass_overlaps(b, false))
+            writes_target = true;
     }
     prof_mark(0, prof_t);
+    if (cpu) cpu->mark(HuntCpu::Overlays);
     auto prof_s = prof_t;  // los tramos de "pipeline" (prof_split)
     for (auto& [tex, id] : tex_dumps_)  // DEPURACIÓN (NIER_VOLCAR_TEX), ya subidas
         if (tex) {
@@ -8322,24 +8692,29 @@ void Executor::draw(const cmd::Draw& in) {
             begin();
             tex = nullptr;
         }
-    // Overlays de lo que escribe el draw (y de los SSBO que lee y caen solo en parte en lo de la GPU), unidos antes del
-    // pase: dentro, make_overlay no puede copiar nada en la GPU.
-    prepare_draw_overlays();
+    if (storage.stages &&
+        !prepare_draw_overlays(storage, writes_storage, context.props.limits.minStorageBufferOffsetAlignment)) {
+        skip_draw(10);
+        return;
+    }
     // Espejos de los SSBO grandes que solo se leen: se revisan (y suben) antes de empezar el pase.
-    for (int s = 0; s < kStages; s++) {
-        if (!st_.stages[s]) continue;
+    for (uint32_t stages = storage.stages; stages;) {
+        const int s = take_location(stages);
         const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
-        for (const Resource& r : st_.stages[s]->shader.resources) {
+        for (const Resource& r : storage.ranges[s]) {
             if (r.kind != Resource::StorageBuffer || r.is_written || r.cbuf_index != 0 || r.cbuf_offset < base ||
                 r.cbuf_offset >= base + 16 * kMaxStorage)
                 continue;
-            const BufferRange& range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+            const uint32_t slot = (r.cbuf_offset - base) / 16;
+            if (draw_snapshot_slots_[s] & (1u << slot)) continue;
+            const BufferRange& range = st_.bindings[s].storage[slot];
             VkDeviceSize off = 0;
             if (range.size >= kMirrorMin && !find_overlay(range.address, std::min<uint64_t>(range.size, kStagingChunk), &off))
                 mirror(range.address, range.size, &off);
         }
     }
     prof_split(0, prof_s);
+    if (cpu) cpu->mark(HuntCpu::Geometry);
     prof_mark(1, prof_t);
     auto prof_v = prof_t;
     const uint8_t* indices = d.index_type >= 0 ? reinterpret_cast<const uint8_t*>(d.index_address) : nullptr;
@@ -8442,15 +8817,8 @@ void Executor::draw(const cmd::Draw& in) {
 
     // A stream is shared by all its attributes. Its last fetch ends at the last
     // attribute's end, which may be on either side of the stride boundary.
-    uint32_t extent[kMaxVertexBuffers]{};
-    for (uint32_t used = vertex_inputs; used;) {
-        const auto k = take_location(used);
-        const auto a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
-        if (a.stream >= kMaxVertexBuffers) continue;
-        const FormatInfo* f = format_info(a.format);
-        const uint32_t bytes = f && f->vk != VK_FORMAT_UNDEFINED ? f->bytes : 16;
-        extent[a.stream] = std::max(extent[a.stream], a.offset + bytes);
-    }
+    if (vertex_layout_.inputs != vertex_inputs)
+        prepare_vertex_layout(vertex_inputs, context.vertex_input_dynamic_state);
     struct VertexSource {
         VkBuffer buffer{};
         VkDeviceSize offset{};
@@ -8488,7 +8856,7 @@ void Executor::draw(const cmd::Draw& in) {
             if (known || !stream.stride) {
                 // Compare before multiplying: a guest base instance plus count can exceed 32 bits.
                 const uint64_t last = elements ? elements - 1 : 0;
-                const uint64_t tail = std::min<uint64_t>(range.size, extent[a.stream]);
+                const uint64_t tail = std::min<uint64_t>(range.size, vertex_layout_.extent[a.stream]);
                 if (!stream.stride || last <= (range.size - tail) / stream.stride)
                     range.size = last * stream.stride + tail;
             }
@@ -8506,6 +8874,7 @@ void Executor::draw(const cmd::Draw& in) {
         bind_off[k] = source.offset + a.offset;
     }
     prof_split(5, prof_v);
+    if (cpu) cpu->mark(HuntCpu::Bindless);
     prof_mark(4, prof_t);
     prof_s = prof_t;
     // Arrays bindless (set 1): aquí, antes del pase, porque pueden subir texturas; después de los volcados de depuración
@@ -8523,8 +8892,6 @@ void Executor::draw(const cmd::Draw& in) {
         b.tex = sample_source(*b.tex, b.view, b.r->kind == Resource::Image ? ViewUse::Storage : ViewUse::Sampled, attachments);
         if (!b.tex) { skip_draw(8); return; }
     }
-    bool wants_bindless = false;
-    for (int s = 0; s < kStages; s++) wants_bindless |= st_.stages[s] && st_.stages[s]->shader.has_bindless_set;
     Layout* early_layout = wants_bindless && fast_bindless_ ? &layout(st_.stages) : nullptr;  // su set 1 ya está en él
     if (early_layout && prof_timing_) fine_.bindless_fast++;
     const VkDescriptorSet bindless = wants_bindless ? [&] {
@@ -8536,6 +8903,7 @@ void Executor::draw(const cmd::Draw& in) {
         return;
     }
     prof_split(1, prof_s);
+    if (cpu) cpu->mark(HuntCpu::Pipeline);
     // 2. Render pass, pipeline. Con una barrera aplazada, el pase se corta aquí si este draw la necesita.
     if (in_render_pass_ && ((pending_barrier_ && writes_storage) || samples_target || writes_target)) {
         split_why_ = writes_target    ? "escribe como imagen un adjunto del pase"
@@ -8607,6 +8975,7 @@ void Executor::draw(const cmd::Draw& in) {
         if (prof_timing_) fine_.pipe_binds++;
     }
     prof_split(3, prof_s);
+    if (cpu) cpu->mark(HuntCpu::Buffers);
 
     prof_mark(1, prof_t);
     // 3. Descriptores: uniform buffers copiados al staging y texturas resueltas por los pools.
@@ -8614,159 +8983,140 @@ void Executor::draw(const cmd::Draw& in) {
     // Dynamic offsets are draw state. The buffer handles, ranges, views and
     // samplers in contents identify the reusable set independently of them.
     static std::vector<VkWriteDescriptorSet> writes;
-    static std::vector<VkDescriptorBufferInfo> buffers;
-    static std::vector<VkDescriptorImageInfo> images;
+    static std::vector<DrawDescriptor> descriptors;
     static std::vector<uint32_t> dynamic_offsets;
     static std::vector<uint64_t> contents;  // lo que define el set: buffers y tamaños, vistas y samplers
-    writes.clear();
-    buffers.clear();
-    images.clear();
-    dynamic_offsets.clear();
-    contents.clear();
+    const size_t descriptor_count = plan.buffers.size() + textures.size();
     const bool dynamic = l.dynamic;
+    dynamic_offsets.resize(dynamic ? plan.buffers.size() : 0);
+    contents.resize(dynamic ? 2 * (plan.buffers.size() + textures.size()) : 0);
+    if (!dynamic && descriptors.size() < descriptor_count) descriptors.resize(descriptor_count);
+    size_t buffer_pos = 0;
+    size_t content_pos = 0;
     auto push_buffer = [&](VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size) {
         if (dynamic) {
-            dynamic_offsets.push_back(static_cast<uint32_t>(offset));
-            contents.push_back(reinterpret_cast<uint64_t>(buffer));
-            contents.push_back(size);
+            dynamic_offsets[buffer_pos++] = static_cast<uint32_t>(offset);
+            contents[content_pos++] = reinterpret_cast<uint64_t>(buffer);
+            contents[content_pos++] = size;
         } else {
-            buffers.push_back({buffer, offset, size});
+            descriptors[buffer_pos++].buffer = {buffer, offset, size};
         }
     };
-    buffers.reserve(kStages * (kMaxUniforms + kMaxStorage + 2));
-    images.reserve(std::max<size_t>(textures.size(), kStages * (kMaxTextures + kMaxImages)) + kStages * 8);
+
     const VkDeviceSize ubo_align = std::max<VkDeviceSize>(context.props.limits.minUniformBufferOffsetAlignment, 16);
     const VkDeviceSize ssbo_align = std::max<VkDeviceSize>(context.props.limits.minStorageBufferOffsetAlignment, 16);
-    uint8_t handles_cbuf[0x700];
-    for (int s = 0; s < kStages; s++) {
-        if (!st_.stages[s]) continue;
-        for (const Resource& r : st_.stages[s]->shader.resources) {
-            if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
-            BufferRange range{};
-            const void* src = nullptr;
-            if (r.kind == Resource::StorageBuffer) {
-                const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
-                if (r.cbuf_index == 0 && r.cbuf_offset >= base && r.cbuf_offset < base + 16 * kMaxStorage)
-                    range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
-                if (r.is_written && range.address) {
-                    static int logged = 0;
-                    if (frame_ == trace_frame_ && range.size == 20 && d.index_type >= 0)  // DEPURACIÓN: args de la compactación
-                        prepass_args_[range.address] = {d.index_address, static_cast<uint32_t>(d.count), d.index_type};
-                    if (s == static_cast<int>(Stage::Geometry) && range.size == 20 && d.index_type >= 0 && !d.indirect) {
-                        culled_draws_[range.address] = {d, frame_};
-                        const_cast<ProgramStage*>(st_.stages[s])->compaction_gs = true;
-                    }
-                    if (frame_ == trace_frame_)
-                        NVN_LOG("F SSBO escrito %#llx+%llu\n", static_cast<unsigned long long>(range.address),
-                                static_cast<unsigned long long>(range.size));
-                    if (logged++ < 4)
-                        NVN_LOG("SSBO escrito desde un shader %s: %#llx+%llu, se queda en la GPU\n",
-                                nvnshader::stage_name(static_cast<Stage>(s)), static_cast<unsigned long long>(range.address),
-                                static_cast<unsigned long long>(range.size));
-                }
+    const char* particle_source = nullptr;
+    bool particle_guest = false;
+    Overlay::Producer particle_producer{};
+    for (const auto& binding : plan.buffers) {
+        const Resource& r = *binding.resource;
+        if (r.kind == Resource::UniformBuffer) {
+            const auto info = graphics_uniform(binding, ubo_align);
+            if (!info.buffer) return;
+            push_buffer(info.buffer, info.offset, info.range);
+            continue;
+        }
+        const int s = binding.stage;
+        BufferRange range = binding.guest_binding ? *binding.guest_binding : BufferRange{};
+        const VkDescriptorBufferInfo* snapshot = nullptr;
+        if (binding.storage_slot >= 0) {
+            const uint32_t slot = binding.storage_slot;
+            if (!r.is_written && (draw_snapshot_slots_[s] & (1u << slot))) snapshot = &draw_snapshots_[s][slot];
+        }
+        if (r.is_written && range.address) {
+            static int logged = 0;
+            if (frame_ == trace_frame_ && range.size == 20 && d.index_type >= 0)  // DEPURACIÓN: args de la compactación
+                prepass_args_[range.address] = {d.index_address, static_cast<uint32_t>(d.count), d.index_type};
+            if (s == static_cast<int>(Stage::Geometry) && range.size == 20 && d.index_type >= 0 && !d.indirect) {
+                culled_draws_[range.address] = {d, frame_};
+                const_cast<ProgramStage*>(st_.stages[s])->compaction_gs = true;
             }
-            if (r.kind == Resource::UniformBuffer) {
-                int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
-                if (index >= 0 && index < kMaxUniforms) range = st_.bindings[s].uniforms[index];
-                if (r.cbuf_index == kShaderConstantsBank)
-                    range = {st_.stages[s]->constants, st_.stages[s]->constants_size};
-                if (r.cbuf_index == kTextureHandleBank) {
-                    // c2 leído como datos: algunos shaders comprueban o combinan los handles (textura en
-                    // 0x168 + 8·i, sampler separado en 0x568 + 8·i, y los combinan con OR). Con ceros
-                    // tomaban el camino "sin textura" y el material salía negro.
-                    memset(handles_cbuf, 0, sizeof handles_cbuf);
-                    const StageBindings& sbind = st_.bindings[s];
-                    for (int k = 0; k < kMaxTextures; k++) {
-                        const uint32_t tex = static_cast<uint32_t>(sbind.textures[k]);
-                        const uint32_t smp = static_cast<uint32_t>(sbind.samplers[k]);
-                        if (kTextureHandleBase + 8 * k + 4 <= sizeof handles_cbuf)
-                            memcpy(handles_cbuf + kTextureHandleBase + 8 * k, &tex, 4);
-                        if (kSamplerHandleBase + 8 * k + 4 <= sizeof handles_cbuf)
-                            memcpy(handles_cbuf + kSamplerHandleBase + 8 * k, &smp, 4);
-                        if (const uint64_t c = sbind.combined_textures[k]; c && separate_tables_) {  // la tabla baja
-                            const uint32_t word = handle_texture_id(c) | handle_sampler_id(c) << 20;
-                            memcpy(handles_cbuf + kLowTextureHandleBase + 8 * k, &word, 4);
-                        }
-                    }
-                    src = handles_cbuf;
-                    range.size = sizeof handles_cbuf;
-                }
-                if (r.cbuf_index == 0) range.size = kGraphicsDriverSize;
-            }
-            if (!src && range.address) src = reinterpret_cast<const void*>(range.address);
-            if (range.address) note_read(r.kind == Resource::UniformBuffer ? 2 : 3, range.address, range.size);
-            VkDeviceSize size = std::min<VkDeviceSize>(range.size ? range.size : 256,
-                                                       r.kind == Resource::UniformBuffer ? 65536 : kStagingChunk);
-            if (r.kind == Resource::UniformBuffer && r.cbuf_index < 18) {  // solo lo que lee el shader
-                uint32_t used = st_.stages[s]->shader.constant_buffer_used[r.cbuf_index];
-                if (used) size = std::min<VkDeviceSize>(size, (used + 15) & ~15u);
-            }
-            VkDeviceSize ov_offset = 0;
-            const bool driver_c0 = r.kind == Resource::UniformBuffer && r.cbuf_index == 0;
-            const bool from_game = !driver_c0 && src == reinterpret_cast<const void*>(range.address) && range.size;
-            if (vigilar_nan_ && from_game && r.kind == Resource::StorageBuffer && r.is_written) {  // DEPURACIÓN
-                const ProgramStage* vsp = st_.stages[static_cast<int>(Stage::Vertex)];
-                const ProgramStage* fsp = st_.stages[static_cast<int>(Stage::Fragment)];
-                char b[128];
-                snprintf(b, sizeof b, "draw (vs %016llx ps %016llx, etapa %s), frame %llu",
-                         static_cast<unsigned long long>(vsp ? vsp->print : 0), static_cast<unsigned long long>(fsp ? fsp->print : 0),
-                         nvnshader::stage_name(static_cast<Stage>(s)), static_cast<unsigned long long>(frame_));
-                writer_ = b;
-            }
-            // Con el pase abierto make_overlay no copia: las uniones ya las hizo prepare_draw_overlays.
-            const Overlay* ov = !from_game ? nullptr
-                                : r.kind == Resource::StorageBuffer && r.is_written
-                                    ? make_overlay(range.address, size, &ov_offset, false)
-                                    : find_overlay(range.address, size, &ov_offset);
-            if (ov && r.kind == Resource::StorageBuffer && r.is_written) note_overlay_written(range.address, kWrittenByGraphics);
-            if (vigilar_nan_ && from_game && !ov && r.kind == Resource::StorageBuffer) note_partial_read("un draw", range.address, size);
-            if (frame_ == trace_frame_ && r.kind == Resource::StorageBuffer && !r.is_written) {  // DEPURACIÓN
-                std::string vals;
-                char b[24];
-                if (ov && ov->data)
-                    for (size_t i = 0; i < std::min<size_t>(size / 4, 8); i++)
-                        snprintf(b, sizeof b, " %.4g", reinterpret_cast<const float*>(ov->data + (ov_offset - ov->offset))[i]), vals += b;
-                NVN_LOG("F SSBO leído %#llx+%llu: %s%s\n", static_cast<unsigned long long>(range.address),
-                        static_cast<unsigned long long>(size), ov ? "de la GPU, último valor:" : "de la memoria", vals.c_str());
-            }
-            VkDeviceSize mirror_offset = 0;
-            const Mirror* mir = !ov && from_game && r.kind == Resource::StorageBuffer && !r.is_written
-                                    ? mirror(range.address, range.size, &mirror_offset, false)
-                                    : nullptr;
-            if (driver_c0) {
-                auto a = graphics_c0(size, ubo_align);
-                if (!a.data) return;
-                push_buffer(a.buffer, a.offset, size);
-            } else if (ov) {
-                push_buffer(ov->buffer, ov_offset, size);
-            } else if (mir) {
-                push_buffer(mir->buffer, mirror_offset, range.size);
-            } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
-                push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
-            } else {
-                if (from_game && size >= (4u << 20) && NVN_FLAG("measure_changes")) measure_changes(range.address, range.size);
-                Staging::Alloc a = staging_->alloc(size, r.kind == Resource::UniformBuffer ? ubo_align : ssbo_align);
-                if (!a.data) return;
-                if (src && range.size)
-                    memcpy(a.data, src, size);
-                else
-                    memset(a.data, 0, size);
-                prof_copied_bytes_ += size;
-                note_copy(range.address, size, r.kind == Resource::StorageBuffer, s);
-                if (from_game) copied_.insert(range.address, size, a.buffer, a.offset);
-                push_buffer(a.buffer, a.offset, size);
-            }
+            if (frame_ == trace_frame_)
+                NVN_LOG("F SSBO escrito %#llx+%llu\n", static_cast<unsigned long long>(range.address),
+                        static_cast<unsigned long long>(range.size));
+            if (logged++ < 4)
+                NVN_LOG("SSBO escrito desde un shader %s: %#llx+%llu, se queda en la GPU\n",
+                        nvnshader::stage_name(static_cast<Stage>(s)), static_cast<unsigned long long>(range.address),
+                        static_cast<unsigned long long>(range.size));
+        }
+        if (range.address) note_read(3, range.address, range.size);
+        const VkDeviceSize size = std::min<VkDeviceSize>(range.size ? range.size : 256, binding.size_limit);
+        VkDeviceSize ov_offset = 0;
+        const bool from_game = range.size != 0;
+        if (vigilar_nan_ && from_game && r.is_written) {  // DEPURACIÓN
+            const ProgramStage* vsp = st_.stages[static_cast<int>(Stage::Vertex)];
+            const ProgramStage* fsp = st_.stages[static_cast<int>(Stage::Fragment)];
+            char b[128];
+            snprintf(b, sizeof b, "draw (vs %016llx ps %016llx, etapa %s), frame %llu",
+                     static_cast<unsigned long long>(vsp ? vsp->print : 0), static_cast<unsigned long long>(fsp ? fsp->print : 0),
+                     nvnshader::stage_name(static_cast<Stage>(s)), static_cast<unsigned long long>(frame_));
+            writer_ = b;
+        }
+        // Con el pase abierto make_overlay no copia: las uniones ya las hizo prepare_draw_overlays.
+        const Overlay* ov = !from_game || snapshot ? nullptr
+                            : r.is_written
+                                ? make_overlay(range.address, size, &ov_offset, false)
+                                : find_overlay(range.address, size, &ov_offset);
+        if (ov && r.is_written) note_overlay_written(range.address, kWrittenByGraphics);
+        if (vigilar_nan_ && from_game && !ov && !snapshot)
+            note_partial_read("un draw", range.address, size);
+        if (frame_ == trace_frame_ && !r.is_written) {  // DEPURACIÓN
+            std::string vals;
+            char b[24];
+            if (ov && ov->data)
+                for (size_t i = 0; i < std::min<size_t>(size / 4, 8); i++)
+                    snprintf(b, sizeof b, " %.4g", reinterpret_cast<const float*>(ov->data + (ov_offset - ov->offset))[i]), vals += b;
+            NVN_LOG("F SSBO leído %#llx+%llu: %s%s\n", static_cast<unsigned long long>(range.address),
+                    static_cast<unsigned long long>(size), ov ? "de la GPU, último valor:" :
+                    snapshot ? "de una copia de la GPU y la memoria" : "de la memoria", vals.c_str());
+        }
+        VkDeviceSize mirror_offset = 0;
+        const Mirror* mir = !ov && !snapshot && from_game && !r.is_written
+                                ? mirror(range.address, range.size, &mirror_offset, false)
+                                : nullptr;
+        // The previously captured billboard consumes 160-byte particle records from vertex SSBO 0.
+        if (hunt_.probe && s == static_cast<int>(Stage::Vertex) && r.kind == Resource::StorageBuffer &&
+            !r.is_written && r.cbuf_index == 0 && r.cbuf_offset == kGraphicsStorageBase && from_game &&
+            range.size && range.size % 160 == 0 && (d.instances > 1 || d.indirect || d.count == 4 || d.count == 6)) {
+            particle_guest = !ov && !snapshot && !mir;
+            if (ov) particle_producer = ov->producer;
+            particle_source = ov ? "overlay" : snapshot ? "snapshot" : mir ? "mirror" : "guest";
+        }
+        if (ov) {
+            push_buffer(ov->buffer, ov_offset, size);
+        } else if (snapshot) {
+            push_buffer(snapshot->buffer, snapshot->offset, snapshot->range);
+        } else if (mir) {
+            push_buffer(mir->buffer, mirror_offset, range.size);
+        } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
+            push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
+        } else {
+            if (from_game && size >= (4u << 20) && NVN_FLAG("measure_changes")) measure_changes(range.address, range.size);
+            Staging::Alloc a = staging_->alloc(size, ssbo_align);
+            if (!a.data) return;
+            if (range.address && range.size)
+                memcpy(a.data, reinterpret_cast<const void*>(range.address), size);
+            else
+                memset(a.data, 0, size);
+            prof_copied_bytes_ += size;
+            note_copy(range.address, size, true, s);
+            if (from_game) copied_.insert(range.address, size, a.buffer, a.offset);
+            push_buffer(a.buffer, a.offset, size);
         }
     }
     prof_mark_sub(0, prof_sub);
+    if (cpu) cpu->mark(HuntCpu::Sets);
+    size_t image_pos = plan.buffers.size();
+    const BoundImage* particle_image = nullptr;
+    bool particle_dummy = false;
     for (BoundImage& b : textures) {
         if (b.r->kind == Resource::Image) {  // storage image: sin sampler
             VkImageView iv = storage_view(b.tex, b.view, b.r->texture_type, b.storage_target);
             if (!iv) { skip_draw(8); return; }
             if (dynamic) {
-                contents.push_back(reinterpret_cast<uint64_t>(iv));
-                contents.push_back(0);
-            } else images.push_back({VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL});
+                contents[content_pos++] = reinterpret_cast<uint64_t>(iv);
+                contents[content_pos++] = 0;
+            } else descriptors[image_pos++].image = {VK_NULL_HANDLE, iv, VK_IMAGE_LAYOUT_GENERAL};
             continue;
         }
         Texture* t = b.tex;
@@ -8774,17 +9124,51 @@ void Executor::draw(const cmd::Draw& in) {
             NVN_LOG("F textura sin resolver: c%u[0x%x] (%s)\n", b.r->cbuf_index, b.r->cbuf_offset,
                     b.tex ? "sin imagen" : "no está en el pool");
         VkImageView iv = t && t->image ? view(*t, b.view, ViewUse::Sampled) : VK_NULL_HANDLE;
+        if (particle_source && b.s == Stage::Fragment &&
+            (!particle_image || (!iv && !particle_dummy) || (iv && !particle_dummy && !b.smp && particle_image->smp))) {
+            particle_image = &b;
+            particle_dummy = !iv;
+        }
         if (loading_armed_ && iv)
             check_loading_binding(*t, b.view, iv, static_cast<uint32_t>(b.s), *b.r, 0, b.smp);
         if (!iv) iv = dummy_view(b.r->texture_type);
         if (!iv) { skip_draw(8); return; }
         const VkSampler sample = sampler(b.smp);
         if (dynamic) {
-            contents.push_back(reinterpret_cast<uint64_t>(iv));
-            contents.push_back(reinterpret_cast<uint64_t>(sample));
-        } else images.push_back({sample, iv, VK_IMAGE_LAYOUT_GENERAL});
+            contents[content_pos++] = reinterpret_cast<uint64_t>(iv);
+            contents[content_pos++] = reinterpret_cast<uint64_t>(sample);
+        } else descriptors[image_pos++].image = {sample, iv, VK_IMAGE_LAYOUT_GENERAL};
     }
     prof_mark_sub(1, prof_sub);
+    if (particle_source) {
+        ++hunt_.particles;
+        hunt_.particle_guest += particle_guest;
+        hunt_.dummy_particles += particle_dummy;
+        const bool default_sampler = particle_image && !particle_image->smp;
+        hunt_.default_samplers += default_sampler;
+        auto& b = hunt_.particle_sample[(particle_dummy || default_sampler) ? 2 : unsigned(particle_guest)];
+        if (!b.source || (particle_dummy && !b.dummy)) {
+            const auto* fs = st_.stages[static_cast<int>(Stage::Fragment)];
+            const auto range = st_.bindings[static_cast<int>(Stage::Vertex)].storage[0];
+            b.source = particle_source;
+            b.frame = frame_; b.vs = vs->print; b.fs = fs ? fs->print : 0;
+            b.address = range.address; b.bytes = range.size;
+            b.producer = particle_producer.shader;
+            b.producer_frame = particle_producer.frame;
+            if (particle_image) {
+                b.binding = particle_image->r->binding;
+                b.dummy = particle_dummy;
+                b.sampler = reinterpret_cast<uintptr_t>(particle_image->smp);
+                b.mip = particle_image->view.base_level;
+                b.layer = particle_image->view.base_layer;
+                const auto* tex = particle_image->tex;
+                b.texture = tex ? tex->serial : 0;
+                b.version = tex ? tex->content_version : 0;
+                b.width = tex ? tex->desc.width : 0;
+                b.height = tex ? tex->desc.height : 0;
+            }
+        }
+    }
     // El set del draw anterior con este layout sirve si apunta a lo mismo (solo cambian los desplazamientos,
     // que van en el bind). Vale hasta el siguiente begin(): ahí se vacían los pools y se liberan buffers y vistas.
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -8812,40 +9196,37 @@ void Executor::draw(const cmd::Draw& in) {
             // Only a new set needs Vulkan update structures. Materialize from the same
             // resolved contents used for the lookup, including feedback views.
             if (dynamic) {
-                size_t k = 0;
-                for (size_t i = 0; i < dynamic_offsets.size(); ++i, k += 2)
-                    buffers.push_back({reinterpret_cast<VkBuffer>(contents[k]), 0, contents[k + 1]});
-                for (size_t i = 0; i < textures.size(); ++i, k += 2)
-                    images.push_back({reinterpret_cast<VkSampler>(contents[k + 1]),
-                                      reinterpret_cast<VkImageView>(contents[k]), VK_IMAGE_LAYOUT_GENERAL});
+                if (descriptors.size() < descriptor_count) descriptors.resize(descriptor_count);
+                for (size_t i = 0; i < plan.buffers.size(); ++i)
+                    descriptors[i].buffer = {reinterpret_cast<VkBuffer>(contents[2 * i]), 0, contents[2 * i + 1]};
+                for (size_t i = plan.buffers.size(); i < descriptor_count; ++i)
+                    descriptors[i].image = {reinterpret_cast<VkSampler>(contents[2 * i + 1]),
+                                            reinterpret_cast<VkImageView>(contents[2 * i]), VK_IMAGE_LAYOUT_GENERAL};
             }
-            size_t buffer_index = 0;
-            for (const ProgramStage* stage : st_.stages) {
-                if (!stage) continue;
-                for (const Resource& r : stage->shader.resources) {
-                    if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
-                    const auto type = r.kind == Resource::UniformBuffer
-                        ? (dynamic ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-                        : (dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
-                    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, r.binding, 0, 1, type,
-                                      nullptr, &buffers[buffer_index++], nullptr});
-                }
-            }
-            for (size_t i = 0; i < textures.size(); ++i) {
-                const Resource& r = *textures[i].r;
-                const auto type = r.kind == Resource::Image ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, r.binding, 0, 1, type,
-                                  &images[i], nullptr, nullptr});
-            }
-            if (templates_ && update_with_template(l, set, writes)) {
+            const bool use_template = templates_ || (turnip_templates_ && descriptor_count > 1);
+            if (descriptor_count && use_template && update_draw_template(l, set, descriptors.data())) {
                 if (prof_timing_) fine_.set_templates++;
-            } else {
+            } else if (descriptor_count) {
+                writes.clear();
+                size_t i = 0;
+                for (const auto& binding : plan.buffers) {
+                    const auto& r = *binding.resource;
+                    const auto type = descriptor_type(r, dynamic);
+                    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, r.binding, 0, 1, type,
+                                      nullptr, &descriptors[i++].buffer, nullptr});
+                }
+                for (const auto& b : textures) {
+                    const auto& r = *b.r;
+                    const auto type = descriptor_type(r, dynamic);
+                    writes.push_back({VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, r.binding, 0, 1, type,
+                                      &descriptors[i++].image, nullptr, nullptr});
+                }
                 vkUpdateDescriptorSets(context.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
             }
             if (prof_timing_) {
                 fine_.set_update_ns += ns_since(update_t0);
                 fine_.sets_new++;
-                fine_.set_writes += writes.size();
+                fine_.set_writes += descriptor_count;
             }
             if (cache) sets_cache_.insert(descriptor_epoch_, l.set, contents, contents_hash, set);
         }
@@ -8856,20 +9237,15 @@ void Executor::draw(const cmd::Draw& in) {
         }
     }
     const auto bind_t0 = prof_now();
-    // Con otro layout que el del set 0 anterior, el set 1 enlazado puede quedar invalidado: se vuelve a enlazar.
-    if (l.pipeline != bound_set0_layout_) bound_set1_ = VK_NULL_HANDLE;
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, l.pipeline, 0, 1, &set,
+    // Binding set 0 with an incompatible layout can disturb set 1. Bind both together when needed.
+    static_assert(nvnshader::kBindlessSet == 1);
+    const bool keep_set1 = bindless && skip_set1_ && bindless == bound_set1_ && l.pipeline == bound_set1_layout_;
+    const VkDescriptorSet draw_sets[]{set, bindless};
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, l.pipeline, 0, bindless && !keep_set1 ? 2 : 1, draw_sets,
                             static_cast<uint32_t>(dynamic_offsets.size()), dynamic_offsets.data());
-    bound_set0_layout_ = l.pipeline;
-    if (bindless) {  // tras el set 0: enlazar el 0 con otro layout invalida el 1
-        if (skip_set1_ && bindless == bound_set1_ && l.pipeline == bound_set1_layout_) {
-            if (prof_timing_) fine_.set1_skipped++;
-        } else {
-            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, l.pipeline, nvnshader::kBindlessSet, 1, &bindless, 0, nullptr);
-            bound_set1_ = bindless;
-            bound_set1_layout_ = l.pipeline;
-        }
-    }
+    bound_set1_ = bindless;
+    bound_set1_layout_ = l.pipeline;
+    if (keep_set1 && prof_timing_) fine_.set1_skipped++;
     if (prof_timing_) fine_.set_bind_ns += ns_since(bind_t0);
     // The draw count check: the count's word, bound from an aligned offset (the rest goes in the push constants)
     uint32_t check_word = 0;
@@ -8906,60 +9282,10 @@ void Executor::draw(const cmd::Draw& in) {
     prof_mark_sub(2, prof_sub);
 
     prof_mark(2, prof_t);
-    // 4. Estado dinámico.
-    // NVN mapea la Y de NDC como OpenGL (+1 arriba) aunque la ventana tenga el origen arriba a la
-    // izquierda (viewport, scissor y gl_FragCoord desde arriba); Vulkan pone -1 arriba. Viewport con
-    // altura negativa (Vulkan 1.1): misma caja, Y invertida.
-    // Persiste en el command buffer (todos los pipelines declaran los mismos estados dinámicos): solo lo que cambia.
-    DynamicState ds{};
-    ds.viewport = st_.viewport;
-    ds.viewport.y += ds.viewport.height;
-    ds.viewport.height = -ds.viewport.height;
-    ds.scissor = st_.scissor_set ? st_.scissor : VkRect2D{{0, 0}, rp_extent_};
-    if (!rp_area_full_) ds.scissor = intersect(ds.scissor, rp_area_);  // nada fuera del renderArea, pase lo que pase
-    memcpy(ds.blend, st_.blend_color, sizeof ds.blend);
-    for (int f = 0; f < 2; f++)
-        ds.ref[f] = st_.stencil_ref[f], ds.write_mask[f] = st_.stencil_mask[f], ds.compare_mask[f] = st_.stencil_value_mask[f];
-    memcpy(ds.bias, st_.depth_bias, sizeof ds.bias);
-    if (!context.depth_bias_clamp) ds.bias[1] = 0.0f;
+    if (cpu) cpu->mark(HuntCpu::Emit);
     const bool all = !dynamic_valid_;
-    if (all || memcmp(&ds.viewport, &bound_dynamic_.viewport, sizeof ds.viewport)) vkCmdSetViewport(cmd_, 0, 1, &ds.viewport);
-    if (all || memcmp(&ds.scissor, &bound_dynamic_.scissor, sizeof ds.scissor)) vkCmdSetScissor(cmd_, 0, 1, &ds.scissor);
-    if (all || memcmp(ds.blend, bound_dynamic_.blend, sizeof ds.blend)) vkCmdSetBlendConstants(cmd_, ds.blend);
-    if (all || memcmp(ds.bias, bound_dynamic_.bias, sizeof ds.bias)) vkCmdSetDepthBias(cmd_, ds.bias[0], ds.bias[1], ds.bias[2]);
-    constexpr VkStencilFaceFlags kFace[2] = {VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT};
-    for (int f = 0; f < 2; f++) {
-        if (all || ds.ref[f] != bound_dynamic_.ref[f]) vkCmdSetStencilReference(cmd_, kFace[f], ds.ref[f]);
-        if (all || ds.write_mask[f] != bound_dynamic_.write_mask[f]) vkCmdSetStencilWriteMask(cmd_, kFace[f], ds.write_mask[f]);
-        if (all || ds.compare_mask[f] != bound_dynamic_.compare_mask[f])
-            vkCmdSetStencilCompareMask(cmd_, kFace[f], ds.compare_mask[f]);
-    }
-    if (context.extended_dynamic_state) {
-        const DepthStencilState& z = st_.depth_stencil;
-        ds.cull = vk_cull_mode(st_.polygon.cull_face);
-        ds.front = st_.polygon.front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-        ds.depth_test = z.depth_test;
-        ds.depth_write = z.depth_write;
-        ds.depth_op = vk_compare_op(z.depth_func);
-        ds.stencil_test = z.stencil_test;
-        const uint32_t ops[2][4] = {{static_cast<uint32_t>(vk_stencil_op(z.front_fail)), static_cast<uint32_t>(vk_stencil_op(z.front_zpass)),
-                                     static_cast<uint32_t>(vk_stencil_op(z.front_zfail)), static_cast<uint32_t>(vk_compare_op(z.front_func))},
-                                    {static_cast<uint32_t>(vk_stencil_op(z.back_fail)), static_cast<uint32_t>(vk_stencil_op(z.back_zpass)),
-                                     static_cast<uint32_t>(vk_stencil_op(z.back_zfail)), static_cast<uint32_t>(vk_compare_op(z.back_func))}};
-        memcpy(ds.stencil_ops, ops, sizeof ops);
-        if (all || ds.cull != bound_dynamic_.cull) vkCmdSetCullModeEXT(cmd_, ds.cull);
-        if (all || ds.front != bound_dynamic_.front) vkCmdSetFrontFaceEXT(cmd_, static_cast<VkFrontFace>(ds.front));
-        if (all || ds.depth_test != bound_dynamic_.depth_test) vkCmdSetDepthTestEnableEXT(cmd_, ds.depth_test);
-        if (all || ds.depth_write != bound_dynamic_.depth_write) vkCmdSetDepthWriteEnableEXT(cmd_, ds.depth_write);
-        if (all || ds.depth_op != bound_dynamic_.depth_op) vkCmdSetDepthCompareOpEXT(cmd_, static_cast<VkCompareOp>(ds.depth_op));
-        if (all || ds.stencil_test != bound_dynamic_.stencil_test) vkCmdSetStencilTestEnableEXT(cmd_, ds.stencil_test);
-        for (int f = 0; f < 2; f++)
-            if (all || memcmp(ds.stencil_ops[f], bound_dynamic_.stencil_ops[f], sizeof ds.stencil_ops[f]))
-                vkCmdSetStencilOpEXT(cmd_, kFace[f], static_cast<VkStencilOp>(ds.stencil_ops[f][0]),
-                                     static_cast<VkStencilOp>(ds.stencil_ops[f][1]), static_cast<VkStencilOp>(ds.stencil_ops[f][2]),
-                                     static_cast<VkCompareOp>(ds.stencil_ops[f][3]));
-    }
-    if (context.vertex_input_dynamic_state) {
+    if (all || dynamic_dirty_) emit_dynamic_state(context, all);
+    if (context.vertex_input_dynamic_state && (all || vertex_layout_.pending_bind)) {
         // The vertex layout, as make_graphics_pipeline would bake it: each generic the vertex shader reads at its
         // location, a binding of its own (its own buffer: see the vertices below), offset 0
         VkVertexInputBindingDescription2EXT binds[16];
@@ -8983,8 +9309,8 @@ void Executor::draw(const cmd::Draw& in) {
             vkCmdSetVertexInputEXT(cmd_, n, binds, n, attrs);
             bound_vertex_input_ = print;
         }
+        vertex_layout_.pending_bind = false;
     }
-    bound_dynamic_ = ds;
     dynamic_valid_ = true;
 
     prof_mark(3, prof_t);
@@ -9387,7 +9713,7 @@ void Executor::note_gpu_write_vs_mirrors(uint64_t address, uint64_t size, const 
 // alinear: se copia como siempre). Puede cerrar el render pass para subir páginas.
 void Executor::hunt_mirror(const char* action, uint64_t base, const Mirror& m, uint64_t requested,
                            uint64_t requested_size) const {
-    if (!hunt_.start_ns || m.size < (16ull << 20)) return;
+    if (!hunt_.detailed() || m.size < (16ull << 20)) return;
     NVN_LOG("hunt mirror frame=%llu action=%s base=%#llx bytes=%llu last_used_frame=%llu "
             "request=%#llx request_bytes=%llu resident_bytes=%llu\n",
             (unsigned long long)frame_, action, (unsigned long long)base, (unsigned long long)m.size,
@@ -9698,7 +10024,7 @@ bool Executor::materialize_index_parameters(cmd::Draw& draw, size_t bytes, std::
     bool ok = true;
     if (needs_wait) {
         std::optional<LoadTimer> diagnostic;
-        if (hunt_.start_ns) {
+        if (hunt_.detailed()) {
             uint64_t base = 0, size = 0;
             if (!pool_range(draw.index_address, &base, &size)) ++hunt_.wait_no_pool;
             else if (size - (draw.index_address - base) > kIndexWindow) ++hunt_.wait_large_pool;
@@ -9862,7 +10188,7 @@ void Executor::reap_mirrors() {
         }
 }
 
-Staging::Alloc Executor::alloc_read_snapshot(uint64_t address, uint64_t size) {
+Staging::Alloc Executor::alloc_read_snapshot(uint64_t address, uint64_t size, VkDeviceSize alignment) {
     if (size > kStagingChunk) {
         uint64_t base = 0, bytes = 0;
         if (!pool_range(address, &base, &bytes) || size > bytes - (address - base)) {
@@ -9871,11 +10197,11 @@ Staging::Alloc Executor::alloc_read_snapshot(uint64_t address, uint64_t size) {
             return {};
         }
     }
-    return staging_->alloc_contiguous(size, 16);
+    return staging_->alloc_contiguous(size, alignment);
 }
 
 bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset,
-                               const uint8_t** host, const BufferRange* index_window, bool reuse_snapshot) {
+                               const uint8_t** host, const BufferRange* index_window, bool reuse_snapshot, VkDeviceSize storage_alignment) {
     *buffer = VK_NULL_HANDLE;
     if (!size || overlays_.empty()) return true;
     if (size <= 65536 && !overlay_maybe_in(address, size)) return true;
@@ -9898,7 +10224,7 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
     }
     if (parts.empty()) return true;
     std::optional<LoadTimer> diagnostic;
-    if (hunt_.start_ns) diagnostic.emplace(*this, kLdMixedSnapshot, size);
+    if (hunt_.detailed()) diagnostic.emplace(*this, kLdMixedSnapshot, size);
     if (index_window && size >= kMirrorMin) {
         // Keep the guest mirror pristine. Fill the scratch from disjoint sources so a later
         // draw can use different overlays over the same guest bytes, in command order.
@@ -9935,30 +10261,45 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
             barrier();
             *buffer = mixed_indices_.buffer;
             *offset = mixed_indices_.offset;
-            if (hunt_.start_ns) ++hunt_.merged_indices;
+            if (hunt_.detailed()) ++hunt_.merged_indices;
             return true;
         }
         if (!cpu_publication_ok_) return false;
     }
+    // Only the gaps in an immutable GPU snapshot came from guest memory.
+    auto guest_gaps = [&](auto visit) {
+        uint64_t at = address;
+        for (auto [o, start] : parts) {
+            if (at < start && !visit(at, start)) return false;
+            at = std::min(address + size, start + o->size);
+        }
+        return at == address + size || visit(at, address + size);
+    };
+    const auto alignment = std::max<VkDeviceSize>(16, storage_alignment);
+    const bool small_storage = storage_alignment && size < kMirrorPage;
     MixedRead* cached = nullptr;
-    if (reuse_snapshot && !host && size >= kMirrorPage && size <= kStagingChunk &&
-        nnsdk::watch::watchable(address, size)) {
+    if (reuse_snapshot && !host && size <= kStagingChunk &&
+        (small_storage || (size >= kMirrorPage && nnsdk::watch::watchable(address, size)))) {
         cached = &mixed_reads_[{address, size}];
         std::vector<std::pair<size_t, size_t>> changed;
         std::lock_guard guest_lock(wb_mutex_);
-        nnsdk::watch::collect(address, size, cached->pages, &changed);
-        if (cached->allocation.data && changed.empty() && cached->overlays.size() == parts.size() &&
+        if (!small_storage) nnsdk::watch::collect(address, size, cached->pages, &changed);
+        if (cached->allocation.data && cached->allocation.offset % alignment == 0 &&
+            changed.empty() && cached->overlays.size() == parts.size() &&
             std::equal(parts.begin(), parts.end(), cached->overlays.begin(),
-                       [](const auto& part, uint64_t revision) { return part.first->revision == revision; })) {
+                       [](const auto& part, uint64_t revision) { return part.first->revision == revision; }) &&
+            (!small_storage || guest_gaps([&](uint64_t from, uint64_t to) {
+                return !memcmp(cached->allocation.data + (from - address), reinterpret_cast<const void*>(from), to - from);
+            }))) {
             *buffer = cached->allocation.buffer;
             *offset = cached->allocation.offset;
-            if (hunt_.start_ns) { ++hunt_.mixed_hits; hunt_.mixed_saved_bytes += size; }
+            if (hunt_.detailed()) { ++hunt_.mixed_hits; hunt_.mixed_saved_bytes += size; }
             return true;
         }
         // collect advanced the page versions. A failed allocation must not validate the old slice on retry.
         cached->allocation = {};
     }
-    Staging::Alloc al = alloc_read_snapshot(address, size);
+    Staging::Alloc al = alloc_read_snapshot(address, size, alignment);
     if (!al.data) return false;
     uint64_t guest_bytes = 0;
     auto copy_guest = [&](uint64_t from, uint64_t to) {
@@ -9968,16 +10309,10 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
     };
     {
         std::lock_guard guest_lock(wb_mutex_);
-        uint64_t at = address;
         // A host reader may inspect the pre-transfer contents. Vertex and index fetches
         // only see the final GPU snapshot, so initialize just the gaps between overlays.
-        if (!host) {
-            for (auto [o, start] : parts) {
-                copy_guest(at, std::max(address, start));
-                at = std::max(at, std::min(address + size, start + o->size));
-            }
-        }
-        copy_guest(at, address + size);
+        if (host) copy_guest(address, address + size);
+        else guest_gaps([&](uint64_t from, uint64_t to) { copy_guest(from, to); return true; });
     }
     split_why_ = "unión de rangos de lectura";
     barrier();
@@ -9996,7 +10331,7 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
         for (auto [o, start] : parts) cached->overlays.push_back(o->revision);
         cached->allocation = al;
     }
-    if (hunt_.start_ns) { ++hunt_.mixed_builds; hunt_.mixed_guest_bytes += guest_bytes; }
+    if (hunt_.detailed()) { ++hunt_.mixed_builds; hunt_.mixed_guest_bytes += guest_bytes; }
     return true;
 }
 
@@ -10340,17 +10675,34 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
 }
 
 // Ver la declaración. Mismos rangos y tamaños que los descriptores del draw (draw(), "3. Descriptores").
-void Executor::prepare_draw_overlays() {
-    if (!keep_gpu_overlays_ || overlays_.empty()) return;
+BufferRange Executor::graphics_storage(int stage, const Resource& r) const {
+    const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * stage;
+    if (r.kind != Resource::StorageBuffer || r.cbuf_index != 0 || r.cbuf_offset < base ||
+        r.cbuf_offset >= base + 16 * kMaxStorage) return {};
+    return st_.bindings[stage].storage[(r.cbuf_offset - base) / 16];
+}
+
+bool Executor::prepare_draw_overlays(const DrawStorageResources& storage, bool writes_storage, VkDeviceSize storage_alignment) {
+    draw_snapshot_slots_.fill(0);
+    if (!keep_gpu_overlays_ || overlays_.empty()) return true;
+    auto overlaps_writer = [&](BufferRange read) {
+        for (uint32_t stages = storage.stages; stages;) {
+            const int s = take_location(stages);
+            for (const Resource& r : storage.ranges[s]) {
+                if (!r.is_written) continue;
+                const BufferRange write = graphics_storage(s, r);
+                if (write.address && write.size && (read.address >= write.address ?
+                    read.address - write.address < write.size : write.address - read.address < read.size)) return true;
+            }
+        }
+        return false;
+    };
     VkDeviceSize off = 0;
-    for (int s = 0; s < kStages; s++) {
-        if (!st_.stages[s]) continue;
+    for (uint32_t stages = storage.stages; stages;) {
+        const int s = take_location(stages);
         const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
-        for (const Resource& r : st_.stages[s]->shader.resources) {
-            if (r.kind != Resource::StorageBuffer || r.cbuf_index != 0 || r.cbuf_offset < base ||
-                r.cbuf_offset >= base + 16 * kMaxStorage)
-                continue;
-            const BufferRange& range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+        for (const Resource& r : storage.ranges[s]) {
+            const BufferRange range = graphics_storage(s, r);
             if (!range.address || !range.size) continue;
             const uint64_t size = std::min<uint64_t>(range.size, kStagingChunk);
             if (r.is_written) {
@@ -10366,11 +10718,26 @@ void Executor::prepare_draw_overlays() {
                 }
                 // Marcado ya: otro SSBO escrito del mismo draw que lo contenga lo conserva al unirse.
                 if (make_overlay(range.address, size, &off)) note_overlay_written(range.address, kWrittenByGraphics);
-            } else if (!find_overlay(range.address, size, &off)) {
-                merge_overlays(range.address, size, &off, true);
+            } else if (merge_reads_ && size <= kMergeReadMax) {
+                if (find_overlay(range.address, size, &off) || !overlay_maybe_in(range.address, size)) continue;
+                const auto part = first_overlay_touching(range.address);
+                if (part == overlays_.end() || part->first >= range.address + size) continue;
+                // Bindings which communicate during this draw must still share their writable backing.
+                if (writes_storage && overlaps_writer(range)) {
+                    merge_overlays(range.address, size, &off, true);
+                    continue;
+                }
+                const uint32_t slot = (r.cbuf_offset - base) / 16;
+                if (draw_snapshot_slots_[s] & (1u << slot)) continue;
+                auto& snap = draw_snapshots_[s][slot];
+                snap.range = size;
+                if (!gather_overlays(range.address, size, &snap.buffer, &snap.offset, nullptr, nullptr, true,
+                                     std::max<VkDeviceSize>(16, storage_alignment))) return false;
+                if (snap.buffer) draw_snapshot_slots_[s] |= 1u << slot;
             }
         }
     }
+    return true;
 }
 
 // Splitting a writable binding is safe when the dispatch has no descriptor that crosses either edge.
@@ -10419,9 +10786,15 @@ uint32_t Executor::prepare_dispatch_overlays() {
             // The guest can reuse the neighbouring bytes independently. Give this write its own
             // CPU-change check before dispatch, while a split can still copy the old GPU contents.
             const Overlay* o = find_overlay(range.address, size, &off);
-            if (o && o->size > size && o->writers && split_overlays_ && !write_back_on_ && !o->cpu_reads &&
-                !compute_binding_crosses(sb, *st_.compute, {range.address, size}))
-                o = merge_overlays(range.address, size, &off, false);
+            if (o && o->size > size && o->writers && split_overlays_ && !write_back_on_ && !o->cpu_reads) {
+                const bool watch = hunt_.probe && index == 0 && size % 160 == 0;
+                if (compute_binding_crosses(sb, *st_.compute, {range.address, size})) {
+                    if (watch) ++hunt_.shared;
+                } else {
+                    o = merge_overlays(range.address, size, &off, false);
+                    if (watch && o) ++hunt_.split;
+                }
+            }
             if (o || make_overlay(range.address, size, &off)) note_overlay_written(range.address, kWrittenByCompute);
         } else if (!find_overlay(range.address, std::min<uint64_t>(range.size, vk()->props.limits.maxStorageBufferRange), &off)) {
             const auto part = first_overlay_touching(range.address);
@@ -12039,6 +12412,10 @@ std::string recent_pipelines_path() {
 
 void Executor::save_recent_pipelines() {
     if (pipelines_.size() == recent_written_ || recent_writing_.load(std::memory_order_relaxed)) return;
+    {
+        std::lock_guard lock(records_mutex_);
+        if (warm_started_ && !records_loaded_) return;  // retain old priorities until their keys are resolved
+    }
     std::vector<uint64_t> hashes;
     hashes.reserve(pipelines_.size());
     for (const auto& [h, p] : pipelines_)
@@ -12083,14 +12460,12 @@ std::vector<uint64_t> Executor::load_recent_pipelines() {
         }
         fclose(f);
     }
-    std::lock_guard lock(records_mutex_);
-    recent_prev_ = hashes;
     return hashes;
 }
 
 // Lee los registros válidos (cabecera de este formato y de este traductor; se para en el primero roto) y deja el fichero
 // listo para añadir (records_file::load).
-std::vector<PipelineRecord> Executor::load_pipeline_records() {
+std::vector<PipelineRecord> Executor::load_pipeline_records(std::vector<uint64_t>& recent) {
     const std::string path = pipeline_records_path();
     uint8_t header[kRecordsHeader] = {};
     memcpy(header, kRecordsMagic, 8);
@@ -12107,15 +12482,32 @@ std::vector<PipelineRecord> Executor::load_pipeline_records() {
         });
     std::vector<PipelineRecord> records;
     std::unordered_set<uint64_t> known;
+    std::unordered_map<uint64_t, uint64_t> recent_keys;
+    for (uint64_t h : recent) recent_keys.emplace(h, h);
     for (size_t k = 0; k + sizeof(PipelineRecord) <= file.records.size(); k += sizeof(PipelineRecord)) {
         PipelineRecord r;
         memcpy(&r, file.records.data() + k, sizeof r);
-        if (known.insert(hash_bytes(&r.key, sizeof r.key)).second) records.push_back(r);
+        const uint64_t original = hash_bytes(&r.key, sizeof r.key);
+        uint64_t h = original;
+        if (r.kind == 0) {
+            normalize_stored_blend(r.key);
+            h = hash_bytes(&r.key, sizeof r.key);
+            if (auto it = recent_keys.find(original); it != recent_keys.end()) it->second = h;
+        }
+        if (known.insert(h).second) records.push_back(r);
     }
+    std::unordered_set<uint64_t> seen;
+    size_t kept = 0;
+    for (uint64_t old : recent) {
+        const uint64_t h = recent_keys.at(old);
+        if (seen.insert(h).second) recent[kept++] = h;
+    }
+    recent.resize(kept);
     NVN_LOG("precalentado: %zu pipelines apuntadas en %s (%zu KB%s%s)\n", records.size(), path.c_str(),
             file.file_bytes >> 10, file.reset && file.file_bytes ? ", de otro traductor o formato: vaciado" : "",
             file.cut ? ", final roto cortado" : "");
     std::lock_guard lock(records_mutex_);
+    recent_prev_ = recent;
     records_known_ = std::move(known);
     records_loaded_ = file.ready;
     return records;
@@ -12125,11 +12517,12 @@ void Executor::warm_up() {
     pthread_setname_np(pthread_self(), "Precalentado");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);  // este hilo, por debajo de los del juego
     const auto start = std::chrono::steady_clock::now();
-    std::vector<PipelineRecord> records = load_pipeline_records();
+    std::vector<uint64_t> recent = load_recent_pipelines();
+    std::vector<PipelineRecord> records = load_pipeline_records(recent);
     std::vector<uint8_t> initial = driver_cache_.take_warm_data();
     // The last session's first (pipelines_recent.bin), each group in its usual order. Only the first kWarmMax get made,
     // and in first-seen order that's the title screen and the village: loading a save mid-game found its area cold.
-    if (const std::vector<uint64_t> recent = load_recent_pipelines(); !recent.empty()) {
+    if (!recent.empty()) {
         const std::unordered_set<uint64_t> set(recent.begin(), recent.end());
         const auto mid = std::stable_partition(records.begin(), records.end(), [&](const PipelineRecord& r) {
             return set.count(hash_bytes(&r.key, sizeof r.key)) != 0;
@@ -12234,7 +12627,10 @@ void Executor::warm_up() {
             missing++;
             continue;
         }
-        if (rec.kind == 0) apply_fragment_exports(rec.key, shaders[static_cast<int>(Stage::Fragment)]);
+        if (rec.kind == 0) {
+            apply_fragment_exports(rec.key, shaders[static_cast<int>(Stage::Fragment)]);
+            normalize_stored_blend(rec.key);
+        }
         const uint64_t h = hash_bytes(&rec.key, sizeof rec.key);
         const VkPipelineLayout layout = layout_for(shaders, rec.key.stages).pipeline;
         VkRenderPass rp = VK_NULL_HANDLE;
@@ -13232,6 +13628,7 @@ std::string describe_memory(const void* p, size_t size) {
 
 DropStats g_drop_stats;
 void prefetch_compute_pipeline(const ProgramStage& stage) { g_executor.prefetch_compute(stage); }
+void invalidate_draw_resources() { g_executor.invalidate_draw_resources(); }
 
 bool game_gpu_frame(uint64_t& serial, int64_t& ns) {
     const uint64_t now = g_game_gpu_serial.load(std::memory_order_acquire);
@@ -13443,6 +13840,55 @@ void execute(const std::vector<const CommandList*>& lists) { g_submit_queue.subm
 void queue_present(Window& w, int index) { g_submit_queue.present(w, index); }
 void release_command_list(CommandList* list) { g_submit_queue.release(list); }
 
+void Executor::log_hunt_probe() const {
+    const auto& h = hunt_;
+    const auto& m = h.memo;
+    const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto& c = h.stages;
+    const uint64_t frames = frame_ - h.first_frame + 1;
+    const double ms = 1e-6 / frames;
+    NVN_LOG("hunt cpu frame=%llu wall_ms=%lld frames=%llu submits=%llu setup_ms=%.3f commands_ms=%.3f "
+            "finish_ms=%.3f thermal_headroom=%.2f\n",
+            (unsigned long long)frame_, (long long)wall_ms, (unsigned long long)frames, (unsigned long long)c.submits,
+            c.setup * ms, c.commands * ms, c.finish * ms, thermal_headroom());
+    NVN_LOG("hunt cpu sampled frame=%llu draw_calls=%llu draw_samples=%llu dispatch_calls=%llu dispatch_samples=%llu "
+            "draw_clock_ns=%.0f interrupted_draws=%llu interrupted_draw_cpu_ms=%.3f "
+            "draw_setup_ms=%.3f textures_ms=%.3f overlays_ms=%.3f geometry_ms=%.3f bindless_ms=%.3f "
+            "pass_pipeline_ms=%.3f buffers_ms=%.3f sets_ms=%.3f state_draw_ms=%.3f texture_check_ms=%.3f "
+            "vertex_hash_ms=%.3f dispatch_ms=%.3f\n",
+            (unsigned long long)frame_, (unsigned long long)c.draws.calls, (unsigned long long)c.draws.samples,
+            (unsigned long long)c.dispatches.calls, (unsigned long long)c.dispatches.samples, c.read_cost(),
+            (unsigned long long)c.interrupted, c.interrupted_ns * c.draw_scale(frames),
+            c.draw_ms(HuntCpu::DrawSetup, frames), c.draw_ms(HuntCpu::Textures, frames), c.draw_ms(HuntCpu::Overlays, frames),
+            c.draw_ms(HuntCpu::Geometry, frames), c.draw_ms(HuntCpu::Bindless, frames), c.draw_ms(HuntCpu::Pipeline, frames),
+            c.draw_ms(HuntCpu::Buffers, frames), c.draw_ms(HuntCpu::Sets, frames), c.draw_ms(HuntCpu::Emit, frames),
+            c.draw_ms(HuntCpu::TextureCheck, frames), c.draw_ms(HuntCpu::VertexHash, frames), c.dispatch_ms(frames));
+    NVN_LOG("hunt memo frame=%llu wall_ms=%lld every=%llu calls=%u hit=%u miss_key=%u epoch=%u texture_event=%u mapping=%u "
+            "blocked_trace=%u loading=%u clear=%u first_clear_tex=%llu texel_write=%u write_peak=%u "
+            "drained=%llu last_drained_tex=%llu disabled=%u uncacheable=%u "
+            "missing_views=%u first_shader=%016llx handle=%08x\n",
+            (unsigned long long)frame_, (long long)wall_ms, (unsigned long long)kProfileEvery, m.calls,
+            m.hit, m.key, m.epoch, m.events, m.mapping, m.trace, m.loading, m.clears, (unsigned long long)m.first_clear,
+            m.writes, m.pending_max, (unsigned long long)m.drained, (unsigned long long)m.last_drained_texture, m.disabled, m.transient,
+            m.missing_views, (unsigned long long)m.missing_shader, m.missing_word);
+    NVN_LOG("hunt fx frame=%llu vs_ssbo0_160=%u guest=%u dummy=%u default_sampler=%u compute_split=%u "
+            "compute_crossing=%u discarded_ranges=%u skipped_shader=%u bindless=%u pass=%u pipeline=%u set=%u gpu_data=%u indices=%u\n",
+            (unsigned long long)frame_, h.particles, h.particle_guest, h.dummy_particles, h.default_samplers,
+            h.split, h.shared, h.lost, h.shader_failures, h.skipped[5], h.skipped[6], h.skipped[7], h.skipped[8],
+            h.skipped[10], h.skipped[11]);
+    for (const auto& b : h.particle_sample) {
+        if (!b.source) continue;
+        NVN_LOG("hunt fx binding frame=%llu vs=%016llx fs=%016llx ssbo=%#llx+%llu source=%s "
+                "producer=%016llx@%llu fs_binding=%d tex_serial=%llu version=%llu size=%dx%d mip=%d layer=%d sampler=%#llx dummy=%d\n",
+                (unsigned long long)b.frame, (unsigned long long)b.vs, (unsigned long long)b.fs,
+                (unsigned long long)b.address, (unsigned long long)b.bytes, b.source,
+                (unsigned long long)b.producer, (unsigned long long)b.producer_frame, b.binding,
+                (unsigned long long)b.texture, (unsigned long long)b.version, b.width, b.height, b.mip, b.layer,
+                (unsigned long long)b.sampler, b.dummy);
+    }
+}
+
 void Executor::hunt_frame(const HuntPresentTimes* times) {
     if (!times) {
         if (hunt_.start_ns) hunt_ = {};
@@ -13451,7 +13897,7 @@ void Executor::hunt_frame(const HuntPresentTimes* times) {
     using namespace std::chrono;
     const uint64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
     auto& h = hunt_;
-    if (h.start_ns) {
+    if (h.start_ns && h.probe == times->probe) {
         const uint64_t gap = now - h.last_ns;
         h.last_ns = now;
         h.over20 += gap > 20'000'000;
@@ -13468,7 +13914,7 @@ void Executor::hunt_frame(const HuntPresentTimes* times) {
         h.present.pacing_sleep_ns += times->pacing_sleep_ns;
         h.present.show_or_post_ns += times->show_or_post_ns;
         const uint64_t elapsed = now - h.start_ns;
-        if (elapsed < 1'000'000'000) return;
+        if (elapsed < (h.probe ? 5'000'000'000ULL : 1'000'000'000ULL)) return;
         const uint64_t frames = frame_ - h.first_frame + 1;
         const double ms_per_frame = 1e-6 / frames;
         NVN_LOG("hunt pace t_ms=%llu frames=%llu..%llu span_ms=%.0f fps=%.1f over20=%llu over33=%llu "
@@ -13481,24 +13927,28 @@ void Executor::hunt_frame(const HuntPresentTimes* times) {
                 (unsigned long long)h.gpu_samples, h.present.previous_present_ns * ms_per_frame,
                 h.present.pacing_sleep_ns * ms_per_frame, h.present.show_or_post_ns * ms_per_frame,
                 double(draws_ - h.first_draw) / frames, double(dispatches_ - h.first_dispatch) / frames);
-        if (h.merged_indices || h.wait_no_pool || h.wait_large_pool || h.wait_bounded)
+        if (h.probe) log_hunt_probe();
+        if (!h.probe && (h.merged_indices || h.wait_no_pool || h.wait_large_pool || h.wait_bounded))
             NVN_LOG("hunt indices end_frame=%llu gpu_merged=%llu wait_no_pool=%llu wait_large_pool=%llu wait_bounded=%llu\n",
                     (unsigned long long)frame_, (unsigned long long)h.merged_indices, (unsigned long long)h.wait_no_pool,
                     (unsigned long long)h.wait_large_pool, (unsigned long long)h.wait_bounded);
-        if (h.mixed_hits || h.mixed_builds)
+        if (!h.probe && (h.mixed_hits || h.mixed_builds))
             NVN_LOG("hunt mixed end_frame=%llu reused=%llu built=%llu reused_bytes=%llu guest_copy_bytes=%llu\n",
                     (unsigned long long)frame_, (unsigned long long)h.mixed_hits, (unsigned long long)h.mixed_builds,
                     (unsigned long long)h.mixed_saved_bytes, (unsigned long long)h.mixed_guest_bytes);
-        NVN_LOG("hunt costs end_frame=%llu total_exec_ms=%.2f %s\n", (unsigned long long)frame_,
-                h.run / 1e6, load_summary(h.costs, h.run).c_str());
-        if (h.worst_submit >= 16'666'667)
+        if (!h.probe) NVN_LOG("hunt costs end_frame=%llu total_exec_ms=%.2f %s\n", (unsigned long long)frame_,
+                              h.run / 1e6, load_summary(h.costs, h.run).c_str());
+        if (!h.probe && h.worst_submit >= 16'666'667)
             NVN_LOG("hunt slow submit frame=%llu ms=%.2f %s\n", (unsigned long long)h.submit_frame,
                     h.worst_submit / 1e6, load_summary(h.worst_costs, h.worst_submit).c_str());
         fflush(stdout);
     }
     h = {};
+    h.probe = times->probe;
     h.start_ns = h.last_ns = now;
     h.first_frame = frame_ + 1;
+    h.stages.draws.random = uint32_t(h.first_frame);
+    h.stages.dispatches.random = ~uint32_t(h.first_frame);
     h.first_draw = draws_;
     h.first_dispatch = dispatches_;
     h.gpu_serial = g_game_gpu_serial.load(std::memory_order_acquire);

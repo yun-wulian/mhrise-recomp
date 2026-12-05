@@ -1,4 +1,8 @@
 // auditrun fixture. The same shader and render target are reused as the NVN vertex format changes.
+// VERTEX_STATE uses vertex_fetch_loc3.vert.spv (vertex_fetch.vert with -DFETCH_LOCATION=3).
+// VERTEX_OVERLAY also uses particle_storage.vert.spv and its -DWRITE_ALIAS variant, particle_alias.vert.spv.
+// VERTEX_UNIFORMS=1 uses texture_views.vert.spv, vertex_overlay.comp.spv, uniform_snapshots.frag.spv and its
+// -DSHORT_PREFIX variant uniform_prefix.frag.spv. Use VERTEX_UNIFORMS=shared with the no_split_tables switch.
 #include "nnsdk/nvn/commands.h"
 #include <array>
 #include <bit>
@@ -20,7 +24,8 @@ void nvnTextureWriteTexels(const void*, const TextureViewDesc*, const CopyRegion
 }
 namespace {
 using Words = std::array<uint32_t, 4>;
-bool add_stage(Program& p, bool vertex, const char* file, bool sampled = false, bool depth_only = false) {
+bool add_stage(Program& p, bool vertex, const char* file, bool sampled = false, bool depth_only = false,
+               unsigned input_location = 4) {
     std::ifstream f(file, std::ios::binary | std::ios::ate);
     const auto size = f.tellg();
     if (size <= 0 || size % 4) return false;
@@ -28,7 +33,7 @@ bool add_stage(Program& p, bool vertex, const char* file, bool sampled = false, 
     s.shader.spirv.resize(size / 4);
     if (!f.seekg(0).read(reinterpret_cast<char*>(s.shader.spirv.data()), size)) return false;
     s.shader.stage = vertex ? nvnshader::Stage::Vertex : nvnshader::Stage::Fragment;
-    s.shader.input_generics = vertex ? 16 : 1;
+    s.shader.input_generics = vertex ? 1u << input_location : 1;
     s.shader.output_generics = vertex ? 1 : 0;
     s.shader.color_outputs = vertex || depth_only ? 0 : 1;
     if (sampled) {
@@ -305,6 +310,197 @@ bool flushed_remap(Program& reader) {
     return errors == 0;
 }
 
+bool uniform_snapshots(const cmd::SetRenderTargets& target, void* texture, bool split) {
+    using R = nvnshader::Resource;
+    alignas(256) Words constants{}, guest{};
+    alignas(256) uint32_t driver_storage[16]{};
+    Program programs[2], writer;
+    for (int short_prefix = 0; short_prefix < 2; ++short_prefix) {
+        auto& p = programs[short_prefix];
+        if (!add_stage(p, true, "texture_views.vert.spv") ||
+            !add_stage(p, false, short_prefix ? "uniform_prefix.frag.spv" : "uniform_snapshots.frag.spv")) return false;
+        auto& vs = p.stages[0];
+        vs.shader.input_generics = vs.shader.output_generics = 0;
+        vs.spirv_id = spirv_identity(vs.shader);
+        auto& fs = p.stages[1];
+        fs.shader.input_generics = 0;
+        fs.constants = uintptr_t(&constants);
+        fs.constants_size = sizeof(constants);
+        const uint32_t sizes[] = {288, 16, short_prefix ? 416u : 1792u, 16};
+        for (uint32_t bank = 0; bank < std::size(sizes); ++bank) {
+            fs.shader.resources.push_back({R::UniformBuffer, bank, bank, 0, 0});
+            fs.shader.constant_buffer_used[bank] = sizes[bank];
+        }
+        fs.spirv_id = spirv_identity(fs.shader);
+    }
+    R output{R::StorageBuffer, 0, 0, 0x310, 0};
+    output.is_written = true;
+    if (!add_compute(writer, "vertex_overlay.comp.spv", {output})) return false;
+
+    uint32_t c1 = 101, c3 = 102, tex = 23, sampler = 31, low = 7, low_sampler = 11;
+    uint32_t storage_size = 32;
+    const uint32_t updated_constant = 201, updated_guest = 301;
+    const BufferRange uniform{uintptr_t(&guest), sizeof(guest)};
+    CommandList list;
+    auto& commands = list.commands;
+    commands = {target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::ClearColor{0, {}, 15},
+                PolygonState{0, 1, 2, 0}, ColorState{0, 0, 8, 0}, ChannelMaskState{15},
+                cmd::BindUniformBuffers{1, 0, {&uniform, 1, [&](size_t n) { return list.spill(n); }}},
+                cmd::ClearBuffer{uintptr_t(&constants), sizeof(constants), c1},
+                cmd::ClearBuffer{uintptr_t(&guest), sizeof(guest), c3}};
+    std::array<Words, 128> expected{};
+    for (int i = 0; i < 8; ++i) {
+        switch (i) {
+        case 1: sampler = 47; break;
+        case 2: tex = 29; break;
+        case 3: low = 13; low_sampler = 19; break;
+        case 4:
+            storage_size = sizeof(driver_storage);
+            c1 = updated_constant;
+            commands.emplace_back(cmd::UpdateBuffer{uintptr_t(&constants), 4, &updated_constant});
+            break;
+        case 5:
+            c3 = updated_guest;
+            commands.emplace_back(cmd::UpdateBuffer{uintptr_t(&guest), 4, &updated_guest});
+            break;
+        case 6:
+            c3 = 401;
+            commands.emplace_back(cmd::ClearBuffer{uintptr_t(&guest), sizeof(guest), c3});
+            break;
+        case 7:
+            commands.emplace_back(cmd::BindProgram{&writer, 32});
+            commands.emplace_back(cmd::BindStorageBuffer{5, 0, uniform});
+            commands.emplace_back(cmd::Dispatch{1, 1, 1});
+            commands.emplace_back(cmd::Barrier{~0});
+            c3 ^= 0x13579bdfu; // vertex_overlay.comp takes ownership of the previously copied UBO
+            break;
+        }
+        const bool short_prefix = i == 2 || i == 3 || i == 6;
+        const int x = 4 * (i % 4), y = 4 * (i / 4);
+        commands.emplace_back(cmd::BindStorageBuffer{0, 0, {uintptr_t(driver_storage), storage_size}});
+        commands.emplace_back(cmd::BindTexture{1, 0, tex, false});
+        commands.emplace_back(cmd::BindSampler{1, 0, sampler});
+        commands.emplace_back(cmd::BindTexture{1, 0, uint64_t(low) | (uint64_t(low_sampler) << 32), true});
+        commands.emplace_back(cmd::BindProgram{&programs[short_prefix], 3});
+        commands.emplace_back(cmd::Scissor{0, x, y, 4, 4});
+        commands.emplace_back(cmd::Draw{4, -1, 3, 0, 0, 0, 0, 1});
+        const uint32_t high = split ? tex : low;
+        const uint32_t handles[] = {split ? low | (low_sampler << 20) : 0u, high, short_prefix ? high : sampler, 0};
+        for (int row = y; row < y + 4; ++row)
+            for (int k = 0; k < 4; ++k) expected[row * 16 + x + k] = {storage_size, c1, handles[k], c3};
+    }
+    commands.emplace_back(cmd::SetRenderTargets{});
+    execute({&list});
+    wait_idle();
+    std::array<Words, 128> pixels{};
+    const CopyRegion region{0, 0, 0, 16, 8, 1};
+    nvnTextureReadTexels(texture, nullptr, &region, pixels.data());
+    unsigned bad = 0;
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        if (pixels[i] == expected[i]) continue;
+        if (!bad) {
+            const auto& e = expected[i];
+            const auto& p = pixels[i];
+            printf("uniform pixel (%zu,%zu): expected %u/%u/%u/%u, read %u/%u/%u/%u\n",
+                   i % 16, i / 16, e[0], e[1], e[2], e[3], p[0], p[1], p[2], p[3]);
+        }
+        ++bad;
+    }
+    printf("uniform snapshots (split=%d): %u/128 pixels incorrect\n", split, bad);
+    return bad == 0;
+}
+
+bool particle_storage_windows(Program& writer, const cmd::SetRenderTargets& target, void* texture) {
+    auto program = [](Program& p, const char* vertex, bool writable) {
+        if (!add_stage(p, true, vertex) || !add_stage(p, false, "vertex_fetch.frag.spv")) return false;
+        auto& vs = p.stages.front();
+        vs.shader.input_generics = 0;
+        vs.shader.resources.push_back({nvnshader::Resource::StorageBuffer, 0, 0, 0x110, 0});
+        if (writable) {
+            vs.shader.resources.push_back({nvnshader::Resource::StorageBuffer, 1, 0, 0x120, 0});
+            vs.shader.resources.back().is_written = true;
+        }
+        vs.spirv_id = spirv_identity(vs.shader);
+        return true;
+    };
+    Program paint, alias;
+    if (!program(paint, "particle_storage.vert.spv", false) || !program(alias, "particle_alias.vert.spv", true)) return false;
+
+    // Frame 121827: a 5120-byte binding contains a 1120-byte particle slice and a separate update near the end.
+    constexpr size_t slice = 0xd00, update = 0x1200;
+    alignas(256) static std::array<Words, 352> ring{};
+    const uint64_t base = reinterpret_cast<uintptr_t>(ring.data());
+    constexpr uint32_t gpu = 0x13579bdfu, upload = 0xabcdef12u, command = 0x1234fedcu;
+    CommandList init;
+    init.commands = {cmd::BindProgram{&writer, 32}, cmd::BindStorageBuffer{5, 0, {base + slice, 1120}},
+                     cmd::Dispatch{1120 / 4, 1, 1}, cmd::Barrier{~0}};
+    auto draw = [&](CommandList& list, BufferRange storage, int record, int x) {
+        list.commands.emplace_back(cmd::BindStorageBuffer{0, 0, storage});
+        list.commands.emplace_back(cmd::Scissor{0, x, 0, 4, 8});
+        list.commands.emplace_back(cmd::Draw{4, -1, 3, 0, 0, 0, record, 1});
+    };
+    CommandList before;
+    before.commands = {target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::ClearColor{0, {}, 15},
+                       PolygonState{0, 1, 2, 0}, ColorState{0, 0, 8, 0}, ChannelMaskState{15},
+                       cmd::BindProgram{&paint, 3}};
+    draw(before, {base, 5120}, slice / sizeof(Words), 0);
+    before.commands.emplace_back(cmd::SetRenderTargets{});
+    execute({&init, &before});
+    wait_idle();
+
+    ring[update / sizeof(Words)].fill(upload);
+    CommandList after;
+    after.commands = {cmd::ClearBuffer{base + update + sizeof(Words), 896 - sizeof(Words), 0}, target};
+    draw(after, {base + slice, 1120}, 0, 4);
+    draw(after, {base, 5120}, update / sizeof(Words), 8);
+    after.commands.emplace_back(cmd::ClearBuffer{base + update + sizeof(Words), sizeof(Words), command});
+    draw(after, {base, 5120}, update / sizeof(Words) + 1, 12);
+    after.commands.emplace_back(cmd::SetRenderTargets{});
+    execute({&after});
+    wait_idle();
+    std::array<Words, 128> pixels{};
+    const CopyRegion all{0, 0, 0, 16, 8, 1};
+    nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
+    unsigned bad[4]{};
+    const uint32_t expected[] = {gpu, gpu, upload, command};
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        const size_t band = i % 16 / 4;
+        bad[band] += std::count(pixels[i].begin(), pixels[i].end(), expected[band]) != 4;
+    }
+    printf("particle SSBO pixels incorrect (first GPU, later GPU, CPU store, command): %u %u %u %u / 32 each\n",
+           bad[0], bad[1], bad[2], bad[3]);
+    // Reusing a mixed read across draws is safe only while the GPU slice is also unchanged.
+    CommandList refresh;
+    refresh.commands = {target};
+    draw(refresh, {base, 5120}, slice / sizeof(Words), 0);
+    refresh.commands.insert(refresh.commands.end(), init.commands.begin(), init.commands.end());
+    refresh.commands.emplace_back(cmd::BindProgram{&paint, 3});
+    draw(refresh, {base, 5120}, slice / sizeof(Words), 4);
+    refresh.commands.emplace_back(cmd::SetRenderTargets{});
+    execute({&refresh});
+    wait_idle();
+    nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
+    unsigned refresh_bad = 0;
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        const size_t x = i % 16;
+        if (x < 8) refresh_bad += std::count(pixels[i].begin(), pixels[i].end(), x < 4 ? gpu : 0u) != 4;
+    }
+    printf("particle SSBO before/after GPU rewrite: %u/64 pixels incorrect\n", refresh_bad);
+
+    CommandList shared;
+    shared.commands = {target, cmd::BindProgram{&alias, 3}, cmd::BindStorageBuffer{0, 1, {base + slice, 1120}}};
+    draw(shared, {base, 5120}, slice / sizeof(Words), 0);
+    shared.commands.emplace_back(cmd::SetRenderTargets{});
+    execute({&init, &shared});
+    wait_idle();
+    nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
+    unsigned alias_bad = 0;
+    for (size_t i = 0; i < pixels.size(); ++i)
+        if (i % 16 < 4) alias_bad += std::count(pixels[i].begin(), pixels[i].end(), 0xdeadbeefu) != 4;
+    printf("in-draw writable SSBO alias: %u/32 pixels incorrect\n", alias_bad);
+    return !bad[0] && !bad[1] && !bad[2] && !bad[3] && !refresh_bad && !alias_bad;
+}
+
 bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* texture) {
     Program writer, reader;
     nvnshader::Resource storage{nvnshader::Resource::StorageBuffer, 0, 0, 0x310, 0};
@@ -498,18 +694,92 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
     alignas(256) static std::array<uint32_t, (6 << 20) / 4> small{};
     alignas(256) static std::array<uint32_t, (26 << 20) / 4> large_index_pool{};
     alignas(256) static std::array<uint32_t, 2048> raw{};
-    return flushed_remap(reader) && indirect_indices(paint, target, texture, reader, small.data(), sizeof(small), 0) &&
+    return particle_storage_windows(writer, target, texture) && flushed_remap(reader) &&
+           indirect_indices(paint, target, texture, reader, small.data(), sizeof(small), 0) &&
            indirect_indices(paint, target, texture, reader, large_index_pool.data(), sizeof(large_index_pool), (25 << 20) / 4) &&
            indirect_indices(paint, target, texture, reader, raw.data(), 0, 0) && bad == 0;
+}
+bool vertex_state(Program& p, const cmd::SetRenderTargets& target, void* texture) {
+    Program alternate;
+    if (!add_stage(alternate, true, "vertex_fetch_loc3.vert.spv", false, false, 3) ||
+        !add_stage(alternate, false, "vertex_fetch.frag.spv")) return false;
+    auto no_spill = [](size_t) -> void* { std::abort(); };
+    std::array<uint32_t, 32> a{}, b{};
+    for (unsigned i = 0; i < a.size(); ++i) {
+        a[i] = 0xff800500u | (1 + i);
+        b[i] = 0xff800500u | (65 + i);
+    }
+    VertexAttribState attrs[5]{};
+    attrs[3] = {0x27, 0, 8};
+    attrs[4] = {0x27, 0, 0};
+    VertexStreamState streams[] = {{16, 1}, {0, 0}};
+    const BufferRange first[] = {{uintptr_t(a.data()), sizeof(a)}, {uintptr_t(a.data()), sizeof(a)}};
+    CommandList list;
+    list.commands = {target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
+                     cmd::ClearColor{0, {}, 15}, cmd::BindProgram{&p, 3},
+                     cmd::BindVertexAttribs{{attrs, 5, no_spill}}, cmd::BindVertexStreams{{streams, 2, no_spill}},
+                     cmd::BindVertexBuffers{0, {first, 2, no_spill}}};
+    std::array<Words, 16> expected{};
+    int column = 0;
+    // Each stripe changes just one input to vertex fetch. Instance 1 makes the stride observable.
+    auto stripe = [&](CommandList& commands, uint32_t red, bool signed_format = false) {
+        commands.commands.emplace_back(cmd::Scissor{0, column, 0, 1, 8});
+        commands.commands.emplace_back(cmd::Draw{4, -1, 3, 0, 0, 0, 1, 1});
+        expected[column++] = {red, 5, signed_format ? 0xffffff80u : 128u, signed_format ? ~0u : 255u};
+    };
+    stripe(list, 5);
+    BufferRange vb{uintptr_t(b.data()), sizeof(b)};
+    list.commands.emplace_back(cmd::BindVertexBuffers{0, {&vb, 1, no_spill}});
+    stripe(list, 69);
+    vb = {uintptr_t(b.data() + 4), sizeof(b) - 16};
+    list.commands.emplace_back(cmd::BindVertexBuffers{0, {&vb, 1, no_spill}});
+    stripe(list, 73);
+    attrs[4].offset = 4;
+    list.commands.emplace_back(cmd::BindVertexAttribs{{attrs, 5, no_spill}});
+    stripe(list, 74);
+    streams[0].stride = 32;
+    list.commands.emplace_back(cmd::BindVertexStreams{{streams, 2, no_spill}});
+    stripe(list, 78);
+    attrs[4].format = 0x28;
+    list.commands.emplace_back(cmd::BindVertexAttribs{{attrs, 5, no_spill}});
+    stripe(list, 78, true);
+    list.commands.emplace_back(cmd::BindProgram{&alternate, 3});
+    stripe(list, 79);
+    list.commands.emplace_back(cmd::BindProgram{&p, 3});
+    stripe(list, 78, true);
+    attrs[4].stream = 1;
+    list.commands.emplace_back(cmd::BindVertexAttribs{{attrs, 5, no_spill}});
+    stripe(list, 2, true);
+    list.commands.emplace_back(cmd::SetRenderTargets{});
+    execute({&list});
+    CommandList resume;
+    resume.commands.emplace_back(target);
+    stripe(resume, 2, true);  // same NVN bindings on a fresh Vulkan command buffer
+    resume.commands.emplace_back(cmd::SetRenderTargets{});
+    execute({&resume});
+    wait_idle();
+    const CopyRegion all{0, 0, 0, 16, 8, 1};
+    std::array<Words, 128> pixels{};
+    nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
+    unsigned errors = 0;
+    for (int x = 0; x < 16; ++x) {
+        unsigned bad = 0;
+        for (int y = 0; y < 8; ++y) bad += pixels[y * 16 + x] != expected[x];
+        if (bad) printf("vertex state column %d: %u/8 incorrect, red=%u expected=%u\n", x, bad, pixels[x][0], expected[x][0]);
+        errors += bad;
+    }
+    printf("vertex state: %d stripes, 128 pixels checked\n", column);
+    return errors == 0;
 }
 } // namespace
 extern "C" int bench() {
     if (!vk()) return 1;
     if (getenv("VERTEX_PAN")) return pan() ? 0 : 6;
     Program p, reference;
-    if (!add_stage(p, true, "vertex_fetch.vert.spv") || !add_stage(p, false, "vertex_fetch.frag.spv") ||
+    const char* uniforms = getenv("VERTEX_UNIFORMS");
+    if (!uniforms && (!add_stage(p, true, "vertex_fetch.vert.spv") || !add_stage(p, false, "vertex_fetch.frag.spv") ||
         !add_stage(reference, true, "vertex_fetch_reference.vert.spv") ||
-        !add_stage(reference, false, "vertex_fetch.frag.spv"))
+        !add_stage(reference, false, "vertex_fetch.frag.spv")))
         return 2;
     std::vector<uint8_t> storage(65536);
     int pool, key;
@@ -530,6 +800,7 @@ extern "C" int bench() {
     cmd::SetRenderTargets target{};
     target.count = 1;
     target.colors[0] = g_textures.get(&key);
+    if (uniforms) return uniform_snapshots(target, &key, strcmp(uniforms, "shared") != 0) ? 0 : 8;
     if (getenv("VERTEX_OVERLAY")) return overlay_windows(p, target, &key) ? 0 : 7;
     struct Case {
         uint8_t format;
@@ -633,5 +904,6 @@ extern "C" int bench() {
         printf("vertex declaration %u: %zu/%zu incorrect\n", i, bad, pixels.size());
         errors += bad;
     }
+    if (getenv("VERTEX_STATE") && !vertex_state(p, target, &key)) return 8;
     return errors ? 5 : 0;
 }

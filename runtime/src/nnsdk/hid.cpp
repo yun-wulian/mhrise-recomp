@@ -167,13 +167,6 @@ uint32_t style_of(NpadIdType id) {
 // El estado de un estilo solo trae datos si es el que tiene el mando: GetNpadState(NpadFullKeyState*, Handheld) da en
 // una Switch un mando desconectado, y así no se cuenta dos veces la misma pulsación si el juego lee varios estilos.
 void fill_state(void* state, NpadIdType id, uint32_t style) {
-    static std::atomic<int> total{0};  // DEPURACIÓN: cada 100 lecturas, la última y lo que hay en la entrada
-    if (++total % 100 == 0) {
-        NnsdkInput* in = nnsdk::host().input;
-        printf("[hid] %d lecturas de mando (última id %#x estilo %#x), entrada %p botones %#llx retenidos %#llx\n",
-               total.load(), id, style, static_cast<void*>(in), in ? static_cast<unsigned long long>(in->buttons.load()) : 0ull,
-               in ? static_cast<unsigned long long>(in->latched.load()) : 0ull);
-    }
     static std::atomic<int> calls{0};  // DEPURACIÓN: qué mandos y estilos lee el juego mientras hay una pulsación
     if (NnsdkInput* in = nnsdk::host().input; in && (in->latched.load() || in->buttons.load()) && calls++ < 40)
         printf("[hid] GetNpadState id %#x estilo %#x (conectado %#x) con botones %#llx\n", id, style, style_of(id),
@@ -244,9 +237,6 @@ void SetNpadHandheldActivationMode(NpadHandheldActivationMode) {}
 
 // Solo hay mando en el modo portátil.
 NpadStyleSet GetNpadStyleSet(const NpadIdType& id) {
-    static std::atomic<int> calls{0};  // DEPURACIÓN: qué ids pregunta el juego (cada 500 llamadas, la última)
-    if (++calls % 500 == 0)
-        printf("[hid] %d GetNpadStyleSet (último id %#x, desde %p)\n", calls.load(), id, __builtin_return_address(0));
     return {{style_of(id)}};
 }
 

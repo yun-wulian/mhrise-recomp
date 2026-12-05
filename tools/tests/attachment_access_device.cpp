@@ -143,6 +143,66 @@ unsigned transfer_variants() {
     printf("overlapping 1D/2D array layers, volume slices and scaled R16_UINT: %u mismatches\n", wrong);
     return wrong;
 }
+
+unsigned blend_variants(Program& paint, Program& second, Texture* scene, Texture* aux, void* scene_key, void* aux_key) {
+    cmd::SetRenderTargets rt{};
+    rt.count = 1;
+    rt.colors[0] = scene;
+    const auto initial = g_drop_stats.pipelines_live.load();
+    CommandList list;
+    list.commands = {rt, screen, cmd::Viewport{0, 0, 0, W, H}, clear(base), PolygonState{0, 1, 2, 0},
+                     cmd::BindProgram{&paint, 3}, ColorState{0, 0, 8, 0}, ChannelMaskState{0xf}};
+    const BlendState src{0, 2, 1, 2, 1, 1, 1, 0}, dst{0, 1, 2, 1, 2, 1, 1, 0};
+    auto factor = [&](unsigned slot, BlendState blend) {
+        blend.target = slot;
+        list.commands.emplace_back(blend);
+    };
+    auto draw = [&](int stripe) {
+        list.commands.emplace_back(cmd::Scissor{0, stripe * W / 8, 0, W / 8, H});
+        list.commands.emplace_back(cmd::Draw{4, -1, 3, 0, 0, 0, 0, 1});
+    };
+    factor(0, src); factor(7, src); draw(0);
+    factor(7, dst); draw(1);
+    factor(0, dst); draw(2);
+    list.commands.emplace_back(ColorState{1, 0, 8, 0});
+    draw(3);
+    factor(0, src); draw(4);
+    auto subtract = src;
+    subtract.eq_rgb = 3; // destination minus source
+    factor(0, subtract); draw(5);
+    factor(0, src);
+    list.commands.emplace_back(ChannelMaskState{1}); draw(6);
+    list.commands.emplace_back(ColorState{0, 0, 8, 0});
+    list.commands.emplace_back(ChannelMaskState{0xf}); draw(7);
+    list.commands.emplace_back(cmd::SetRenderTargets{});
+    run(list);
+    const auto single = g_drop_stats.pipelines_live.load() - initial;
+
+    rt.count = 2;
+    rt.colors[1] = aux;
+    list.commands = {rt, screen, cmd::BindProgram{&second, 2}, ColorState{3, 0, 8, 0}, ChannelMaskState{0xff}};
+    factor(1, src); draw(0);
+    factor(0, dst); draw(1); // fragment shader exports only attachment 1
+    factor(1, dst); draw(2);
+    list.commands.emplace_back(cmd::SetRenderTargets{});
+    run(list);
+    const auto multiple = g_drop_stats.pipelines_live.load() - initial - single;
+
+    std::array<Pixel, W * H> color{}, sibling{};
+    nvnTextureReadTexels(scene_key, nullptr, &full, color.data());
+    nvnTextureReadTexels(aux_key, nullptr, &full, sibling.data());
+    const Pixel red{255, 0, 0, 128}, black{0, 0, 0, 128}, masked{255, base[1], base[2], base[3]};
+    const Pixel stripes[]{red, red, red, base, red, black, masked, red};
+    unsigned bad = 0;
+    for (size_t i = 0; i < color.size(); ++i) {
+        const size_t stripe = (i % W) / (W / 8);
+        bad += color[i] != stripes[stripe];
+        bad += sibling[i] != (stripe < 2 ? Pixel{0, 255, 0, 255} : guard);
+    }
+    printf("blend variants: %u incorrect attachment pixels; pipelines one target %llu (expected 5), MRT %llu (expected 2)\n",
+           bad, (unsigned long long)single, (unsigned long long)multiple);
+    return bad + (single != 5) + (multiple != 2);
+}
 } // namespace
 
 extern "C" int bench() {
@@ -181,6 +241,7 @@ extern "C" int bench() {
         if (!nvnTextureInitialize(&keys[i], &d)) return 4;
         t[i] = g_textures.get(&keys[i]);
     }
+    if (getenv("BLEND_VARIANTS")) return blend_variants(paint, second, t[Scene], t[Auxiliary], &keys[Scene], &keys[Auxiliary]) ? 7 : 0;
     CommandList seed;
     cmd::SetRenderTargets rt{};
     rt.count = 1;
