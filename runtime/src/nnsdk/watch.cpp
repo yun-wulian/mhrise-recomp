@@ -1,3 +1,5 @@
+#include "nnsdk/nvn/experiment/blocks/io_scope.h"
+#include "nnsdk/nvn/experiment/blocks/block_watch.h"
 // Vigilancia de escrituras (ver watch.h). Cada página de 4 KB del memfd del heap lleva una versión y su estado:
 // vigilada (alguien la copió y la quiere ver cambiar) y abierta (vigilada pero escribible: pudo cambiar sin saltar).
 // Una escritura en una página vigilada y cerrada salta aquí: se abre la página en esa dirección y sube su versión.
@@ -75,6 +77,30 @@ void unalias(int64_t h, uintptr_t address) {
 std::atomic<uint64_t> g_faults{0}, g_protects{0}, g_protect_ns{0};
 bool g_enabled = false;
 bool complete_alias_map = true;  // under g_lock
+// One timestamp per 64 physical pages, allocated on first use (8 bytes per 256 KiB).
+uint64_t* block_time = nullptr;
+uint32_t* block_pending = nullptr;
+uint64_t block_virtual_io = 0;
+constexpr uint8_t kRetired=8;
+bool block_busy(int64_t h) { return block_virtual_io || (block_pending && block_pending[uint64_t(h)/64]); }
+uint64_t block_clock = 1, block_map_epoch = 1;
+constexpr size_t kTicketWords = 5;
+constexpr uint64_t kTicketTag = 0xfffffffffffffffeULL;
+bool has_ticket(const std::vector<uint64_t>& keys,size_t pages) {
+    return keys.size()==pages+kTicketWords && keys.back()==kTicketTag;
+}
+uint64_t block_event() {
+    if (block_clock != UINT64_MAX) ++block_clock;
+    return block_clock;
+}
+void block_dirty(int64_t h) {
+    if (block_time) block_time[uint64_t(h)/64]=block_event();
+}
+void advance_page(int64_t h) {
+    g_version[h].fetch_add(1, std::memory_order_relaxed);
+    block_dirty(h);
+}
+
 bool g_handler = false;
 struct sigaction g_old_segv{};
 
@@ -103,13 +129,14 @@ uintptr_t heap_address(int64_t page) { return g_map + static_cast<uintptr_t>(pag
 
 // Una escritura en memoria vigilada: se abre esa página (en esa dirección) y cuenta como cambio.
 bool on_fault(uintptr_t a) {
-    const int64_t h = heap_page(a);
-    if (h < 0) return false;
     Lock lock;
+    bool through_alias=false;
+    const int64_t h = heap_page(a,&through_alias);
+    if (h < 0) return false;
     const uint8_t s = g_state[h].load(std::memory_order_relaxed);
-    if (!(s & kWatched)) return false;
+    if (!(s & kWatched) || ((s & kRetired) && !through_alias)) return false;
     if (mprotect(reinterpret_cast<void*>(a & ~(kPage - 1)), kPage, PROT_READ | PROT_WRITE) != 0) return false;
-    g_version[h].fetch_add(1, std::memory_order_relaxed);
+    advance_page(h);
     g_state[h].store(s | kOpen, std::memory_order_relaxed);
     g_faults.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -165,8 +192,10 @@ void protect_runs(const std::vector<std::pair<uintptr_t, size_t>>& runs) {
         // A writable alias can change the contents without a fault. Retry protection
         // and advance the physical page's version on its next collection.
         for (size_t offset = 0; offset < len; offset += kPage)
-            if (const int64_t h = heap_page(a + offset); h >= 0)
+            if (const int64_t h = heap_page(a + offset); h >= 0) {
+                block_dirty(h);
                 g_state[h].fetch_or(kOpen, std::memory_order_relaxed);
+            }
     }
     g_protect_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     g_protects.fetch_add(runs.size(), std::memory_order_relaxed);
@@ -175,6 +204,7 @@ void protect_runs(const std::vector<std::pair<uintptr_t, size_t>>& runs) {
 }  // namespace
 
 void init_heap(uintptr_t map, size_t size) {
+    { Lock lock; block_time=nullptr; block_map_epoch=block_event(); }
     g_enabled = !nnsdk::ini::on("no_write_watch");
     if (!g_enabled) return;
     g_version = table<std::atomic<uint32_t>>(size / kPage);
@@ -185,6 +215,7 @@ void init_heap(uintptr_t map, size_t size) {
     }
     g_map = map;
     g_size = size;
+    block_pending=table<uint32_t>((size/kPage+63)/64);
     g_aliases = new std::unordered_map<int64_t, std::vector<uintptr_t>>;  // (never freed: lives as long as the heap)
 }
 
@@ -192,7 +223,7 @@ void heap_changed(uintptr_t address, size_t size) {
     if (!g_enabled) return;
     Lock lock;
     for (uintptr_t a = address & ~(kPage - 1); a < address + size; a += kPage)
-        if (const int64_t h = heap_page(a); h >= 0) g_version[h].fetch_add(1, std::memory_order_relaxed);
+        if (const int64_t h = heap_page(a); h >= 0) advance_page(h);
 }
 
 void heap_forget(uintptr_t address, size_t size) {
@@ -200,14 +231,17 @@ void heap_forget(uintptr_t address, size_t size) {
     Lock lock;
     for (uintptr_t a = address & ~(kPage - 1); a < address + size; a += kPage)
         if (const int64_t h = heap_page(a); h >= 0) {
-            g_state[h].store(g_state[h].load(std::memory_order_relaxed) & kAliased, std::memory_order_relaxed);  // (its pool addresses still see it)
-            g_version[h].fetch_add(1, std::memory_order_relaxed);
+            const auto state=g_state[h].load(std::memory_order_relaxed);
+            // The canonical address becomes PROT_NONE, but previously protected aliases can still fault.
+            g_state[h].store(kRetired|(state&kAliased)|((state&kAliased)?(state&kWatched):0),std::memory_order_relaxed);
+            advance_page(h);
         }
 }
 
 void add_virtual_range(uintptr_t base, size_t size) {
     if (!g_enabled) return;
     Lock lock;
+    block_map_epoch=block_event();
     const int n = g_virtual_count.load(std::memory_order_relaxed);
     if (n >= kMaxVirtual) { complete_alias_map = false; return; }
     auto* pages = table<std::atomic<uint32_t>>(size / kPage);
@@ -222,6 +256,7 @@ void add_virtual_range(uintptr_t base, size_t size) {
 void virtual_mapped(uintptr_t address, size_t size, uintptr_t heap) {
     if (!g_enabled) return;
     Lock lock;
+    block_map_epoch=block_event();
     const int n = g_virtual_count.load(std::memory_order_relaxed);
     for (int i = 0; i < n; i++) {
         VirtualRange& v = g_virtual[i];
@@ -232,7 +267,10 @@ void virtual_mapped(uintptr_t address, size_t size, uintptr_t heap) {
             std::atomic<uint32_t>& slot = v.pages[(address + off - v.base) / kPage];
             if (const uint32_t old = slot.load(std::memory_order_relaxed)) unalias(static_cast<int64_t>(old) - 1, address + off);
             slot.store(h >= 0 ? static_cast<uint32_t>(h + 1) : 0, std::memory_order_relaxed);
-            if (h < 0) continue;
+            if (h < 0) {
+                if (heap) complete_alias_map=false;
+                continue;
+            }
             (*g_aliases)[h].push_back(address + off);
             const uint8_t s = g_state[h].load(std::memory_order_relaxed);
             g_state[h].store(s | kAliased, std::memory_order_relaxed);
@@ -242,6 +280,7 @@ void virtual_mapped(uintptr_t address, size_t size, uintptr_t heap) {
         protect_runs(close);
         return;
     }
+    complete_alias_map=false; // a remap without a registered destination cannot certify physical aliases
 }
 
 bool alias_ranges(uintptr_t address, size_t size, std::vector<std::pair<uintptr_t, size_t>>& ranges) {
@@ -272,12 +311,13 @@ void before_kernel_write(void* p, size_t size) {
     const uintptr_t start = reinterpret_cast<uintptr_t>(p) & ~(kPage - 1), end = reinterpret_cast<uintptr_t>(p) + size;
     Lock lock;
     for (uintptr_t a = start; a < end; a += kPage) {
-        const int64_t h = heap_page(a);
+        bool through_alias=false;
+        const int64_t h = heap_page(a,&through_alias);
         if (h < 0) continue;
         const uint8_t s = g_state[h].load(std::memory_order_relaxed);
-        if (!(s & kWatched)) continue;
+        if (!(s & kWatched) || ((s & kRetired) && !through_alias)) continue;
         mprotect(reinterpret_cast<void*>(a), kPage, PROT_READ | PROT_WRITE);
-        g_version[h].fetch_add(1, std::memory_order_relaxed);
+        advance_page(h);
         g_state[h].store(s | kOpen, std::memory_order_relaxed);
     }
 }
@@ -297,6 +337,7 @@ bool watchable(uintptr_t address, size_t size) {
 void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs) {
     install_handler();
     const size_t n = ((address & (kPage - 1)) + size + kPage - 1) / kPage;
+    if (has_ticket(keys,n)) keys.resize(n);
     if (keys.size() != n) keys.assign(n, ~0ull);
     // Direcciones que cerrar: las del rango y, aparte, las del heap que un pool virtual ve en él. Antes iban en una sola
     // lista, alternadas (página del pool, su página del heap, la siguiente del pool…), y add_run nunca juntaba nada: un
@@ -316,9 +357,14 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
             uint64_t key = kZeroKey;
             if (h >= 0) {
                 const uint8_t s = g_state[h].load(std::memory_order_relaxed);
-                if (!(s & kWatched) || (s & kOpen)) {
+                if ((s & kRetired) || block_busy(h)) {
+                    // A kernel target must stay writable throughout the syscall. Report it dirty
+                    // to ordinary page consumers as well; the first collection after return closes it.
+                    g_state[h].fetch_or(kOpen,std::memory_order_relaxed);
+                    advance_page(h);
+                } else if (!(s & kWatched) || (s & kOpen)) {
                     g_state[h].store((s | kWatched) & ~kOpen, std::memory_order_relaxed);
-                    g_version[h].fetch_add(1, std::memory_order_relaxed);
+                    advance_page(h);
                     add_run(close, a);
                     if (is_virtual) add_run(per_page ? close : close_heap, heap_address(h));
                     // Every pool address that sees it too (still mapped to this page: a pool that was let go keeps its
@@ -347,6 +393,111 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
         }
         protect_runs(close);
     }
+}
+
+bool experiment_complete() {Lock lock;return g_enabled && complete_alias_map;}
+// Kernel writes may outlive the initial notification (including short-read retries).
+// Direct heap intervals only block their physical 256 KiB groups. A virtual write can
+// cross a concurrent remap, so its lifetime gates all tickets until it returns.
+void heap_opened(uintptr_t address,size_t size) {
+    if(!g_enabled || !size)return;
+    Lock lock;
+    if(!g_handler && !block_time)return;
+    for(uintptr_t a=address&~(kPage-1);a<address+size;a+=kPage){
+        const auto h=heap_page(a);
+        if(h<0)continue;
+        const auto state=g_state[h].load(std::memory_order_relaxed);
+        if(!(state&(kWatched|kRetired)))continue;
+        g_state[h].store((state&~kRetired)|((state&kWatched)?kOpen:0),std::memory_order_relaxed);
+        advance_page(h);
+    }
+}
+
+BlockWrite::BlockWrite(uintptr_t start,size_t bytes) {
+    if(!bytes || !g_enabled)return;
+    Lock lock;
+    if(!block_pending)return;
+    if(start>=g_map && start-g_map<g_size && bytes<=g_size-(start-g_map)){
+        first_=uint32_t((start-g_map)/kPage/64);
+        uint32_t end=uint32_t((start-g_map+bytes-1)/kPage/64);
+        count_=end-first_+1;
+        for(uint32_t i=0;i<count_;i++){
+            ++block_pending[first_+i];block_dirty(int64_t(first_+i)*64);
+        }
+    }else{
+        auto overlaps=[&](uintptr_t base,size_t n){
+            return n && (start<base ? base-start<bytes : start-base<n);
+        };
+        bool relevant=overlaps(g_map,g_size);
+        for(int i=0;!relevant&&i<g_virtual_count.load(std::memory_order_relaxed);i++)
+            relevant=overlaps(g_virtual[i].base,g_virtual[i].size);
+        if(relevant){global_=true;++block_virtual_io;block_map_epoch=block_event();}
+    }
+}
+BlockWrite::~BlockWrite() {
+    if(!global_&&!count_)return;
+    Lock lock;
+    if(global_) {--block_virtual_io;block_map_epoch=block_event();}
+    else for(uint32_t i=0;i<count_;i++){
+        --block_pending[first_+i];block_dirty(int64_t(first_+i)*64);
+    }
+}
+
+// Metadata follows the original per-page keys, only for callers opting into tickets.
+// Map changes and block writes use one monotonic sequence under the same signal lock.
+BlockResult collect_blocks(uintptr_t address, size_t size, std::vector<uint64_t>& keys,
+                           std::vector<std::pair<size_t,size_t>>& runs) {
+    if (!size || size > UINTPTR_MAX - address) return BlockResult::digest;
+    const uintptr_t start = address & ~(kPage - 1);
+    const size_t pages = ((address + size - 1 - start) / kPage) + 1;
+    bool previous = has_ticket(keys,pages) && keys[pages] == address && keys[pages+1] == size;
+    uint64_t collected_epoch;
+    {
+        Lock lock;
+        if (!g_enabled || !complete_alias_map || !block_pending || block_virtual_io || block_clock == UINT64_MAX) return BlockResult::digest;
+        if (!block_time) block_time = table<uint64_t>((g_size / kPage + 63) / 64);
+        if (!block_time) return BlockResult::digest;
+        collected_epoch = block_map_epoch;
+        if (previous) {
+            const uint64_t stamp = keys[pages+2];
+            previous = block_map_epoch <= stamp;
+            const uint64_t bounds = keys[pages+3];
+            const uint32_t first = uint32_t(bounds >> 32), count = uint32_t(bounds);
+            if (previous && count) {
+                bool clean = true;
+                for (uint32_t i=0; i<count; ++i) {
+                    if (block_time[first+i] > stamp) { clean=false; break; }
+                }
+                if (clean) return BlockResult::silent;
+            }
+        }
+    }
+    // collect strips a previous footer. Reserving explicitly avoids doubling a large keys vector.
+    if (keys.capacity() < pages + kTicketWords) keys.reserve(pages + kTicketWords);
+    collect(address, size, keys, &runs);
+    {
+        Lock lock;
+        if (!g_enabled || !complete_alias_map || !block_time || block_clock == UINT64_MAX ||
+            block_map_epoch != collected_epoch) return BlockResult::digest;
+        uint32_t low = UINT32_MAX, high = 0;
+        for (size_t p=0; p<pages; ++p) {
+            const int64_t h = heap_page(start + p*kPage);
+            // Anonymous holes in virtual pools are writable and generate no watch fault.
+            if (h < 0) return BlockResult::digest;
+            const auto state = g_state[h].load(std::memory_order_relaxed);
+            const uint64_t current = (uint64_t(h)<<32) | g_version[h].load(std::memory_order_relaxed);
+            if (block_busy(h) || (state & (kWatched | kOpen | kRetired)) != kWatched || current != keys[p]) return BlockResult::digest;
+            const auto block = uint32_t(uint64_t(h)/64);
+            low = std::min(low,block); high = std::max(high,block);
+        }
+        uint32_t count = high-low+1;
+        // Scattered physical backing still gets exact per-page checks. Save its identity
+        // but do not scan an unbounded physical span for a fast hit.
+        if (count > 2*((pages+63)/64)+2) count=0;
+        keys.insert(keys.end(), {address, size, block_clock, (uint64_t(low)<<32)|count, kTicketTag});
+    }
+    // The first sample, a remap, or loss of a trustworthy previous ticket always resets the digest.
+    return previous ? BlockResult::collected : BlockResult::digest;
 }
 
 uint64_t faults() { return g_faults.load(std::memory_order_relaxed); }

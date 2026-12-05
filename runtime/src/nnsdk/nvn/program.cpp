@@ -1249,8 +1249,9 @@ void nvn::dump_stage_code(const ProgramStage& stage, const std::string& name) {
     if (stage.control) dump_code(reinterpret_cast<uint64_t>(stage.control), name + "_ctrl");
 }
 
+namespace nvn { void retire_draw_plans(uint64_t generation); }
 static void release_program_stages(nvn::Program& program) {
-    nvn::invalidate_draw_resources();
+    nvn::retire_draw_plans(program.generation);
     auto release = [](VkShaderModule module) {
         if (module) vkDestroyShaderModule(nvn::vk()->device, module, nullptr);
     };

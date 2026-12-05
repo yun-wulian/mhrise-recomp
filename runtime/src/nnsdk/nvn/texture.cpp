@@ -337,6 +337,7 @@ void nvn::TextureRegistry::unbind(const void* key) {
 }
 std::atomic<uint32_t> nvn::g_texel_writes{0};
 std::atomic<uint64_t> nvn::g_mapping_serial{0};
+std::atomic<uint64_t> nvn::g_sampled_pool_publication{0};
 
 std::mutex& nvn::texel_writes_mutex() {
     static std::mutex m;
@@ -361,6 +362,7 @@ void nvn::DescriptorPool::register_sampler(uint32_t id, ResourceRef<Sampler> sam
         std::lock_guard lock(entries_mutex);
         samplers[id] = sampler;
         sampler_snapshot_.reset();
+        g_sampled_pool_publication.fetch_add(1, std::memory_order_release);
         previous = builder_samplers.extract(id);
     }
     if (previous) {
@@ -384,6 +386,7 @@ void nvn::DescriptorPool::register_sampler_builder(uint32_t id, const SamplerDes
     builder.ref = g_builder_sampler_slots.insert(&builder.value);
     samplers[id] = builder.ref;
     sampler_snapshot_.reset();
+    g_sampled_pool_publication.fetch_add(1, std::memory_order_release);
 }
 
 void nvn::DescriptorPool::retire_sampler_builders() {
@@ -395,6 +398,7 @@ void nvn::DescriptorPool::retire_sampler_builders() {
     }
     builder_samplers.clear();
     sampler_snapshot_.reset();
+    g_sampled_pool_publication.fetch_add(1, std::memory_order_release);
 }
 
 extern "C" {

@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/experiment/record_prep/record_prep.h"
 // nvnCommandBuffer*: graba los comandos en una CommandList propia (commands.h). La memoria de
 // comandos y de control que aporta el juego no se usa; el handle que recibe es el puntero a la lista.
 
@@ -397,10 +398,10 @@ void nvnCommandBufferBindDepthStencilState(void* cmd, const DepthStencilState* s
 void nvnCommandBufferBindPolygonState(void* cmd, const PolygonState* s) { record(cmd, *s); }
 void nvnCommandBufferBindMultisampleState(void* cmd, const MultisampleState* s) { record(cmd, *s); }
 void nvnCommandBufferBindVertexAttribState(void* cmd, int count, const VertexAttribState* attribs) {
-    if (CommandList* list = recording(cmd)) add(*list, cmd::BindVertexAttribs{items<AttribList>(*list, attribs, count)});
+    if (CommandList* list = recording(cmd)) add(*list, cmd::BindVertexAttribs{items<AttribList>(*list, attribs, count), record_prep::intern<record_prep::Attribs>(attribs,count)});
 }
 void nvnCommandBufferBindVertexStreamState(void* cmd, int count, const VertexStreamState* streams) {
-    if (CommandList* list = recording(cmd)) add(*list, cmd::BindVertexStreams{items<StreamList>(*list, streams, count)});
+    if (CommandList* list = recording(cmd)) add(*list, cmd::BindVertexStreams{items<StreamList>(*list, streams, count), record_prep::intern<record_prep::Streams>(streams,count)});
 }
 
 // --- Programas, buffers, texturas ---

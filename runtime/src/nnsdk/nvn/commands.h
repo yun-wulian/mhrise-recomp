@@ -17,6 +17,7 @@
 #include "nnsdk/nvn/state.h"
 
 namespace nvn {
+namespace record_prep {struct Attribs;struct Streams;}
 
 struct BufferRange {
     uint64_t address;
@@ -119,9 +120,11 @@ struct BindSampler {
 };
 struct BindVertexAttribs {
     SmallVector<VertexAttribState, 16> attribs;
+    const record_prep::Attribs* prepared{};
 };
 struct BindVertexStreams {
     SmallVector<VertexStreamState, 8> streams;
+    const record_prep::Streams* prepared{};
 };
 struct SetPools {
     ResourceRef<DescriptorPool> textures;

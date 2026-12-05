@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/experiment/threaded.h"
 #include "nnsdk/nvn/vk.h"
 
 #include <unistd.h>
@@ -452,6 +453,7 @@ bool create(VkContext& c, bool system_driver) {
             vkGetDeviceProcAddr(c.device, "vkCmdDrawIndexedIndirectCountKHR"));
         c.draw_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(c.device, "vkCmdDrawIndirectCountKHR"));
     }
+    nvn::threaded::install(c);
     if (const char* probe = getenv("NIER_SONDA_MEMORIA"); probe && *probe) probe_limits(c);
     return true;
 }

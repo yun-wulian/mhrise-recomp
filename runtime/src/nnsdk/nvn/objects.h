@@ -230,6 +230,10 @@ struct TexturePoolEntry {
     TextureViewDesc view{};
 };
 
+// The ordinary graphics sampler cache only needs to know when its slot may
+// have changed. It never needs a full copy of the descriptor table.
+extern std::atomic<uint64_t> g_sampled_pool_publication;
+
 struct DescriptorPool {
     void* memory_pool = nullptr;
     int64_t offset = 0;
@@ -246,6 +250,7 @@ struct DescriptorPool {
         std::lock_guard lock(entries_mutex);
         textures[id] = entry;
         texture_snapshot_.reset();
+        g_sampled_pool_publication.fetch_add(1, std::memory_order_release);
     }
     // One descriptor table per draw. Registrations publish a fresh snapshot on
     // the next read; each entry still checks the resource's current generation.
@@ -259,10 +264,11 @@ struct DescriptorPool {
         if (!sampler_snapshot_) sampler_snapshot_ = std::make_shared<const std::vector<ResourceRef<Sampler>>>(samplers);
         return sampler_snapshot_;
     }
-    Sampler* sampler_at(uint32_t id) const {
+    ResourceRef<Sampler> sampler_ref_at(uint32_t id) const {
         std::lock_guard lock(entries_mutex);
-        return id < samplers.size() ? samplers[id] : nullptr;
+        return id < samplers.size() ? samplers[id] : ResourceRef<Sampler>{};
     }
+    Sampler* sampler_at(uint32_t id) const { return sampler_ref_at(id).get(); }
     void register_sampler(uint32_t id, ResourceRef<Sampler> sampler);
     void register_sampler_builder(uint32_t id, const SamplerDesc& desc);
     void retire_sampler_builders();

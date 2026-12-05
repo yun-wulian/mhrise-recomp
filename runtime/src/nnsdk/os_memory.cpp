@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/experiment/blocks/io_scope.h"
 // El heap de la aplicación (SetMemoryHeapSize / AllocateMemoryBlock) y QueryMemoryInfo. El nninitStartup de MH Rise
 // pide toda la memoria libre como heap ((disponible - usada) redondeado a 2 MB), saca de ahí 8 MB para su malloc
 // (StandardAllocator) y el motor se queda luego con todo lo que sobra del heap (total - asignado) en un bloque.
@@ -125,6 +126,7 @@ void add_free(uintptr_t address, size_t size) {
 }
 
 void discard(uintptr_t address, size_t size) {
+    nnsdk::watch::BlockWrite inflight(uintptr_t(address),size);
     nnsdk::watch::heap_changed(address, size);  // las páginas pasan a ceros sin que nadie escriba
     if (g_fd >= 0 &&
         fallocate(g_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(address - g_map), static_cast<off_t>(size)) == 0)
@@ -169,8 +171,10 @@ Result SetMemoryHeapSize(size_t size) {
     if (size > kTotalMemory || !reserve()) return Result{kResultOutOfMemory};
     const uintptr_t old_end = g_base + g_heap_size, new_end = g_base + size;
     if (size > g_heap_size) {
+        nnsdk::watch::BlockWrite opening(old_end,size-g_heap_size);
         if (mprotect(reinterpret_cast<void*>(old_end), size - g_heap_size, PROT_READ | PROT_WRITE) != 0)
             return Result{kResultOutOfMemory};
+        nnsdk::watch::heap_opened(old_end,size-g_heap_size);
         add_free(old_end, size - g_heap_size);
     } else if (size < g_heap_size) {
         // Solo si el último hueco cubre toda la cola que se quita.

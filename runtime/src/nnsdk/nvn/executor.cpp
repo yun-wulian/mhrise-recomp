@@ -1,3 +1,9 @@
+#include "nnsdk/nvn/experiment/program_plan/resident/resident.h"
+#include "nnsdk/nvn/experiment/program_plan/plan_cache.h"
+#include "nnsdk/nvn/experiment/record_prep/record_prep.h"
+#include "nnsdk/nvn/experiment/threaded.h"
+#include "nnsdk/nvn/experiment/blocks/block_watch.h"
+#include "nnsdk/nvn/experiment/experiment.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ejecutor: reproduce en Vulkan los comandos que el juego envía a la cola NVN. El estado (render
 // targets, programas, buffers, texturas…) es de la cola y persiste entre listas, como en NVN.
@@ -69,6 +75,8 @@
 #include "nvn_traductor_huella.h"  // NVN_TRADUCTOR_HUELLA: los registros del precalentado son de este traductor
 #include "nnsdk/ini.h"
 
+static std::atomic<bool> fast_ubo_miss{false};
+extern "C" void opt_resource_mode(int mode){fast_ubo_miss.store(mode!=0,std::memory_order_relaxed);}
 namespace nvn {
 
 namespace {
@@ -490,6 +498,18 @@ public:
         if (size > kStagingChunk) return {VK_NULL_HANDLE, 0, nullptr};
         return alloc_contiguous(size, alignment);
     }
+    // Vulkan uniform offsets are power-of-two aligned and a uniform fits in one normal chunk.
+    Alloc alloc_uniform(VkDeviceSize size, VkDeviceSize alignment) {
+        if (current_ < chunks_.size()) {
+            Chunk& c = chunks_[current_];
+            const VkDeviceSize offset = (c.used + alignment - 1) & ~(alignment - 1);
+            if (offset + size <= c.size) {
+                c.used = offset + size;
+                return {c.buffer, offset, c.mapped + offset};
+            }
+        }
+        return alloc(size, alignment);
+    }
     // A validated image level or guest read window may need a larger dedicated chunk.
     Alloc alloc_contiguous(VkDeviceSize size, VkDeviceSize alignment) {
         for (;; current_++) {
@@ -788,8 +808,13 @@ public:
         if (e.buffer && e.checked == submit) return &e;
         if (e.buffer && e.watched && watch) {  // vigilada: sin páginas escritas desde la última revisión, sigue igual
             watch_runs_.clear();
-            nnsdk::watch::collect(address, size, e.watch_keys, &watch_runs_);
-            if (watch_runs_.empty()) {
+            bool trust = true;
+            if(next_test::enabled(32))
+                trust = nnsdk::watch::collect_blocks(address,size,e.watch_keys,watch_runs_) != nnsdk::watch::BlockResult::digest;
+            else nnsdk::watch::collect(address, size, e.watch_keys, &watch_runs_);
+            if (trust && watch_runs_.empty()) {
+                if(next_test::active)++next_test::vtx_tests;
+                if(next_test::verification && e.hash!=vertex_hash(reinterpret_cast<const uint8_t*>(address),size))++next_test::bad;
                 e.checked = submit;
                 if (prof) prof->watched++;
                 return &e;
@@ -949,6 +974,7 @@ private:
 
 public:
     bool front = true;
+    uint64_t generation()const{return front_epoch_;}
 
 private:
     std::vector<std::pair<size_t, size_t>> watch_runs_;  // de collect (sin reservas por revisión)
@@ -1244,6 +1270,12 @@ private:
     // por layout_for (mutex, clave y búsqueda). Mismas identidades, mismo layout: layouts_ nunca borra.
     // <datos>/no_layout_memo (en vivo): siempre por layout_for, como antes.
     Layout* last_layout_ = nullptr;
+    Layout* stable_layout_ = nullptr;
+    VkPipeline stable_pipeline_ = VK_NULL_HANDLE;
+    const ProgramStage* stable_vs_ = nullptr;
+    int stable_primitive_=0,stable_index_=0;
+    bool stable_skip_gs_=false;
+    DepthStencilState stable_effective_depth_{};
     uint64_t last_layout_ids_[kStages] = {};
     bool memo_layout_ = true;      // interruptor no_layout_memo (read_flags)
     // La última pipeline encontrada en pipelines_ y su clave entera: un draw con la misma clave (los seguidos con el mismo
@@ -1260,7 +1292,24 @@ private:
     VkPipeline pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, uint32_t color_count, VkSampleCountFlagBits samples,
                         bool probe_face = false);
     VkPipeline face_pipeline(const PipelineKey& key, uint64_t inputs, Layout& layout, VkRenderPass pass);
-    bool resolve_texture(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
+    struct SampleDecl {
+        const StageBindings* bindings = nullptr;
+        uint8_t texture_slot = 0, sampler_slot = 0;
+    };
+    struct SampledSlot : SampleDecl {
+        uint64_t epoch = 0, publication = 0;
+        uint64_t texture_handle = 0, combined_handle = 0, sampler_handle = 0;
+        bool combined = false;
+        TexturePoolEntry image{};
+        uint64_t ready_submit=0,version=0,serial=0,residency=0,events=0;
+        VkImage ready_image{};
+        TextureViewDesc selected{};
+
+        ResourceRef<Sampler> sampler;
+    };
+    int sample_debug_logs_ = 0;
+    bool resolve_texture(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp,
+                         SampledSlot* sample = nullptr);
     bool resolve_bindless(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
     bool resolve_image(Stage s, const ProgramStage& ps, const Resource& r, Texture*& tex, TextureViewDesc& v);
     // Vista de storage de la textura con el tipo que declara el shader (Shader::TextureType), o la de reserva
@@ -1295,7 +1344,7 @@ private:
         Sampler* smp = nullptr;
         Texture* storage_target = nullptr;
     };
-    bool prepare_shader_image(const ProgramStage& ps, BoundImage& b);
+    bool prepare_shader_image(const ProgramStage& ps, BoundImage& b, SampledSlot* sample = nullptr);
     void publish_storage_writes(const std::vector<BoundImage>& bindings, const char* reason);
     VkImageView dummy_view(uint32_t texture_type, ViewUse use = ViewUse::Sampled);
     void log_sampler_once(uint32_t id, const Sampler* smp, const char* why);  // DEPURACIÓN (registro)
@@ -1588,6 +1637,10 @@ private:
         current.assign(incoming.begin(), incoming.end());
         vertex_layout_.inputs = UINT32_MAX;
     }
+    const record_prep::Attribs* prepared_attribs_{};
+    const record_prep::Streams* prepared_streams_{};
+    const record_prep::Joined* prepared_layout_{};
+    record_prep::Cache recorded_layout_cache_;
     void prepare_vertex_layout(uint32_t inputs, bool dynamic);
     // The vertex layout last set with vkCmdSetVertexInputEXT (valid with dynamic_valid_)
     uint64_t bound_vertex_input_ = 0;  // el puesto en cmd_ (válido si dynamic_valid_)
@@ -1878,20 +1931,39 @@ private:
     // hacerse: solo vale mientras esa suma no cambie (con la primera comparación barata: si no se ha invalidado nada
     // desde entonces, ni se suma). Una colisión de páginas en la tabla de contadores solo hace copiar de más.
     class CopiedTable {
+        struct Slot;
     public:
-        const std::pair<VkBuffer, VkDeviceSize>* find(uint64_t address, uint64_t size) {
+        // Used only between a failed lookup and its staging copy in the same executor operation.
+        class Miss {
+            friend class CopiedTable;
+            Slot* target_ = nullptr;
+            uint64_t stamp_ = 0;
+        };
+        const std::pair<VkBuffer, VkDeviceSize>* find(uint64_t address, uint64_t size, Miss* miss = nullptr) {
             for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
                 Slot& e = slots_[i];
-                if (e.epoch != epoch_) return nullptr;
+                if (e.epoch != epoch_) {
+                    if (miss) { miss->target_ = &e; miss->stamp_ = stamp(address, size); }
+                    return nullptr;
+                }
                 if (e.address == address && e.size == size) {
                     if (e.invalidations != invalidations_) {
-                        if (stamp(address, size) != e.stamp) return nullptr;
+                        const uint64_t current = stamp(address, size);
+                        if (current != e.stamp) {
+                            if (miss) { miss->target_ = &e; miss->stamp_ = current; }
+                            return nullptr;
+                        }
                         e.invalidations = invalidations_;
                     }
                     return &e.value;
                 }
             }
             return nullptr;
+        }
+        bool insert(const Miss& miss, uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
+            if (!miss.target_) return false;
+            *miss.target_ = {address, size, epoch_, miss.stamp_, invalidations_, {buffer, offset}};
+            return true;
         }
         bool insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
             for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
@@ -2284,6 +2356,10 @@ private:
     Staging::Alloc mixed_indices_{};
     uint64_t mixed_indices_capacity_ = 0;
     uint64_t overlay_revision_ = 0;
+    uint64_t ownership_epoch_=1;
+    struct ResolvedStream{uint64_t address{},size{},submit{},owned{},generation{},mapped{},descriptor{},copies{};VkBuffer buffer{};VkDeviceSize offset{};int kind{};bool allow{};};
+    std::array<ResolvedStream,128> resolved_streams_{};
+
     struct MixedRead {
         Staging::Alloc allocation{};
         std::vector<uint64_t> pages, overlays;
@@ -2310,6 +2386,7 @@ private:
     uint32_t overlay_filter_[1 << 16] = {};
     static size_t overlay_slot(uint64_t granule) { return static_cast<size_t>((granule * 0x9E3779B97F4A7C15ULL) >> 48); }
     void filter_overlay(uint64_t address, uint64_t size, int delta) {
+        ++ownership_epoch_;
         for (uint64_t g = address >> 16, end = (address + std::max<uint64_t>(size, 1) - 1) >> 16; g <= end; g++)
             overlay_filter_[overlay_slot(g)] += delta;
     }
@@ -2367,6 +2444,7 @@ private:
     // Hueco para un overlay de need bytes (ver make_overlay); false sin sitio. size: para el perfil.
     bool alloc_overlay_slot(VkDeviceSize need, Staging::Alloc* a, VkDeviceSize* slot_size, uint64_t size);
     void clear_overlays() {
+        ++ownership_epoch_;
         overlays_.clear();
         overlay_free_.clear();  // sus huecos son de la arena que se vacía
         memset(overlay_filter_, 0, sizeof overlay_filter_);
@@ -2438,9 +2516,30 @@ private:
         DrawStorageResources storage;
         std::vector<DrawBufferBinding> buffers;
         std::vector<BoundImage> images;
+        std::vector<SampledSlot> sampled_slots;
+        DescriptorPool* textures = nullptr;
+        DescriptorPool* samplers = nullptr;
+        uint64_t pool_retirements = 0;
+        uint64_t sample_epoch = 1;
+        bool has_sampled_slots = false, separate_tables = false, fixed_samplers = false;
         bool writes_storage = false;
         bool wants_bindless = false;
     } draw_resources_;
+    struct ImageDecl { const Resource* r; Stage s; SampleDecl sample{}; };
+    struct CachedDrawPlan { DrawResourcePlan data; std::vector<ImageDecl> images;
+        size_t vector_bytes() const { return images.capacity()*sizeof(ImageDecl)+data.buffers.capacity()*sizeof(DrawBufferBinding); }
+    };
+    using ProgramPlans=program_plan::Cache<kStages,CachedDrawPlan>;
+    ProgramPlans program_plans_;
+    program_plan::Resident<ProgramPlans::Key,CachedDrawPlan> resident_plans_;
+    bool resident_enabled_=false;
+    const DrawResourcePlan* selected_plan_=&draw_resources_;
+    bool plan_enabled_=false;
+    DrawResourcePlan verify_plan_;
+    uint64_t plan_builds_=0,plan_same_=0,plan_switch_=0,plan_checks_=0;
+    template<class Images>
+    void build_draw_resources(DrawResourcePlan& plan,Images& images,const ProgramStage* vertex);
+
     struct UniformCopy {
         uint64_t address = 0, revision = 0;
         VkDescriptorBufferInfo info{};
@@ -2448,7 +2547,9 @@ private:
     static constexpr size_t kUniformBanks = std::extent_v<decltype(nvnshader::Translated::constant_buffer_used)>;
     std::array<std::array<UniformCopy, kUniformBanks>, kStages> last_uniform_{};
     VkDescriptorBufferInfo graphics_uniform(const DrawBufferBinding& binding, VkDeviceSize alignment);
+    VkDescriptorBufferInfo graphics_uniform_baseline(const DrawBufferBinding& binding, VkDeviceSize alignment);
     void prepare_draw_resources(const ProgramStage* vertex);
+    bool prepare_sampled_slots();
     bool prepare_draw_overlays(const DrawStorageResources& storage, bool writes_storage, VkDeviceSize storage_alignment);
     // Lo mismo antes de los descriptores de un dispatch: una unión en su bucle tiraría el overlay al que apunta el
     // descriptor ya grabado de otro SSBO del mismo dispatch (lo que escribiera ahí se perdería).
@@ -2509,7 +2610,32 @@ private:
 public:
     // Precarga (program.cpp): calienta la caché del driver para un compute recién traducido.
     void prefetch_compute(const ProgramStage& cs);
-    void invalidate_draw_resources() { draw_resources_.vertex = nullptr; }
+    void retire_draw_plans(uint64_t generation) {
+        resident_plans_.release(generation);
+        forget_draw_plan();
+    }
+    void invalidate_draw_resources() {
+        resident_plans_.clear();
+        forget_draw_plan();
+    }
+    void forget_draw_plan() {
+        resident_plans_.forget_current();
+        program_plans_.clear();
+        selected_plan_=&draw_resources_;
+        draw_resources_.vertex=nullptr;
+    }
+    void report_plan_step(){
+        if(next_test::active && next_test::frames==19)
+            fprintf(stderr,"RESIDENT_PLAN phase=%d arm=%d entries=%zu bytes=%zu peak_entries=%zu peak_bytes=%zu retired=%zu\n",
+                    next_test::phase,next_test::arm,resident_plans_.count(),resident_plans_.bytes(),
+                    resident_plans_.peak_count,resident_plans_.peak_bytes,resident_plans_.retired);
+        if(next_test::active && next_test::frames==19)
+            fprintf(stderr,"NEXT_PLAN phase=%d arm=%d builds=%llu same=%llu switched=%llu checks=%llu\n",
+                    next_test::phase,next_test::arm,(unsigned long long)plan_builds_,(unsigned long long)plan_same_,
+                    (unsigned long long)plan_switch_,(unsigned long long)plan_checks_);
+        if(!next_test::active || next_test::frames==3 || next_test::frames==19)
+            plan_builds_=plan_same_=plan_switch_=plan_checks_=0;
+    }
 
 private:
     // The submitter keeps the modules, layout and pass alive until the worker publishes its VkResult.
@@ -2979,6 +3105,7 @@ void Executor::begin() {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(cmd_, 0);
     vkBeginCommandBuffer(cmd_, &bi);
+    nvn::threaded::adopt_command_buffer(cmd_);
     recording_ = true;
     // Copias de lectura de lo que escribió el envío anterior, al empezar este (al final de cada command buffer
     // coincidían con pérdidas de la GPU). Se entregan cuando termine este envío.
@@ -3799,6 +3926,8 @@ bool Executor::record_overlay_readbacks() {
 
 bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRanges& flushed) {
     std::lock_guard lock(g_mutex);
+    nvn::threaded::RunScope recording_scope;
+    if (recording_) nvn::threaded::adopt_command_buffer(cmd_);
     if (!ready_ && !init()) return false;
     if (deferred_failed_.load(std::memory_order_acquire) && !publish_virtual_pool(nullptr)) return false;
     if (frame_ == trace_frame_ && !retire_fence_copy(true)) return false;
@@ -3916,10 +4045,19 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     load_period_run_ns_ += run_ns;
     load_period_worst_ns_ = std::max(load_period_worst_ns_, run_ns);
     load_run_ = LoadProf{};
+    if(next_test::active){
+        threaded::drain();auto wt=threaded::take_stats();next_test::worker+=wt.worker_cpu_ns;next_test::wait+=wt.producer_wait_ns;
+        if(next_test::frames>=4){auto& d=next_test::detail;d.commands+=wt.commands;d.record+=wt.worker_record_ns;d.full+=wt.queue_full_wait_ns;d.drain+=wt.drain_wait_ns;d.drains+=wt.drains;}
+        static bool policy_logged=false;if(wt.draws && !policy_logged){fprintf(stderr,"THREAD_POLICY record_mask=%llx submit_mask=%llx nice=%d\n",(unsigned long long)wt.worker_allowed_cpus,(unsigned long long)wt.producer_allowed_cpus,wt.worker_nice);policy_logged=true;}
+        next_test::batches+=wt.batches;next_test::moved+=wt.draws;next_test::critical+=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t0).count();
+        next_test::cpu+=next_test::ns(CLOCK_THREAD_CPUTIME_ID)-(uint64_t(cpu0.tv_sec)*1000000000+cpu0.tv_nsec);
+        next_test::calls+=draws_-draws0;next_test::dispatch+=dispatches_-dispatches0;++next_test::runs;
+    }
     return cpu_publication_ok_;
 }
 
 void Executor::read_flags() {
+    stable_pipeline_=VK_NULL_HANDLE;stable_layout_=nullptr;
     opt_.clear_diferido = !NVN_FLAG("no_deferred_clear");
     opt_.rt_igual = !NVN_FLAG("no_same_rt");
     opt_.barrera_perezosa = !NVN_FLAG("no_lazy_barrier");
@@ -3946,6 +4084,7 @@ void Executor::read_flags() {
     // fragments (0x2/0x4, without 0x1 or 0x8) waits for the fragment stages and not for everything. On Turnip that's
     // the difference between a cache flush and a wait for idle. In a hunt that's over half of the ~200 a frame.
     skip_unordered_barriers_ = NVN_FLAG("barrier_bits");
+    if(next_test::enabled(4))skip_unordered_barriers_=true;
     recycle_overlays_ = !NVN_FLAG("no_overlay_gaps");
     patch_overlays_ = !NVN_FLAG("no_patch_overlays");
     keep_gpu_overlays_ = !NVN_FLAG("no_keep_overlays");
@@ -3966,7 +4105,20 @@ void Executor::read_flags() {
     templates_ = NVN_FLAG("templates");
     skip_set1_ = !NVN_FLAG("no_skip_set1");
     memo_layout_ = !NVN_FLAG("no_layout_memo");
+    const bool resident=next_test::enabled(4096) && next_test::enabled(32768);
+    if (plan_enabled_!=next_test::enabled(4096) || resident_enabled_!=resident) {
+        forget_draw_plan();
+        resident_enabled_=resident;
+        plan_enabled_=next_test::enabled(4096);
+    }
+    static const bool initial_log=[](){
+        if(std::getenv("NVN_TEST_MASK"))fprintf(stderr,"NVN_INITIAL_MASK %d\n",next_test::arm);return true;}();
     buffer_cache_.watch = NVN_FLAG("watch_vertices");
+    if(next_test::enabled(1) && nnsdk::watch::experiment_complete())buffer_cache_.watch=true;
+    opt_resource_mode(next_test::enabled(8));
+    threaded::set_mode(next_test::enabled(128));
+    threaded::set_wide(next_test::enabled(2048));
+    threaded::set_batch_ops(next_test::enabled(8192)?160:next_test::enabled(16384)?16:48);
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
     watch_overlays_ = NVN_FLAG("watch_overlays");
     memo_pipeline_ = !NVN_FLAG("no_pipeline_memo");
@@ -4025,6 +4177,12 @@ void Executor::apply(const Command& c) {
     std::visit(
         [&](const auto& v) {
             using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T,cmd::SetRenderTargets>||std::is_same_v<T,cmd::BindProgram>||
+                          std::is_same_v<T,BlendState>||std::is_same_v<T,ColorState>||std::is_same_v<T,ChannelMaskState>||
+                          std::is_same_v<T,DepthStencilState>||std::is_same_v<T,PolygonState>||std::is_same_v<T,MultisampleState>||
+                          std::is_same_v<T,cmd::BindVertexAttribs>||std::is_same_v<T,cmd::BindVertexStreams>||
+                          std::is_same_v<T,cmd::PrimitiveRestart>||std::is_same_v<T,cmd::PatchSize>)
+                stable_pipeline_=VK_NULL_HANDLE;
             if constexpr (std::is_same_v<T, cmd::SetRenderTargets>) {
                 // Los mismos targets con las mismas vistas: el pase abierto sigue (NieR vuelve a enlazar los suyos).
                 const bool same = opt_.rt_igual && same_targets(v, st_.rt);
@@ -4139,9 +4297,19 @@ void Executor::apply(const Command& c) {
             } else if constexpr (std::is_same_v<T, MultisampleState>) {
                 st_.multisample = v;
             } else if constexpr (std::is_same_v<T, cmd::BindVertexAttribs>) {
-                set_vertex_state(st_.attribs, v.attribs);
+                const auto* prepared=v.prepared && record_prep::enabled() ? v.prepared : nullptr;
+                if (!prepared || prepared_attribs_ != prepared) {
+                    set_vertex_state(st_.attribs, v.attribs);
+                    if (prepared_attribs_ != prepared) vertex_layout_.inputs=UINT32_MAX;
+                    prepared_attribs_=prepared;
+                }
             } else if constexpr (std::is_same_v<T, cmd::BindVertexStreams>) {
-                set_vertex_state(st_.streams, v.streams);
+                const auto* prepared=v.prepared && record_prep::enabled() ? v.prepared : nullptr;
+                if (!prepared || prepared_streams_ != prepared) {
+                    set_vertex_state(st_.streams, v.streams);
+                    if (prepared_streams_ != prepared) vertex_layout_.inputs=UINT32_MAX;
+                    prepared_streams_=prepared;
+                }
             } else if constexpr (std::is_same_v<T, cmd::SetPools>) {
                 if (v.textures.assigned()) st_.texture_pool = v.textures;
                 if (v.samplers.assigned()) st_.sampler_pool = v.samplers;
@@ -4162,7 +4330,10 @@ void Executor::apply(const Command& c) {
                     stages.begin_draw();
                     buffer_cache_.sampled_draw = &stages;
                 }
+                static HuntCpu::Sampler<6> next_sampler;
+                bool bench_draw=next_test::active && !sample && next_sampler.take();auto ns0=bench_draw?next_test::ns(CLOCK_THREAD_CPUTIME_ID):0;
                 draw(v);
+                if(bench_draw){next_test::sdraw_ns+=next_test::ns(CLOCK_THREAD_CPUTIME_ID)-ns0;++next_test::sdraw_count;}
                 if (sample) {
                     stages.end_draw();
                     buffer_cache_.sampled_draw = nullptr;
@@ -5240,6 +5411,40 @@ bool Executor::cpu_texture_changed(Texture& t) {
         }
         return false;
     }
+    if(next_test::enabled(2) && !t.watched && !t.no_watch && !t.gpu_levels && !__atomic_load_n(&t.raw_alias,__ATOMIC_ACQUIRE) && !t.buffer_overlap){
+        const auto size=t.layout.total_size(), address=reinterpret_cast<uintptr_t>(t.storage);
+        if(size>65536 && size<=kStagingChunk && nnsdk::watch::watchable(address,size) && (next_test::enabled(64) || nnsdk::watch::experiment_complete())){
+            struct Watched {uint64_t id=0,base=0,size=0,digest=0;std::vector<uint64_t> pages;};
+            static thread_local std::array<Watched,1024> slots;
+            static thread_local std::vector<std::pair<size_t,size_t>> changes;
+            size_t slot_index=t.serial%slots.size();
+            if(next_test::enabled(64)){
+                static thread_local std::array<uint8_t,512> recent{};
+                const size_t set=t.serial%recent.size(), first=2*set;
+                unsigned way=0;
+                if(slots[first].id!=t.serial){
+                    if(slots[first+1].id==t.serial)way=1;
+                    else if(slots[first].id)way=slots[first+1].id ? 1-recent[set] : 1;
+                }
+                recent[set]=uint8_t(way);slot_index=first+way;
+            }
+            auto& slot=slots[slot_index];
+            if(slot.id!=t.serial || slot.base!=address || slot.size!=size){
+                slot.pages.clear();slot.id=t.serial;slot.base=address;slot.size=size;
+            }
+            changes.clear();
+            bool trust=true;
+            if(next_test::enabled(64))
+                trust=nnsdk::watch::collect_blocks(address,size,slot.pages,changes) != nnsdk::watch::BlockResult::digest;
+            else nnsdk::watch::collect(address,size,slot.pages,&changes);
+            ++next_test::tex_tests;
+            if(trust && changes.empty()){
+                ++next_test::hit;
+                if(next_test::verification && content_hash(t)!=slot.digest)++next_test::bad;
+            }else slot.digest=content_hash(t);
+            return slot.digest!=t.content_hash;
+        }
+    }
     if (!prof_timing_) return content_hash(t) != t.content_hash;
     const auto t0 = std::chrono::steady_clock::now();
     const bool changed = content_hash(t) != t.content_hash;
@@ -5862,6 +6067,7 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
         crumb_begin('p', label);
     }
     note_gpu_work();
+    stable_pipeline_=VK_NULL_HANDLE;
     vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
     targets_changed_ = false;
     if (fallback && load_clear)
@@ -6448,7 +6654,8 @@ void Executor::clear_texture(const cmd::ClearTexture& c) {
 
 // --- Draws ---
 
-bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp) {
+bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp,
+                               SampledSlot* sample) {
     tex = nullptr;
     smp = nullptr;
     v = {};
@@ -6523,17 +6730,23 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
     // En el censo, 158 de 202 pixel shaders; los 111 que leen sombras. <datos>/no_fixed_sampler: como antes.
     const bool fixed = fixed_samplers_ && (r.handle_or >> 20) != 0;
     if (fixed) sampler_id = (combined ? handle_sampler_id(handle) : 0) | (r.handle_or >> 20);
-    if (st_.texture_pool) {
+    if (sample) {
+        const auto& plan = draw_resources_;
+        sample->image = plan.textures ? plan.textures->texture_at(texture_id) : TexturePoolEntry{};
+        sample->sampler = plan.samplers ? plan.samplers->sampler_ref_at(sampler_id) : ResourceRef<Sampler>{};
+        tex = sample->image.texture.get();
+        v = sample->image.view;
+        smp = sample->sampler.get();
+    } else if (st_.texture_pool) {
         const auto e = st_.texture_pool->texture_at(texture_id);
         tex = e.texture;
         v = e.view;
     }
-    if (st_.sampler_pool) smp = st_.sampler_pool->sampler_at(sampler_id);
+    if (!sample && st_.sampler_pool) smp = st_.sampler_pool->sampler_at(sampler_id);
     if (fixed) log_sampler_once(sampler_id, smp, "fijo del shader");
     // DEPURACIÓN: qué texturas muestrean los primeros draws.
-    static int logged = 0;
-    if (logged < 16 || (frame_ == trace_frame_ && traced_draws_ < trace_cap())) {
-        logged++;
+    if (sample_debug_logs_ < 16 || (frame_ == trace_frame_ && traced_draws_ < trace_cap())) {
+        sample_debug_logs_++;
         std::string hex;
         char buf[4];
         if (tex && tex->storage)
@@ -6737,10 +6950,45 @@ bool Executor::prepare_shader_view(Texture& t, const TextureViewDesc& v, ViewUse
     return prepare_contents(t, PriorContents::Preserve);
 }
 
-bool Executor::prepare_shader_image(const ProgramStage& ps, BoundImage& b) {
-    if (b.r->kind == Resource::Image) resolve_image(b.s, ps, *b.r, b.tex, b.view);
+bool Executor::prepare_shader_image(const ProgramStage& ps, BoundImage& b, SampledSlot* sample) {
+    if (sample) {
+        const auto& slots = *sample->bindings;
+        const auto t = sample->texture_slot, s = sample->sampler_slot;
+        // Read the publication before looking up either slot. A writer which
+        // publishes during a lookup forces a fresh lookup on the next use.
+        const uint64_t publication = g_sampled_pool_publication.load(std::memory_order_acquire);
+        if (sample->publication == publication && sample->epoch == draw_resources_.sample_epoch &&
+            sample->texture_handle == slots.textures[t] &&
+            sample->combined_handle == slots.combined_textures[t] && sample->combined == slots.combined[t] &&
+            sample->sampler_handle == slots.samplers[s]) {
+            // A slot can retire without a new descriptor publication.
+            b.tex = sample->image.texture.get();
+            b.view = sample->image.view;
+            b.smp = sample->sampler.get();
+        } else {
+            resolve_texture(b.s, *b.r, b.tex, b.view, b.smp, sample);
+            sample->publication = publication;
+            sample->epoch = draw_resources_.sample_epoch;
+            sample->texture_handle = slots.textures[t];
+            sample->combined_handle = slots.combined_textures[t];
+            sample->combined = slots.combined[t];
+            sample->sampler_handle = slots.samplers[s];
+            sample->ready_submit=0;
+        }
+    } else if (b.r->kind == Resource::Image) resolve_image(b.s, ps, *b.r, b.tex, b.view);
     else resolve_texture(b.s, *b.r, b.tex, b.view, b.smp);
     if (!b.tex) return true;
+    if(sample && sample->ready_submit==submit_index_ && sample->serial==b.tex->serial
+       && sample->version==b.tex->content_version && sample->ready_image==b.tex->image && b.tex->image
+       && sample->residency==b.tex->residency.revision && sample->events==texture_events_
+       && !g_texel_writes.load(std::memory_order_acquire) && !__atomic_load_n(&b.tex->mapping_changed,__ATOMIC_ACQUIRE)
+       && pending_clears_.empty() && !deferred_submit_.load(std::memory_order_acquire) && !deferred_failed_.load(std::memory_order_acquire)
+       && b.tex->uploaded && b.tex->checked_frame==frame_ && (!b.tex->watched || b.tex->watch_submit==submit_index_)){
+        ++next_test::view_hits;
+        if(!next_test::verification){b.view=sample->selected;return true;}
+        auto check=b.view;
+        if(!select_shader_target(*b.tex,b.r->texture_type,check)||memcmp(&check,&sample->selected,sizeof(check)))++next_test::bad;
+    }
     if (!select_shader_target(*b.tex, b.r->texture_type, b.view)) {
         b.tex = nullptr;
         return true;
@@ -6753,6 +7001,8 @@ bool Executor::prepare_shader_image(const ProgramStage& ps, BoundImage& b) {
         check_astc(*b.tex);
         begin();
     }
+    if(sample){sample->ready_submit=submit_index_;sample->serial=b.tex->serial;sample->version=b.tex->content_version;
+        sample->ready_image=b.tex->image;sample->residency=b.tex->residency.revision;sample->events=texture_events_;sample->selected=b.view;}
     return true;
 }
 
@@ -7417,6 +7667,13 @@ static uint32_t take_location(uint32_t& used) {
 void Executor::prepare_vertex_layout(uint32_t inputs, bool dynamic) {
     vertex_layout_ = {};
     vertex_layout_.inputs = inputs;
+    prepared_layout_=nullptr;
+    if(record_prep::enabled() && prepared_attribs_ && prepared_streams_){
+        prepared_layout_=recorded_layout_cache_.get(prepared_attribs_,prepared_streams_,inputs,dynamic);
+        memcpy(vertex_layout_.pipeline_attribs,prepared_layout_->pipeline,sizeof(vertex_layout_.pipeline_attribs));
+        memcpy(vertex_layout_.extent,prepared_layout_->extent,sizeof(vertex_layout_.extent));
+        return;
+    }
     for (uint32_t used = inputs; used;) {
         const auto k = take_location(used);
         const auto a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
@@ -7914,11 +8171,11 @@ bool Executor::update_draw_template(Layout& l, VkDescriptorSet set, const DrawDe
     if (!create || !update || !destroy || l.template_failed) return false;
     if (!l.update_template) {
         std::vector<VkDescriptorUpdateTemplateEntry> entries;
-        entries.reserve(draw_resources_.buffers.size() + draw_resources_.images.size());
+        entries.reserve(selected_plan_->buffers.size() + draw_resources_.images.size());
         auto add = [&](const Resource& r) {
             entries.push_back({r.binding, 0, 1, descriptor_type(r, l.dynamic), entries.size() * sizeof(DrawDescriptor), sizeof(DrawDescriptor)});
         };
-        for (const auto& b : draw_resources_.buffers) add(*b.resource);
+        for (const auto& b : selected_plan_->buffers) add(*b.resource);
         for (const auto& b : draw_resources_.images) add(*b.r);
         VkDescriptorUpdateTemplateCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
         ci.descriptorUpdateEntryCount = static_cast<uint32_t>(entries.size());
@@ -8174,6 +8431,53 @@ VkDescriptorBufferInfo Executor::graphics_uniform(const DrawBufferBinding& bindi
     if (range.address) note_read(2, range.address, range.size);
     const bool guest = range.address && range.size;
     UniformCopy* last = nullptr;
+    CopiedTable::Miss miss;
+    if (guest) {
+        VkDeviceSize offset;
+        // A GPU write can acquire this range within the same submission.
+        if (const auto* ov = find_overlay(range.address, size, &offset))
+            return {ov->buffer, offset, size};
+        if (bank < last_uniform_[s].size()) {
+            last = &last_uniform_[s][bank];
+            // CopiedTable invalidation or a new staging epoch sends us back through its page stamps.
+            if (last->address == range.address && last->info.range == size && last->revision == copied_.revision())
+                return last->info;
+        }
+        if (const auto* hit = copied_.find(range.address, size, &miss)) {
+            VkDescriptorBufferInfo info{hit->first, hit->second, size};
+            if (last) *last = {range.address, copied_.revision(), info};
+            return info;
+        }
+    }
+    auto a = staging_->alloc_uniform(size, alignment);
+    if (!a.data) return {};
+    if (guest) {
+        const auto* source = reinterpret_cast<const void*>(range.address);
+        if (size == 16) memcpy(a.data, source, 16);
+        else if (size == 64) memcpy(a.data, source, 64);
+        else memcpy(a.data, source, size);
+    } else memset(a.data, 0, size);
+    prof_copied_bytes_ += size;
+    VkDescriptorBufferInfo info{a.buffer, a.offset, size};
+    if (guest && copied_.insert(miss, range.address, size, a.buffer, a.offset) && last)
+        *last = {range.address, copied_.revision(), info};
+    return info;
+}
+
+VkDescriptorBufferInfo Executor::graphics_uniform_baseline(const DrawBufferBinding& binding, VkDeviceSize alignment) {
+    const int s = binding.stage;
+    const uint32_t bank = binding.resource->cbuf_index;
+    if (bank == 0 || bank == kTextureHandleBank) {
+        const uint32_t size = std::min(binding.size_limit, bank == 0 ? uint32_t(kGraphicsDriverSize) : 0x700u);
+        auto a = bank == 0 ? graphics_c0(size, alignment) : graphics_c2(s, size, alignment);
+        return a.data ? VkDescriptorBufferInfo{a.buffer, a.offset, size} : VkDescriptorBufferInfo{};
+    }
+    BufferRange range = binding.guest_binding ? *binding.guest_binding : BufferRange{};
+    if (bank == kShaderConstantsBank) range = {st_.stages[s]->constants, st_.stages[s]->constants_size};
+    const VkDeviceSize size = std::min<VkDeviceSize>(range.size ? range.size : 256, binding.size_limit);
+    if (range.address) note_read(2, range.address, range.size);
+    const bool guest = range.address && range.size;
+    UniformCopy* last = nullptr;
     if (guest) {
         VkDeviceSize offset;
         // A GPU write can acquire this range within the same submission.
@@ -8259,12 +8563,14 @@ void Executor::emit_dynamic_state(const VkContext& context, bool all) {
     dynamic_dirty_ = false;
 }
 
-void Executor::prepare_draw_resources(const ProgramStage* vertex) {
-    auto& plan = draw_resources_;
+template<class Images>
+void Executor::build_draw_resources(DrawResourcePlan& plan,Images& images,const ProgramStage* vertex) {
     plan.vertex = vertex;
     plan.storage = {};
     plan.buffers.clear();
-    plan.images.clear();
+    images.clear();
+    plan.sampled_slots.clear();
+    plan.has_sampled_slots = false;
     plan.writes_storage = false;
     plan.wants_bindless = false;
     for (int s = 0; s < kStages; ++s) {
@@ -8294,7 +8600,21 @@ void Executor::prepare_draw_resources(const ProgramStage* vertex) {
                 plan.buffers.push_back({&r, bound ? &st_.bindings[s].storage[slot] : nullptr, kStagingChunk,
                                         static_cast<uint8_t>(s), static_cast<int8_t>(bound ? int(slot) : -1)});
             } else if (!r.set && (r.kind == Resource::Texture || r.kind == Resource::Image)) {
-                plan.images.push_back({&r, static_cast<Stage>(s)});
+                images.push_back({&r, static_cast<Stage>(s)});
+                auto& sample = [&]() -> SampleDecl& {
+                    if constexpr (std::is_same_v<typename Images::value_type, ImageDecl>)
+                        return images.back().sample;
+                    else return plan.sampled_slots.emplace_back();
+                }();
+                if (r.kind == Resource::Texture && r.cbuf_index == kTextureHandleBank &&
+                    r.cbuf_offset >= kTextureHandleBase && r.cbuf_offset < kTextureHandleBase + 24 * 8) {
+                    sample.bindings = &st_.bindings[s];
+                    sample.texture_slot = (r.cbuf_offset - kTextureHandleBase) / 8;
+                    sample.sampler_slot = r.has_secondary && r.secondary_cbuf_offset >= kSamplerHandleBase
+                        ? std::min<uint32_t>((r.secondary_cbuf_offset - kSamplerHandleBase) / 8, kMaxTextures - 1)
+                        : sample.texture_slot;
+                    plan.has_sampled_slots = true;
+                }
             }
         }
         if (first_storage) {
@@ -8304,12 +8624,93 @@ void Executor::prepare_draw_resources(const ProgramStage* vertex) {
     }
 }
 
+bool Executor::prepare_sampled_slots() {
+    auto& plan = draw_resources_;
+    if (!plan.has_sampled_slots || frame_ == trace_frame_ || sample_debug_logs_ < 16) return false;
+    auto* texture_pool = st_.texture_pool.get();
+    auto* sampler_pool = st_.sampler_pool.get();
+    const uint64_t retired = ResourceSlots<DescriptorPool>::retirements();
+    if (texture_pool != plan.textures || sampler_pool != plan.samplers || retired != plan.pool_retirements ||
+        separate_tables_ != plan.separate_tables || fixed_samplers_ != plan.fixed_samplers) {
+        ++plan.sample_epoch;
+        plan.textures = texture_pool;
+        plan.samplers = sampler_pool;
+        plan.pool_retirements = retired;
+        plan.separate_tables = separate_tables_;
+        plan.fixed_samplers = fixed_samplers_;
+    }
+    return true;
+}
+
+void Executor::prepare_draw_resources(const ProgramStage* vertex) {
+    stable_layout_=nullptr;
+    if(!plan_enabled_){
+        build_draw_resources(draw_resources_,draw_resources_.images,vertex);
+        if(next_test::active) ++plan_builds_;
+        return;
+    }
+    ProgramPlans::Key key;
+    for(int s=0;s<kStages;++s){
+        if(!st_.stages[s]) continue;
+        key.stage[s]=reinterpret_cast<uintptr_t>(st_.stages[s]);
+        key.link[s]=st_.stage_generation[s];
+    }
+    program_plan::Lookup result;
+    auto build=[&](CachedDrawPlan& p){ build_draw_resources(p.data,p.images,vertex); };
+    const auto& cached=resident_enabled_ ? resident_plans_.select(key,build,result) : program_plans_.select(key,build,result);
+    if(result!=program_plan::Lookup::same){
+        auto& scratch=draw_resources_.images;
+        scratch.resize(cached.images.size());
+        for(size_t i=0;i<scratch.size();++i){
+            scratch[i].r=cached.images[i].r;
+            scratch[i].s=cached.images[i].s;
+        }
+    }
+    program_plan::reset_samples<SampleDecl>(cached.images,draw_resources_.sampled_slots);
+    draw_resources_.has_sampled_slots=cached.data.has_sampled_slots;
+    selected_plan_=&cached.data;
+    draw_resources_.vertex=vertex;
+    if(next_test::active){
+        if(result==program_plan::Lookup::rebuilt) ++plan_builds_;
+        else if(result==program_plan::Lookup::same) ++plan_same_;
+        else ++plan_switch_;
+    }
+    if(!next_test::verification) return;
+    ++plan_checks_;
+    build_draw_resources(verify_plan_,verify_plan_.images,vertex);
+    const auto& ref=verify_plan_;
+    const auto& got=cached.data;
+    bool ok=ref.vertex==got.vertex && ref.writes_storage==got.writes_storage && ref.wants_bindless==got.wants_bindless &&
+            ref.storage.stages==got.storage.stages && ref.buffers.size()==got.buffers.size() &&
+            ref.images.size()==draw_resources_.images.size();
+    for(int s=0;ok && s<kStages;++s)
+        ok=ref.storage.ranges[s].data()==got.storage.ranges[s].data() &&
+           ref.storage.ranges[s].size()==got.storage.ranges[s].size();
+    for(size_t i=0;ok && i<ref.buffers.size();++i){
+        const auto &a=ref.buffers[i],&b=got.buffers[i];
+        ok=a.resource==b.resource && a.guest_binding==b.guest_binding && a.size_limit==b.size_limit &&
+           a.stage==b.stage && a.storage_slot==b.storage_slot;
+    }
+    for(size_t i=0;ok && i<ref.images.size();++i)
+        ok=ref.images[i].r==draw_resources_.images[i].r && ref.images[i].s==draw_resources_.images[i].s;
+    ok=ok && ref.has_sampled_slots==draw_resources_.has_sampled_slots &&
+       ref.sampled_slots.size()==draw_resources_.sampled_slots.size() &&
+       ref.sampled_slots.size()==ref.images.size();
+    for(size_t i=0;ok && i<ref.sampled_slots.size();++i){
+        const auto &a=ref.sampled_slots[i],&b=draw_resources_.sampled_slots[i];
+        ok=a.bindings==b.bindings && a.texture_slot==b.texture_slot && a.sampler_slot==b.sampler_slot &&
+           a.epoch==b.epoch && a.publication==b.publication && a.ready_submit==b.ready_submit;
+    }
+    if(!ok) ++next_test::bad;
+}
+
 void Executor::draw(const cmd::Draw& in) {
     if (!st_.render_enabled) {
         if (frame_ == trace_frame_) prof_disabled_draws_++;
         return;
     }
     if (st_.pending_stages) {
+        stable_pipeline_=VK_NULL_HANDLE;stable_layout_=nullptr;
         LoadTimer timer(*this, kLdShader);
         while (st_.pending_stages) {
             const int s = std::countr_zero(st_.pending_stages);
@@ -8652,8 +9053,8 @@ void Executor::draw(const cmd::Draw& in) {
     const uint32_t vertex_inputs = vs->shader.input_generics & 0xffff;
     // 1. Texturas: crear y subir lo que falte (las subidas van fuera del render pass).
     if (draw_resources_.vertex != vs) prepare_draw_resources(vs);
-    auto& plan = draw_resources_;
-    auto& textures = plan.images;
+    const auto& plan = *selected_plan_;
+    auto& textures = draw_resources_.images;
     if (loading_armed_) loading_matches_.clear();
     // Para la barrera aplazada (nvn_barrier): ¿escribe storage este draw? ¿muestrea un adjunto del pase abierto?
     // writes_target (merged_passes): escribe como imagen un adjunto del pase (uno de los añadidos: el juego no lo tiene de
@@ -8662,10 +9063,13 @@ void Executor::draw(const cmd::Draw& in) {
     const bool wants_bindless = plan.wants_bindless;
     const auto& storage = plan.storage;
     bool samples_target = false, writes_target = false;
-    for (BoundImage& b : textures) {
-        // Pool entries, feedback views and storage targets are resolved again for every draw.
+    const bool reuse_samples = next_test::enabled(512) && prepare_sampled_slots();
+    for (size_t i = 0; i < textures.size(); ++i) {
+        auto& b = textures[i];
+        auto& sample = draw_resources_.sampled_slots[i];
         b = BoundImage{b.r, b.s};
-        if (!prepare_shader_image(*st_.stages[static_cast<int>(b.s)], b)) { skip_draw(8); return; }
+        if (!prepare_shader_image(*st_.stages[static_cast<int>(b.s)], b,
+                                  reuse_samples && sample.bindings ? &sample : nullptr)) { skip_draw(8); return; }
         if (b.tex && in_render_pass_ && (pending_barrier_ || opt_.rt_igual || merge_passes_))
             samples_target = samples_target || pass_overlaps(b, opt_.solo_escritos);
         if (merge_passes_ && b.tex && in_render_pass_ && b.r->kind == Resource::Image && b.r->is_written && pass_overlaps(b, false))
@@ -8817,7 +9221,7 @@ void Executor::draw(const cmd::Draw& in) {
 
     // A stream is shared by all its attributes. Its last fetch ends at the last
     // attribute's end, which may be on either side of the stride boundary.
-    if (vertex_layout_.inputs != vertex_inputs)
+    if (vertex_layout_.inputs != vertex_inputs || bool(prepared_layout_) != (prepared_attribs_ && prepared_streams_ && record_prep::enabled()))
         prepare_vertex_layout(vertex_inputs, context.vertex_input_dynamic_state);
     struct VertexSource {
         VkBuffer buffer{};
@@ -8831,9 +9235,9 @@ void Executor::draw(const cmd::Draw& in) {
     bool gpu_vertices = false;
     for (uint32_t used = vertex_inputs; used;) {
         const auto k = take_location(used);
-        const auto a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
+        const auto a = prepared_layout_ ? prepared_layout_->a->raw[k] : k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
         BufferRange range = a.stream < kMaxVertexBuffers ? st_.vertex_buffers[a.stream] : BufferRange{};
-        const auto stream = a.stream < st_.streams.size() ? st_.streams[a.stream] : VertexStreamState{};
+        const auto stream = prepared_layout_ ? prepared_layout_->per_location[k] : a.stream < st_.streams.size() ? st_.streams[a.stream] : VertexStreamState{};
         const uint64_t skip = stream.divisor ? 0 : uint64_t{first_vertex} * stream.stride;
         if (!range.address || skip >= range.size || a.offset >= range.size - skip) {
             if (!zero_buffer) {
@@ -8892,7 +9296,13 @@ void Executor::draw(const cmd::Draw& in) {
         b.tex = sample_source(*b.tex, b.view, b.r->kind == Resource::Image ? ViewUse::Storage : ViewUse::Sampled, attachments);
         if (!b.tex) { skip_draw(8); return; }
     }
-    Layout* early_layout = wants_bindless && fast_bindless_ ? &layout(st_.stages) : nullptr;  // su set 1 ya está en él
+    auto current_layout = [&]() -> Layout& {
+        if(!next_test::enabled(16) || per_stage_keys_ || !memo_layout_)return layout(st_.stages);
+        if(!stable_layout_)stable_layout_=&layout(st_.stages);
+        else if(next_test::verification && stable_layout_!=&layout(st_.stages))++next_test::bad;
+        return *stable_layout_;
+    };
+    Layout* early_layout = wants_bindless && fast_bindless_ ? &current_layout() : nullptr;  // su set 1 ya está en él
     if (early_layout && prof_timing_) fine_.bindless_fast++;
     const VkDescriptorSet bindless = wants_bindless ? [&] {
         LoadTimer timer(*this, kLdBindless);
@@ -8932,7 +9342,7 @@ void Executor::draw(const cmd::Draw& in) {
         if (st_.viewport.width >= 320) scene_vp_min_w_ = std::min(scene_vp_min_w_, static_cast<int>(st_.viewport.width));
     }
     prof_split(2, prof_s);
-    Layout& l = early_layout ? *early_layout : layout(st_.stages);
+    Layout& l = early_layout ? *early_layout : current_layout();
     // DEPURACIÓN: NIER_SIN_BLEND="a,b": esos draws del frame trazado se dibujan sin mezcla (se ve su color tal cual).
     // NIER_SIN_DEPTH: esos, sin depth test.
     const auto saved_blend = st_.color.blend_enable;
@@ -8962,7 +9372,21 @@ void Executor::draw(const cmd::Draw& in) {
         }
     }
     const bool face_probed = p != VK_NULL_HANDLE;
-    if (!p) p = pipeline(d, rp_, l, rp_color_count_, rp_samples_);
+    if (!p){
+        const auto* g=st_.stages[static_cast<int>(Stage::Geometry)];
+        const bool skip=g && g->compaction_gs;
+        const bool use=next_test::enabled(16) && memo_pipeline_ && !per_stage_keys_ && !prof_count_stage_keys_
+                     && !loading_armed_ && !prof_timing_ && frame_!=trace_frame_;
+        if(use && stable_pipeline_ && stable_vs_==vs && stable_primitive_==d.primitive && stable_index_==d.index_type && stable_skip_gs_==skip
+                && !memcmp(&stable_effective_depth_, &st_.depth_stencil,sizeof(st_.depth_stencil))){
+            p=stable_pipeline_;++next_test::hit;
+            if(next_test::verification && p!=pipeline(d,rp_,l,rp_color_count_,rp_samples_))++next_test::bad;
+        }else{
+            p=pipeline(d,rp_,l,rp_color_count_,rp_samples_);
+            stable_pipeline_=use?p:VK_NULL_HANDLE;stable_vs_=vs;stable_primitive_=d.primitive;stable_index_=d.index_type;stable_skip_gs_=skip;
+            stable_effective_depth_=st_.depth_stencil;
+        }
+    }
     st_.color.blend_enable = saved_blend;
     st_.depth_stencil = saved_depth;
     if (!p) {
@@ -9008,10 +9432,11 @@ void Executor::draw(const cmd::Draw& in) {
     const char* particle_source = nullptr;
     bool particle_guest = false;
     Overlay::Producer particle_producer{};
+    const bool fast_ubo = fast_ubo_miss.load(std::memory_order_relaxed);
     for (const auto& binding : plan.buffers) {
         const Resource& r = *binding.resource;
         if (r.kind == Resource::UniformBuffer) {
-            const auto info = graphics_uniform(binding, ubo_align);
+            const auto info = fast_ubo ? graphics_uniform(binding, ubo_align) : graphics_uniform_baseline(binding, ubo_align);
             if (!info.buffer) return;
             push_buffer(info.buffer, info.offset, info.range);
             continue;
@@ -9285,7 +9710,14 @@ void Executor::draw(const cmd::Draw& in) {
     if (cpu) cpu->mark(HuntCpu::Emit);
     const bool all = !dynamic_valid_;
     if (all || dynamic_dirty_) emit_dynamic_state(context, all);
-    if (context.vertex_input_dynamic_state && (all || vertex_layout_.pending_bind)) {
+    if (prepared_layout_ && context.vertex_input_dynamic_state && (all || vertex_layout_.pending_bind)) {
+        const auto& j=*prepared_layout_;
+        if(all || j.print!=bound_vertex_input_){
+            vkCmdSetVertexInputEXT(cmd_,j.n,j.binds,j.n,j.attrs);
+            bound_vertex_input_=j.print;
+        }
+        vertex_layout_.pending_bind=false;
+    } else if (context.vertex_input_dynamic_state && (all || vertex_layout_.pending_bind)) {
         // The vertex layout, as make_graphics_pipeline would bake it: each generic the vertex shader reads at its
         // location, a binding of its own (its own buffer: see the vertices below), offset 0
         VkVertexInputBindingDescription2EXT binds[16];
@@ -10338,8 +10770,23 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
 bool Executor::read_vertex_stream(BufferRange range, bool allow_mirror, VkBuffer& buffer, VkDeviceSize& offset,
                                   bool& gpu_vertices, bool reuse_snapshot) {
     note_read(0, range.address, range.size);
+    auto enabled=next_test::enabled(1024);
+    auto& memo=resolved_streams_[((range.address>>6)^range.size^(range.address>>15))%resolved_streams_.size()];
+    auto epoch=g_mapping_serial.load(std::memory_order_acquire);
+    bool hit=enabled && memo.address==range.address && memo.size==range.size && memo.allow==allow_mirror
+          && memo.submit==submit_index_ && memo.owned==ownership_epoch_ && memo.generation==buffer_cache_.generation()
+          && memo.mapped==epoch && memo.descriptor==descriptor_epoch_ && memo.copies==copied_.revision()
+          && !deferred_submit_.load(std::memory_order_acquire) && !deferred_failed_.load(std::memory_order_acquire);
+    auto store=[&](VkBuffer buf,VkDeviceSize off,int kind){
+        if(hit && next_test::verification && (memo.buffer!=buf||memo.offset!=off||memo.kind!=kind))++next_test::bad;
+        if(enabled)memo={range.address,range.size,submit_index_,ownership_epoch_,buffer_cache_.generation(),epoch,descriptor_epoch_,copied_.revision(),buf,off,kind,allow_mirror};};
+    if(hit){++next_test::stream_hits;if(!next_test::verification){
+        if(memo.kind==3){if(const Mirror* m=mirror(range.address,range.size,&offset)){buffer=m->buffer;return true;}}
+        else{buffer=memo.buffer;offset=memo.offset;gpu_vertices=memo.kind==2;return true;}
+    }}
+
     if (const Overlay* o = find_overlay(range.address, range.size, &offset)) {
-        buffer = o->buffer;
+        buffer = o->buffer;store(buffer,offset,2);
     } else if (!gather_overlays(range.address, range.size, &buffer, &offset, nullptr, nullptr, reuse_snapshot)) {
         return false;
     }
@@ -10349,12 +10796,12 @@ bool Executor::read_vertex_stream(BufferRange range, bool allow_mirror, VkBuffer
     }
     if ((allow_mirror || range.size > kStagingChunk) && range.size >= kMirrorMin) {
         if (const Mirror* m = mirror(range.address, range.size, &offset)) {
-            buffer = m->buffer;
+            buffer = m->buffer;store(buffer,offset,3);
             return true;
         }
     }
     if (const auto* e = buffer_cache_.get(range.address, range.size, -1, submit_index_)) {
-        buffer = e->buffer;
+        buffer = e->buffer;store(buffer,e->offset,1);
         offset = e->offset;
         return true;
     }
@@ -13629,6 +14076,7 @@ std::string describe_memory(const void* p, size_t size) {
 DropStats g_drop_stats;
 void prefetch_compute_pipeline(const ProgramStage& stage) { g_executor.prefetch_compute(stage); }
 void invalidate_draw_resources() { g_executor.invalidate_draw_resources(); }
+void retire_draw_plans(uint64_t generation) { g_executor.retire_draw_plans(generation); }
 
 bool game_gpu_frame(uint64_t& serial, int64_t& ns) {
     const uint64_t now = g_game_gpu_serial.load(std::memory_order_acquire);
@@ -13962,6 +14410,9 @@ void next_frame() {
     g_last_frame_run_ns.store(g_executor.frame_run_ns_, std::memory_order_relaxed);
     g_executor.frame_run_ns_ = 0;
     g_executor.frame_++;
+    g_executor.report_plan_step();
+    next_test::frame(g_executor.frame_,nnsdk::watch::faults(),nnsdk::watch::protects(),g_game_gpu_serial.load(std::memory_order_acquire),g_executor.game_gpu_ns());
+    record_prep::set_enabled(next_test::enabled(256));
     g_executor.profile_frame();
 }
 
