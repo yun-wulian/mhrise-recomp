@@ -1,0 +1,230 @@
+{
+  "readonly_keys": 255,
+  "prewarm": false,
+  "skips": {
+    "title": {
+      "skipped": 0,
+      "by_reason": {},
+      "frames": [],
+      "program_generations": 0
+    },
+    "port_entry": {
+      "skipped": 0,
+      "by_reason": {},
+      "frames": [],
+      "program_generations": 0
+    },
+    "port_end": {
+      "skipped": 0,
+      "by_reason": {},
+      "frames": [],
+      "program_generations": 0
+    }
+  },
+  "actual": {
+    "title": {
+      "progress": {
+        "frame": 210,
+        "shaders_fg": 8,
+        "shaders_bg": 28,
+        "cache_hits": 42,
+        "shader_errors": 0,
+        "graphics_pipelines": 21,
+        "pipeline_errors": 0,
+        "shader_fg_us": 34228,
+        "shader_bg_us": 21848,
+        "pipeline_first_us": 86029,
+        "required_join_us": 7854,
+        "sync_compile_us": 115411,
+        "deferrals": 0
+      },
+      "graphics": {},
+      "completed_before_demand_fraction": null,
+      "observed_demands_for_enqueued_keys": 0,
+      "wall_from_launch_s": 5.1467955999978585
+    },
+    "port_entry": {
+      "progress": {
+        "frame": 2340,
+        "shaders_fg": 47,
+        "shaders_bg": 348,
+        "cache_hits": 1011,
+        "shader_errors": 0,
+        "graphics_pipelines": 394,
+        "pipeline_errors": 0,
+        "shader_fg_us": 2125902,
+        "shader_bg_us": 2354803,
+        "pipeline_first_us": 10666076,
+        "required_join_us": 7418519,
+        "sync_compile_us": 5444923,
+        "deferrals": 0
+      },
+      "graphics": {},
+      "completed_before_demand_fraction": null,
+      "observed_demands_for_enqueued_keys": 0,
+      "wall_from_launch_s": 56.564838100006455
+    },
+    "port_end": {
+      "progress": {
+        "frame": 2640,
+        "shaders_fg": 47,
+        "shaders_bg": 350,
+        "cache_hits": 1015,
+        "shader_errors": 0,
+        "graphics_pipelines": 396,
+        "pipeline_errors": 0,
+        "shader_fg_us": 2125902,
+        "shader_bg_us": 2503009,
+        "pipeline_first_us": 10909568,
+        "required_join_us": 7661937,
+        "sync_compile_us": 5444923,
+        "deferrals": 0
+      },
+      "graphics": {},
+      "completed_before_demand_fraction": null,
+      "observed_demands_for_enqueued_keys": 0,
+      "wall_from_launch_s": 62.27775819999806
+    },
+    "title_to_port": {
+      "progress_delta": {
+        "frame": 2130,
+        "shaders_fg": 39,
+        "shaders_bg": 320,
+        "cache_hits": 969,
+        "shader_errors": 0,
+        "graphics_pipelines": 373,
+        "pipeline_errors": 0,
+        "shader_fg_us": 2091674,
+        "shader_bg_us": 2332955,
+        "pipeline_first_us": 10580047,
+        "required_join_us": 7410665,
+        "sync_compile_us": 5329512,
+        "deferrals": 0
+      },
+      "graphics_delta": {},
+      "wall_s": 51.418042500008596
+    },
+    "port_window": {
+      "progress_delta": {
+        "frame": 300,
+        "shaders_fg": 0,
+        "shaders_bg": 2,
+        "cache_hits": 4,
+        "shader_errors": 0,
+        "graphics_pipelines": 2,
+        "pipeline_errors": 0,
+        "shader_fg_us": 0,
+        "shader_bg_us": 148206,
+        "pipeline_first_us": 243492,
+        "required_join_us": 243418,
+        "sync_compile_us": 0,
+        "deferrals": 0
+      },
+      "graphics_delta": {},
+      "wall_s": 5.7129200999916065
+    }
+  },
+  "previous": {
+    "title": {
+      "progress": {
+        "frame": 180,
+        "shaders_fg": 8,
+        "shaders_bg": 28,
+        "cache_hits": 42,
+        "shader_errors": 0,
+        "graphics_pipelines": 21,
+        "pipeline_errors": 0,
+        "shader_fg_us": 33856,
+        "shader_bg_us": 24368,
+        "pipeline_first_us": 95323,
+        "required_join_us": 8045,
+        "sync_compile_us": 125002,
+        "deferrals": 0
+      },
+      "graphics": {},
+      "completed_before_demand_fraction": null,
+      "observed_demands_for_enqueued_keys": 0,
+      "wall_from_launch_s": 5.106140200005029
+    },
+    "port_entry": {
+      "progress": {
+        "frame": 2310,
+        "shaders_fg": 47,
+        "shaders_bg": 348,
+        "cache_hits": 1011,
+        "shader_errors": 0,
+        "graphics_pipelines": 394,
+        "pipeline_errors": 0,
+        "shader_fg_us": 2112321,
+        "shader_bg_us": 2413693,
+        "pipeline_first_us": 11049177,
+        "required_join_us": 7682108,
+        "sync_compile_us": 5494088,
+        "deferrals": 0
+      },
+      "graphics": {},
+      "completed_before_demand_fraction": null,
+      "observed_demands_for_enqueued_keys": 0,
+      "wall_from_launch_s": 56.34543319999648
+    },
+    "port_end": {
+      "progress": {
+        "frame": 2640,
+        "shaders_fg": 47,
+        "shaders_bg": 348,
+        "cache_hits": 1011,
+        "shader_errors": 0,
+        "graphics_pipelines": 394,
+        "pipeline_errors": 0,
+        "shader_fg_us": 2112321,
+        "shader_bg_us": 2413693,
+        "pipeline_first_us": 11049177,
+        "required_join_us": 7682108,
+        "sync_compile_us": 5494088,
+        "deferrals": 0
+      },
+      "graphics": {},
+      "completed_before_demand_fraction": null,
+      "observed_demands_for_enqueued_keys": 0,
+      "wall_from_launch_s": 61.79308590000437
+    },
+    "title_to_port": {
+      "progress_delta": {
+        "frame": 2130,
+        "shaders_fg": 39,
+        "shaders_bg": 320,
+        "cache_hits": 969,
+        "shader_errors": 0,
+        "graphics_pipelines": 373,
+        "pipeline_errors": 0,
+        "shader_fg_us": 2078465,
+        "shader_bg_us": 2389325,
+        "pipeline_first_us": 10953854,
+        "required_join_us": 7674063,
+        "sync_compile_us": 5369086,
+        "deferrals": 0
+      },
+      "graphics_delta": {},
+      "wall_s": 51.23929299999145
+    },
+    "port_window": {
+      "progress_delta": {
+        "frame": 330,
+        "shaders_fg": 0,
+        "shaders_bg": 0,
+        "cache_hits": 0,
+        "shader_errors": 0,
+        "graphics_pipelines": 0,
+        "pipeline_errors": 0,
+        "shader_fg_us": 0,
+        "shader_bg_us": 0,
+        "pipeline_first_us": 0,
+        "required_join_us": 0,
+        "sync_compile_us": 0,
+        "deferrals": 0
+      },
+      "graphics_delta": {},
+      "wall_s": 5.447652700007893
+    }
+  }
+}

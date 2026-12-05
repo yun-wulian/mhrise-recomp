@@ -1,4 +1,5 @@
-#include "nnsdk/nvn/experiment/record_prep/cold/budget.h"
+#include "nnsdk/nvn/experiment/record_prep/cold/visual/keys.h"
+#include "nnsdk/nvn/experiment/record_prep/cold/visual/budget_visual.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nvnProgram*: el motor usa un programa por etapa. Cada etapa trae su código (dirección de GPU =
 // de CPU, dentro de un memory pool) y su sección de control. Al fijar los shaders se traducen a
@@ -997,6 +998,16 @@ int nvn::translate_or_queue(ProgramStage& stage) {
     return 1;
 }
 
+int nvn::visual_stage_wait(ProgramStage& stage){
+    if(!stage.queued)return 0;
+    std::unique_lock lock(g_async_mutex,std::try_to_lock);
+    if(!lock.owns_lock())return -1; // contended queue ownership: execute baseline path
+    auto ready=[&]{return !g_async_pending.contains(stage.cache_key);};
+    const bool spent=cold_first::frame.used>=cold_first::frame.cap;
+    if(cold_first::frame.bounded(0,ready,[&](auto deadline){return g_async_done.wait_until(lock,deadline,ready);}))return 0;
+    return spent?2:1;
+}
+
 bool nvn::cold_shadow_stage_ready(ProgramStage& stage){
     if(!stage.queued)return true;
     // Queued flags and cache keys stay intact on timeout. The next real bind/draw
@@ -1352,3 +1363,4 @@ NVN_PROC(nvnProgramInitialize);
 NVN_PROC(nvnProgramFinalize);
 NVN_PROC(nvnProgramSetDebugLabel);
 NVN_PROC(nvnProgramSetShaders);
+

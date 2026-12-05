@@ -1,4 +1,5 @@
-#include "nnsdk/nvn/experiment/record_prep/cold/budget.h"
+#include "nnsdk/nvn/experiment/record_prep/cold/visual/keys.h"
+#include "nnsdk/nvn/experiment/record_prep/cold/visual/budget_visual.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Ejecutor: reproduce en Vulkan los comandos que el juego envía a la cola NVN. El estado (render
 // targets, programas, buffers, texturas…) es de la cola y persiste entre listas, como en NVN.
@@ -2505,6 +2506,7 @@ private:
     uint64_t prof_warm_taken_ = 0, prof_warm_waits_ = 0;
     std::optional<PipelineBuild> warm_take(uint64_t h, bool* optional_timeout=nullptr);
     bool deferred_empty_pipeline_ = false;
+#include "nnsdk/nvn/experiment/record_prep/cold/visual/members.inc"
     PipelineBuild await_pipeline(const PipelineFuture& build);
     void warm_up();
 
@@ -7604,8 +7606,13 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             !st_.masks.masks && !st_.depth_stencil.depth_write && !st_.depth_stencil.stencil_test &&
             !st_.stages[static_cast<int>(Stage::Geometry)] && !st_.stages[static_cast<int>(Stage::TessControl)] &&
             !st_.stages[static_cast<int>(Stage::TessEval)];
-        warm=warm_take(h,empty?&timeout:nullptr);
-        if(timeout){deferred_empty_pipeline_=true;return VK_NULL_HANDLE;}
+        const bool visible=original && visible_wait_draw(*original,false) && !draw_resources_.writes_storage;
+        const bool spent=visible && cold_first::frame.used>=cold_first::frame.cap;
+        warm=warm_take(h,(empty || visible)?&timeout:nullptr);
+        if(timeout){
+            if(visible)visible_skipped(*original,spent?"warm_pso_frame_budget":"warm_pso_deadline",h);
+            deferred_empty_pipeline_=true;return VK_NULL_HANDLE;
+        }
         if (warm && warm->pipeline) {
             ++prof_warm_taken_;
             return pipelines_[h] = warm->pipeline;
@@ -8324,6 +8331,10 @@ void Executor::draw(const cmd::Draw& in) {
         LoadTimer timer(*this, kLdShader);
         while (st_.pending_stages) {
             const int s = std::countr_zero(st_.pending_stages);
+            if(visible_wait_draw(in,true)){
+                const int r=visual_stage_wait(*st_.stages[s]);
+                if(r>0){visible_skipped(in,r==2?"shader_frame_budget":"shader_deadline");return;}
+            }
             if(cold_first::budget_on() && shadow_pass() && NVN_FLAG("no_shadows") &&
                !cold_shadow_stage_ready(*st_.stages[s])){
                 // This draw already returns below under the existing shadow policy.
@@ -14039,3 +14050,4 @@ PicturePath blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage im
 std::mutex& vk_queue_mutex() { return g_queue_mutex; }
 
 }  // namespace nvn
+

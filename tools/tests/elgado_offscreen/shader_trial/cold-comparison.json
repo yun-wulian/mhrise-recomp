@@ -1,0 +1,469 @@
+{
+  "all": {
+    "certification": {
+      "title": {
+        "progress": {
+          "frame": 180,
+          "shaders_fg": 9,
+          "shaders_bg": 27,
+          "cache_hits": 41,
+          "shader_errors": 0,
+          "graphics_pipelines": 21,
+          "pipeline_errors": 0,
+          "shader_fg_us": 40196,
+          "shader_bg_us": 32127,
+          "pipeline_first_us": 116103,
+          "required_join_us": 8435,
+          "sync_compile_us": 151609,
+          "deferrals": 0
+        },
+        "graphics": {},
+        "completed_before_demand_fraction": null,
+        "observed_demands_for_enqueued_keys": 0,
+        "wall_from_launch_s": 5.170809000002919
+      },
+      "port_entry": {
+        "progress": {
+          "frame": 2280,
+          "shaders_fg": 48,
+          "shaders_bg": 347,
+          "cache_hits": 1010,
+          "shader_errors": 0,
+          "graphics_pipelines": 394,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2128412,
+          "shader_bg_us": 2416991,
+          "pipeline_first_us": 10909755,
+          "required_join_us": 7589025,
+          "sync_compile_us": 5530896,
+          "deferrals": 0
+        },
+        "graphics": {},
+        "completed_before_demand_fraction": null,
+        "observed_demands_for_enqueued_keys": 0,
+        "wall_from_launch_s": 56.12274310000066
+      },
+      "port_end": {
+        "progress": {
+          "frame": 2580,
+          "shaders_fg": 48,
+          "shaders_bg": 347,
+          "cache_hits": 1010,
+          "shader_errors": 0,
+          "graphics_pipelines": 394,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2128412,
+          "shader_bg_us": 2416991,
+          "pipeline_first_us": 10909755,
+          "required_join_us": 7589025,
+          "sync_compile_us": 5530896,
+          "deferrals": 0
+        },
+        "graphics": {},
+        "completed_before_demand_fraction": null,
+        "observed_demands_for_enqueued_keys": 0,
+        "wall_from_launch_s": 61.12829449999845
+      },
+      "title_to_port": {
+        "progress_delta": {
+          "frame": 2100,
+          "shaders_fg": 39,
+          "shaders_bg": 320,
+          "cache_hits": 969,
+          "shader_errors": 0,
+          "graphics_pipelines": 373,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2088216,
+          "shader_bg_us": 2384864,
+          "pipeline_first_us": 10793652,
+          "required_join_us": 7580590,
+          "sync_compile_us": 5379287,
+          "deferrals": 0
+        },
+        "graphics_delta": {},
+        "wall_s": 50.95193409999774
+      },
+      "port_window": {
+        "progress_delta": {
+          "frame": 300,
+          "shaders_fg": 0,
+          "shaders_bg": 0,
+          "cache_hits": 0,
+          "shader_errors": 0,
+          "graphics_pipelines": 0,
+          "pipeline_errors": 0,
+          "shader_fg_us": 0,
+          "shader_bg_us": 0,
+          "pipeline_first_us": 0,
+          "required_join_us": 0,
+          "sync_compile_us": 0,
+          "deferrals": 0
+        },
+        "graphics_delta": {},
+        "wall_s": 5.005551399997785
+      }
+    },
+    "original": {
+      "title": {
+        "progress": {
+          "frame": 180,
+          "shaders_fg": 8,
+          "shaders_bg": 28,
+          "cache_hits": 42,
+          "shader_errors": 0,
+          "graphics_pipelines": 21,
+          "pipeline_errors": 0,
+          "shader_fg_us": 33856,
+          "shader_bg_us": 24368,
+          "pipeline_first_us": 95323,
+          "required_join_us": 8045,
+          "sync_compile_us": 125002,
+          "deferrals": 0
+        },
+        "graphics": {},
+        "completed_before_demand_fraction": null,
+        "observed_demands_for_enqueued_keys": 0,
+        "wall_from_launch_s": 5.106140200005029
+      },
+      "port_entry": {
+        "progress": {
+          "frame": 2310,
+          "shaders_fg": 47,
+          "shaders_bg": 348,
+          "cache_hits": 1011,
+          "shader_errors": 0,
+          "graphics_pipelines": 394,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2112321,
+          "shader_bg_us": 2413693,
+          "pipeline_first_us": 11049177,
+          "required_join_us": 7682108,
+          "sync_compile_us": 5494088,
+          "deferrals": 0
+        },
+        "graphics": {},
+        "completed_before_demand_fraction": null,
+        "observed_demands_for_enqueued_keys": 0,
+        "wall_from_launch_s": 56.34543319999648
+      },
+      "port_end": {
+        "progress": {
+          "frame": 2640,
+          "shaders_fg": 47,
+          "shaders_bg": 348,
+          "cache_hits": 1011,
+          "shader_errors": 0,
+          "graphics_pipelines": 394,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2112321,
+          "shader_bg_us": 2413693,
+          "pipeline_first_us": 11049177,
+          "required_join_us": 7682108,
+          "sync_compile_us": 5494088,
+          "deferrals": 0
+        },
+        "graphics": {},
+        "completed_before_demand_fraction": null,
+        "observed_demands_for_enqueued_keys": 0,
+        "wall_from_launch_s": 61.79308590000437
+      },
+      "title_to_port": {
+        "progress_delta": {
+          "frame": 2130,
+          "shaders_fg": 39,
+          "shaders_bg": 320,
+          "cache_hits": 969,
+          "shader_errors": 0,
+          "graphics_pipelines": 373,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2078465,
+          "shader_bg_us": 2389325,
+          "pipeline_first_us": 10953854,
+          "required_join_us": 7674063,
+          "sync_compile_us": 5369086,
+          "deferrals": 0
+        },
+        "graphics_delta": {},
+        "wall_s": 51.23929299999145
+      },
+      "port_window": {
+        "progress_delta": {
+          "frame": 330,
+          "shaders_fg": 0,
+          "shaders_bg": 0,
+          "cache_hits": 0,
+          "shader_errors": 0,
+          "graphics_pipelines": 0,
+          "pipeline_errors": 0,
+          "shader_fg_us": 0,
+          "shader_bg_us": 0,
+          "pipeline_first_us": 0,
+          "required_join_us": 0,
+          "sync_compile_us": 0,
+          "deferrals": 0
+        },
+        "graphics_delta": {},
+        "wall_s": 5.447652700007893
+      }
+    },
+    "prewarm": {
+      "title": {
+        "progress": {
+          "frame": 180,
+          "shaders_fg": 8,
+          "shaders_bg": 177,
+          "cache_hits": 42,
+          "shader_errors": 0,
+          "graphics_pipelines": 21,
+          "pipeline_errors": 0,
+          "shader_fg_us": 33291,
+          "shader_bg_us": 582379,
+          "pipeline_first_us": 89275,
+          "required_join_us": 6485,
+          "sync_compile_us": 118003,
+          "deferrals": 0
+        },
+        "graphics": {
+          "registered": 45998,
+          "before_ready": 371,
+          "busy": 20577,
+          "control_unreadable": 0,
+          "no_graphics_snapshot": 1388,
+          "already_cached_or_cache_unavailable": 2200,
+          "uncertified": 19301,
+          "queue_full": 1185,
+          "already_pending": 816,
+          "queued": 160,
+          "worker_cached": 160,
+          "worker_failed": 0,
+          "demand_cache_hit_after_worker": 11,
+          "demand_cache_hit": 0,
+          "demand_translated": 0
+        },
+        "completed_before_demand_fraction": 1.0,
+        "observed_demands_for_enqueued_keys": 11,
+        "wall_from_launch_s": 5.095713900009287
+      },
+      "port_entry": {
+        "progress": {
+          "frame": 2340,
+          "shaders_fg": 47,
+          "shaders_bg": 348,
+          "cache_hits": 1011,
+          "shader_errors": 0,
+          "graphics_pipelines": 400,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2137497,
+          "shader_bg_us": 2455778,
+          "pipeline_first_us": 10709867,
+          "required_join_us": 7405593,
+          "sync_compile_us": 5456433,
+          "deferrals": 0
+        },
+        "graphics": {
+          "registered": 114425,
+          "before_ready": 371,
+          "busy": 54330,
+          "control_unreadable": 0,
+          "no_graphics_snapshot": 2110,
+          "already_cached_or_cache_unavailable": 7872,
+          "uncertified": 46438,
+          "queue_full": 1694,
+          "already_pending": 1393,
+          "queued": 217,
+          "worker_cached": 217,
+          "worker_failed": 0,
+          "demand_cache_hit_after_worker": 217,
+          "demand_cache_hit": 0,
+          "demand_translated": 0
+        },
+        "completed_before_demand_fraction": 1.0,
+        "observed_demands_for_enqueued_keys": 217,
+        "wall_from_launch_s": 56.74293360000593
+      },
+      "port_end": {
+        "progress": {
+          "frame": 2640,
+          "shaders_fg": 47,
+          "shaders_bg": 348,
+          "cache_hits": 1011,
+          "shader_errors": 0,
+          "graphics_pipelines": 400,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2137497,
+          "shader_bg_us": 2455778,
+          "pipeline_first_us": 10709867,
+          "required_join_us": 7405593,
+          "sync_compile_us": 5456433,
+          "deferrals": 0
+        },
+        "graphics": {
+          "registered": 114425,
+          "before_ready": 371,
+          "busy": 54330,
+          "control_unreadable": 0,
+          "no_graphics_snapshot": 2110,
+          "already_cached_or_cache_unavailable": 7872,
+          "uncertified": 46438,
+          "queue_full": 1694,
+          "already_pending": 1393,
+          "queued": 217,
+          "worker_cached": 217,
+          "worker_failed": 0,
+          "demand_cache_hit_after_worker": 217,
+          "demand_cache_hit": 0,
+          "demand_translated": 0
+        },
+        "completed_before_demand_fraction": 1.0,
+        "observed_demands_for_enqueued_keys": 217,
+        "wall_from_launch_s": 61.7251399000088
+      },
+      "title_to_port": {
+        "progress_delta": {
+          "frame": 2160,
+          "shaders_fg": 39,
+          "shaders_bg": 171,
+          "cache_hits": 969,
+          "shader_errors": 0,
+          "graphics_pipelines": 379,
+          "pipeline_errors": 0,
+          "shader_fg_us": 2104206,
+          "shader_bg_us": 1873399,
+          "pipeline_first_us": 10620592,
+          "required_join_us": 7399108,
+          "sync_compile_us": 5338430,
+          "deferrals": 0
+        },
+        "graphics_delta": {
+          "registered": 68427,
+          "before_ready": 0,
+          "busy": 33753,
+          "control_unreadable": 0,
+          "no_graphics_snapshot": 722,
+          "already_cached_or_cache_unavailable": 5672,
+          "uncertified": 27137,
+          "queue_full": 509,
+          "already_pending": 577,
+          "queued": 57,
+          "worker_cached": 57,
+          "worker_failed": 0,
+          "demand_cache_hit_after_worker": 206,
+          "demand_cache_hit": 0,
+          "demand_translated": 0
+        },
+        "wall_s": 51.64721969999664
+      },
+      "port_window": {
+        "progress_delta": {
+          "frame": 300,
+          "shaders_fg": 0,
+          "shaders_bg": 0,
+          "cache_hits": 0,
+          "shader_errors": 0,
+          "graphics_pipelines": 0,
+          "pipeline_errors": 0,
+          "shader_fg_us": 0,
+          "shader_bg_us": 0,
+          "pipeline_first_us": 0,
+          "required_join_us": 0,
+          "sync_compile_us": 0,
+          "deferrals": 0
+        },
+        "graphics_delta": {
+          "registered": 0,
+          "before_ready": 0,
+          "busy": 0,
+          "control_unreadable": 0,
+          "no_graphics_snapshot": 0,
+          "already_cached_or_cache_unavailable": 0,
+          "uncertified": 0,
+          "queue_full": 0,
+          "already_pending": 0,
+          "queued": 0,
+          "worker_cached": 0,
+          "worker_failed": 0,
+          "demand_cache_hit_after_worker": 0,
+          "demand_cache_hit": 0,
+          "demand_translated": 0
+        },
+        "wall_s": 4.982206300002872
+      }
+    }
+  },
+  "last_port_window": {
+    "certification": {
+      "progress_delta": {
+        "frame": 300,
+        "shaders_fg": 0,
+        "shaders_bg": 0,
+        "cache_hits": 0,
+        "shader_errors": 0,
+        "graphics_pipelines": 0,
+        "pipeline_errors": 0,
+        "shader_fg_us": 0,
+        "shader_bg_us": 0,
+        "pipeline_first_us": 0,
+        "required_join_us": 0,
+        "sync_compile_us": 0,
+        "deferrals": 0
+      },
+      "graphics_delta": {},
+      "wall_s": 5.005551399997785
+    },
+    "original": {
+      "progress_delta": {
+        "frame": 330,
+        "shaders_fg": 0,
+        "shaders_bg": 0,
+        "cache_hits": 0,
+        "shader_errors": 0,
+        "graphics_pipelines": 0,
+        "pipeline_errors": 0,
+        "shader_fg_us": 0,
+        "shader_bg_us": 0,
+        "pipeline_first_us": 0,
+        "required_join_us": 0,
+        "sync_compile_us": 0,
+        "deferrals": 0
+      },
+      "graphics_delta": {},
+      "wall_s": 5.447652700007893
+    },
+    "prewarm": {
+      "progress_delta": {
+        "frame": 300,
+        "shaders_fg": 0,
+        "shaders_bg": 0,
+        "cache_hits": 0,
+        "shader_errors": 0,
+        "graphics_pipelines": 0,
+        "pipeline_errors": 0,
+        "shader_fg_us": 0,
+        "shader_bg_us": 0,
+        "pipeline_first_us": 0,
+        "required_join_us": 0,
+        "sync_compile_us": 0,
+        "deferrals": 0
+      },
+      "graphics_delta": {
+        "registered": 0,
+        "before_ready": 0,
+        "busy": 0,
+        "control_unreadable": 0,
+        "no_graphics_snapshot": 0,
+        "already_cached_or_cache_unavailable": 0,
+        "uncertified": 0,
+        "queue_full": 0,
+        "already_pending": 0,
+        "queued": 0,
+        "worker_cached": 0,
+        "worker_failed": 0,
+        "demand_cache_hit_after_worker": 0,
+        "demand_cache_hit": 0,
+        "demand_translated": 0
+      },
+      "wall_s": 4.982206300002872
+    }
+  },
+  "cache_scope": "cold NIER_DATA (SPIRV, driver pipeline and state); Mesa disk cache disabled; shared OS page cache untouched"
+}
