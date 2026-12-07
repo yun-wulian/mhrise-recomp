@@ -135,6 +135,61 @@ local applyResultBackdrop = controller("snow.gui.GuiResultPayOff", "Rect_Back", 
 hookMapCorner("updateMapPos()", {mapCorner})
 hookMapCorner("updateMapPosForHyakuryu()", {mapCorner, rampageCampCorner})
 
+-- The film and paper overlays are separate GUI assets, instantiated asynchronously.
+-- Fit their View so the animated grain, masks and fade share one transform.
+local eventGui = sdk.find_type_definition("snow.eventcut.EventGuiManager")
+local currentScene = sdk.find_type_definition("via.SceneManager"):get_method("get_CurrentScene()")
+local guiType = sdk.typeof("via.gui.GUI")
+local noise = "gui/10_event/common/noise_filter"
+local paper = "gui/10_event/common/noise_filter_mr"
+local pendingFilters = {}
+
+local function fitEventFilters(owner)
+    if pendingFilters[noise] ~= owner and pendingFilters[paper] ~= owner then return end
+    local scene = currentScene:call(nil)
+    if not scene then return end
+    local guis = scene:call("findComponents(System.Type)", guiType)
+    if not guis then return end
+    for i = 0, guis:get_size() - 1 do
+        local gui = guis:get_element(i)
+        local asset = gui:call("get_AssetPath")
+        local path = asset and asset:lower():gsub("\\", "/"):match("(gui/10_event/common/[^/]+)$")
+        if path then path = path:gsub("%.gui%.%d+$", ""):gsub("%.gui$", "") end
+        if path and pendingFilters[path] == owner and gui:call("get_Ready") then
+            local view = gui:call("get_View")
+            if view then
+                adjust(view, cover, center)
+                pendingFilters[path] = nil
+                if not next(pendingFilters) then break end
+            end
+        end
+    end
+end
+
+local function watchFilter(method, path)
+    sdk.hook(eventGui:get_method(method), function(args)
+        local owner = sdk.to_managed_object(args[2]):get_address()
+        pendingFilters[path] = owner
+        thread.get_hook_storage().owner = owner
+    end, function(ret)
+        fitEventFilters(thread.get_hook_storage().owner)
+        return ret
+    end)
+end
+watchFilter("requestNoiseFilter()", noise)
+watchFilter("requestPaperFilter()", paper)
+sdk.hook(eventGui:get_method("update()"), function(args)
+    if next(pendingFilters) then
+        thread.get_hook_storage().owner = sdk.to_managed_object(args[2]):get_address()
+    end
+end, function(ret)
+    if next(pendingFilters) then
+        local owner = thread.get_hook_storage().owner
+        if owner then fitEventFilters(owner) end
+    end
+    return ret
+end)
+
 -- The GUI scene can already exist when the script runtime starts or reloads.
 local manager = sdk.get_managed_singleton("snow.gui.GuiManager")
 if manager then
@@ -147,8 +202,18 @@ if manager then
     if detail then applyQuestMap(detail) end
     if payoff then applyResultBackdrop(payoff) end
 end
-local scene = sdk.find_type_definition("via.SceneManager"):get_method("get_CurrentScene()"):call(nil)
+local scene = currentScene:call(nil)
 if scene then
+    local events = scene:call("findComponents(System.Type)", sdk.typeof("snow.eventcut.EventGuiManager"))
+    if events then
+        for i = 0, events:get_size() - 1 do
+            local event = events:get_element(i)
+            local owner = event:get_address()
+            if event:call("get_LoadFlow") then pendingFilters[noise] = owner end
+            if event:call("get_LoadFlowPaper") then pendingFilters[paper] = owner end
+            fitEventFilters(owner)
+        end
+    end
     local instances = scene:call("findComponents(System.Type)", sdk.typeof("snow.gui.GuiLoading"))
     if instances then
         for i = 0, instances:get_size() - 1 do applyLoading(instances:get_element(i)) end
