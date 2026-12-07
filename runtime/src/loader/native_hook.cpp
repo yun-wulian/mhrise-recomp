@@ -129,7 +129,7 @@ uintptr_t make_entry(const Module &m, uintptr_t target, NativePatch *site,
                      bool inline_hook) {
   if (!in_text(m, target))
     throw std::runtime_error("Invalid NSO hook target");
-  if ((used + 1) * slot_bytes > Module::kProbeAreaSize - reserved_probe_bytes)
+  if ((used + 1) * slot_bytes > Module::kProbeAreaSize - reserved_probe_bytes - m.class_entry_bytes)
     throw std::runtime_error("NSO hook patch area is full");
   auto start = m.patch_area + Module::kPatchAreaSize - Module::kProbeAreaSize +
                reserved_probe_bytes + used * slot_bytes;

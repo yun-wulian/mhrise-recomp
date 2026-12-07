@@ -1,4 +1,5 @@
 #include "loader/live_read.h"
+#include "loader/class_injector.h"
 #include "loader/lua_native_hooks.h"
 #include "loader/application_lua.h"
 #include "loader/screen_projection.h"
@@ -96,7 +97,7 @@ uintptr_t function(ReadFrame &f, uint32_t method) {
   auto offset = read<int32_t>(f.db.methods, size_t(method) * 12 + 8);
   uintptr_t address = f.encoded_base + offset;
   if (address < f.main.addr(f.main.seg_off[0]) &&
-      mod_lua::is_virtual_hook_entry(method, address))
+      (mod_lua::is_virtual_hook_entry(method, address) || is_class_method_entry(method, address)))
     return address;
   if (!offset || address < f.main.addr(f.main.seg_off[0]) ||
       address >= f.main.addr(f.main.seg_off[0] + f.main.seg_size[0]) ||
@@ -457,7 +458,9 @@ size_t callable_signature(Tdb &d, uint32_t method) {
                     declared.starts_with("System.Collections.ObjectModel.ReadOnlyCollection`1<");
   bool activator = declared == "System.Activator" &&
                    d.prototype(method, type) == "CreateInstance(System.Type)";
-  if (!game && !collection && !activator && declared != "System.Math" &&
+  bool type_query = (declared == "System.Object" && d.prototype(method, type) == "GetType()") ||
+                    (declared == "System.Type" && d.prototype(method, type) == "GetType(System.String)");
+  if (type < d.builtin_types && !type_query && !game && !collection && !activator && declared != "System.Math" &&
       declared != "System.String" && declared != "System.Enum")
     throw std::runtime_error("Not a game reflection interface: " + declared);
   auto sig = d.signature_offset(method);

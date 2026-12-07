@@ -30,6 +30,7 @@ struct Module {
     // Justo antes de base (a menos de ±128 MB de todo el text): código propio al que saltan las instrucciones
     // reescritas al cargar (tls.cpp).
     uint8_t* patch_area = nullptr;
+    size_t class_entry_bytes = 0;  // reserved at the upper end of the hook area before game startup
     static constexpr size_t kPatchAreaSize = 1 << 20;
     static constexpr size_t kProbeAreaSize = 64 << 10;  // el final del área: sondas de depuración (probe.cpp)
     uint32_t seg_off[3] = {}, seg_size[3] = {};

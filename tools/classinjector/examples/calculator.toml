@@ -1,0 +1,17 @@
+schema_version = 1
+[plugin]
+dll = "Calculator_ci.dll"
+
+[[types]]
+name = "Example.Calculator"
+base = "System.Object"
+
+[[types.methods]]
+name = "Add"
+kind = "instance"
+return_type = "System.Int32"
+parameters = [
+  { name = "left", type = "System.Int32" },
+  { name = "right", type = "System.Int32" }
+]
+binding = { function = "Calculator.Add", version = 1 }

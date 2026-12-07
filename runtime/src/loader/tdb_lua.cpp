@@ -1,6 +1,7 @@
 #include "loader/tdb_lua.h"
 #include "adaptive_gui.h"
 #include "loader/application_lua.h"
+#include "loader/class_injector.h"
 #include "loader/imports.h"
 #include "loader/live_read.h"
 #include "loader/lua_explorer.h"
@@ -344,8 +345,8 @@ struct PlayerProbe {
   std::atomic<unsigned> pending{
       0}; // bit 0: player probe; bit 1: yun data probe
 
-  PlayerProbe(const Module &m, const fs::path &dir)
-      : main(m), tdb(m), script(dir / "player_probe.lua"),
+  PlayerProbe(const Module &m, const Tdb &metadata, const fs::path &dir)
+      : main(m), tdb(metadata), script(dir / "player_probe.lua"),
         request(dir / "player.request"),
         manager_id(tdb.find("snow.player.PlayerManager")),
         player_id(tdb.find("snow.player.PlayerBase")) {
@@ -467,7 +468,8 @@ std::vector<fs::path> mixed_roots(const std::vector<fs::path> &roots) {
   std::vector<fs::path> mixed;
   for (size_t i = 1; i < roots.size(); ++i) { // entry zero is the private script directory
     const auto dir = roots[i].parent_path();
-    if (fs::is_directory(dir / "romfs") || fs::is_directory(dir / "exefs"))
+    if (fs::is_directory(dir / "romfs") || fs::is_directory(dir / "exefs") ||
+        fs::is_directory(roots[i] / "classinjector"))
       mixed.push_back(roots[i]);
   }
   return mixed;
@@ -618,7 +620,7 @@ size_t prepare_player_probe(const Module &main, const fs::path &directory) {
         read<uint32_t>(text, find_rva) != 0xf9405428)
       throw std::runtime_error(
           "Player probe entry points differ from the verified NS build");
-    player_probe = std::make_unique<PlayerProbe>(main, directory);
+    player_probe = std::make_unique<PlayerProbe>(main, *resident_metadata, directory);
     report("PlayerManager.update probe ready");
     return update_rva;
   } catch (const std::exception &e) {
@@ -792,12 +794,12 @@ Java_io_github_iamwilmar_mhriseport_SettingsMenu_nativeLuaReport(JNIEnv *env,
   return result;
 }
 
-bool run_tdb_autorun(const Module &main, const fs::path &directory, double adaptive_aspect) {
+bool run_tdb_autorun(Module &main, const fs::path &directory, double adaptive_aspect) {
   try {
     auto roots = mod_lua::framework_roots(directory.parent_path());
     adaptive_gui_aspect = adaptive_aspect;
     if (adaptive_aspect <= 0 && !nnsdk::ini::on("object_explorer") && std::none_of(roots.begin(), roots.end(), [](const auto &r) {
-          return fs::is_directory(r / "autorun");
+          return fs::is_directory(r / "autorun") || fs::is_directory(r / "classinjector");
         })) {
       report("No autorun directory");
       return false;
@@ -807,9 +809,16 @@ bool run_tdb_autorun(const Module &main, const fs::path &directory, double adapt
     launch_mixed_roots = mixed_roots(roots);
     resident_roots = std::move(roots);
     resident_metadata = std::make_unique<Tdb>(main);
+    bool providers_ok = true;
+    try {
+      rise::install_class_providers(main, *resident_metadata, resident_roots);
+    } catch (const std::exception &e) {
+      report(("ClassInjector: " + std::string(e.what())).c_str(), true);
+      providers_ok = false;
+    }
     bool ok = initialize_resident(main, directory, getenv("NIER_INTERNO") == nullptr);
     runtime_status.store(RuntimeStatus::WaitingForPlayer);
-    return ok;
+    return ok && providers_ok;
   } catch (const std::exception &e) {
     report(e.what(), true);
     return false;

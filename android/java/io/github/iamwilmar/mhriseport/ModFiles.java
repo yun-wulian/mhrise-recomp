@@ -74,7 +74,8 @@ final class ModFiles {
 
     // What a change to this mod needs: game files only load when the game starts; scripts reload in place
     static boolean gameFiles(File dir) {
-        return new File(dir, "romfs").isDirectory() || new File(dir, "exefs").isDirectory();
+        return new File(dir, "romfs").isDirectory() || new File(dir, "exefs").isDirectory()
+                || new File(dir, "reframework/classinjector").isDirectory();
     }
 
     static boolean scripts(File dir) {
@@ -260,7 +261,7 @@ final class ModFiles {
 
     private static int stageFramework(Map<String, File> files, File staged) throws IOException {
         boolean explicit =
-                files.keySet().stream().anyMatch(p -> p.matches("(?i)(?:.*/)?reframework/(autorun|data|images|fonts)/.+"));
+                files.keySet().stream().anyMatch(p -> p.matches("(?i)(?:.*/)?reframework/(autorun|data|images|fonts|classinjector)/.+"));
         String wrapper = null;
         if (!explicit) {
             java.util.regex.Pattern autorun = java.util.regex.Pattern.compile("(?i)^((?:.*/)?)autorun/.+");
@@ -289,7 +290,7 @@ final class ModFiles {
         }
         String prefixPattern = explicit ? "(?:(.*)/)?reframework/" : java.util.regex.Pattern.quote(wrapper);
         java.util.regex.Pattern layout =
-                java.util.regex.Pattern.compile("(?i)^" + prefixPattern + "(autorun|data|images|fonts)/(.+)$");
+                java.util.regex.Pattern.compile("(?i)^" + prefixPattern + "(autorun|data|images|fonts|classinjector)/(.+)$");
         java.util.Set<String> paths = new java.util.HashSet<>();
         String root = null;
         for (Map.Entry<String, File> entry : files.entrySet()) {

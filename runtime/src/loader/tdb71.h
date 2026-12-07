@@ -29,6 +29,8 @@ template <class T> T read(Bytes data, size_t offset) {
 // offsets remain valid after initialization; native method offsets become
 // available then.
 struct Tdb {
+  uint8_t *header{};
+  uint32_t builtin_types{};
   mutable std::unordered_map<std::string, uint32_t> resolved_names;
   mutable std::map<std::tuple<uint32_t, std::string, int>, uint32_t>
       resolved_methods;
@@ -44,6 +46,7 @@ struct Tdb {
     if (start == data.end())
       throw std::runtime_error("TDB71 not found");
     Bytes db = data.subspan(start - data.begin());
+    header = main.base + (db.data() - main.base);
     if (read<uint32_t>(db, 8) != 0)
       throw std::runtime_error("Expected pre-initialization TDB");
     auto table = [&](size_t offset, size_t count, uint64_t stride) {
@@ -51,6 +54,7 @@ struct Tdb {
                    read<uint32_t>(db, count) * stride);
     };
     types = table(0x60, 0x0c, 72);
+    builtin_types = types.size() / 72;
     type_impls = table(0x68, 0x18, 48);
     methods = table(0x70, 0x10, 12);
     method_impls = table(0x78, 0x20, 12);
