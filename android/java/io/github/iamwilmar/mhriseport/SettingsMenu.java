@@ -814,6 +814,24 @@ final class SettingsMenu {
             android.widget.Toast.makeText(activity, tr("Script reload requested.", "已请求重新加载 Lua 脚本。"), android.widget.Toast.LENGTH_SHORT).show();
     }
 
+    private void reloadLuaMods() {
+        String message;
+        switch (ModUi.runtime()) {
+            case 0:
+                message = tr("Lua is inactive. Enable a Lua mod and restart the game.", "Lua 运行时未启动。请启用 Lua MOD 后重启游戏。");
+                break;
+            case 1:
+                message = tr("Scripts will load when you enter the village or a quest.", "进入村庄或任务后，Lua 脚本会自动加载。");
+                break;
+            default:
+                message = activity.reloadScripts()
+                        ? tr("Lua reload requested. See Debug → Lua / TDB for the result.", "已请求热重载，结果可在「调试 → Lua / TDB」查看。")
+                        : tr("Couldn't queue the Lua reload request.", "未能提交 Lua 热重载请求。");
+                break;
+        }
+        android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_LONG).show();
+    }
+
     // Game files changed: restart now (losing what isn't saved), or later from Mods & cheats
     void askRestart() {
         dropDown(tr("Restart to load the mod's game files? Progress since your last save is lost.",
@@ -1756,6 +1774,9 @@ final class SettingsMenu {
                 dialog.dismiss();
                 activity.showModUi();
             });
+            action(tr("Reload Lua mods", "热重载 Lua MOD"),
+                    tr("Rerun enabled Lua scripts. PAK resources and custom types load on game restart.",
+                            "重新执行已启用的 Lua 脚本。PAK 资源和自定义类型需重启游戏。"), this::reloadLuaMods);
             if (folder != null) {
                 int[] keys = ModUi.hotkey(ini);
                 action(tr("MOD UI controller hotkey: ", "MOD 界面手柄快捷键：") + hotkeyName(keys),

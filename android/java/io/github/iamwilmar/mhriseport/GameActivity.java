@@ -65,7 +65,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         return restartPending;
     }
 
-    private boolean reloadScripts() {
+    boolean reloadScripts() {
         if (!luaBuild(this) || ModUi.runtime() == 0) return false;  // (no runtime: only a start loads them)
         File dir = new File(getFilesDir(), "reframework");
         try {
