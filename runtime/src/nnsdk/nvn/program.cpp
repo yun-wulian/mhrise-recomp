@@ -162,6 +162,43 @@ bool listed_in(const char* file, uint64_t print) {
 // Compute con switch que se traducen con sus tablas de c1 a pesar de todo: los de <datos>/with_c1.
 bool c1_allowed(uint64_t print) { return listed_in("with_c1", print); }
 
+// Fast Maxwell ISA scan for BRX (0xE25x) / JMX (0xE20x) indirect branches and stage detection
+// before invoking Eden, so BRX stages hash directly to their optimized spirv_cache key and can
+// be selectively prewarmed in the background without translating all ~6000 registered shaders.
+bool detect_stage_and_brx(const uint8_t* code, size_t code_end, size_t bound, uint32_t magic, bool compute_hint,
+                          uint32_t compute_code_offset, nvnshader::Stage* out_stage, bool* out_has_brx) {
+    *out_has_brx = false;
+    if (!code || !code_end || code_end > bound || bound < 4) return false;
+    uint32_t start = 0;
+    if (magic == nvnshader::kNvnComputeCodeMagic || (magic != nvnshader::kNvnCodeMagic && compute_hint)) {
+        *out_stage = nvnshader::Stage::Compute;
+        start = compute_code_offset & ~7u;
+    } else if (magic == nvnshader::kNvnCodeMagic) {
+        if (bound < nvnshader::kNvnHeaderSize + 0x50) return false;
+        uint32_t common0 = 0;
+        memcpy(&common0, code + nvnshader::kNvnHeaderSize, 4);
+        const uint32_t type = (common0 >> 10) & 0xFu;
+        if (type < 1 || type > 5) return false;
+        *out_stage = static_cast<nvnshader::Stage>(type - 1);
+        start = nvnshader::kNvnHeaderSize + 0x50;
+    } else {
+        return false;
+    }
+    for (uint32_t off = start; off + 8 <= code_end; off += 8) {
+        if ((off & 31u) == 0) continue;  // Maxwell 32-byte bundle scheduling control word
+        uint64_t insn = 0;
+        memcpy(&insn, code + off, 8);
+        const uint64_t op12 = insn & 0xFFF0'0000'0000'0000ULL;
+        if (op12 == 0xE250'0000'0000'0000ULL || op12 == 0xE200'0000'0000'0000ULL) {
+            *out_has_brx = true;
+            break;
+        }
+    }
+    return true;
+}
+
+void await_inflight_translation(const nvn::spirv_cache::Key& key);
+
 // Etapas cuyo SPIR-V pasa por el optimizador de SPIRV-Tools (nvnshader::Options::optimize_stages; recompiler/spirv_opt.cpp:
 // el -O de spirv-opt sin tocar la interfaz ni los bindings). El driver de Qualcomm compila mal el flujo con banderas que
 // deja Eden al deshacer un BRX (el skinning de la cara del cazador, 793657b4, tomaba el caso de los pesos a cero) y con
@@ -459,7 +496,17 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     // spirv-opt (spirv_opt_stages). <datos>/no_spirv_opt_prints: sin él para esas huellas (una por línea), para aislar
     // un shader que salga mal.
     options.optimize_stages = spirv_opt_stages();
-    if (options.optimize_stages && listed_in("no_spirv_opt_prints", print)) options.optimize_stages = 0;
+    const bool opt_blocked = listed_in("no_spirv_opt_prints", print);
+    if (options.optimize_stages && opt_blocked) options.optimize_stages = 0;
+    if (!opt_blocked && !NVN_FLAG("no_spirv_opt") && !NVN_FLAG("no_spirv_opt_brx")) {
+        nvnshader::Stage pre_stage = nvnshader::Stage::Vertex;
+        bool pre_brx = false;
+        if (detect_stage_and_brx(reinterpret_cast<const uint8_t*>(out.code), code_length(out), bound, magic,
+                                 options.compute_hint, options.compute_code_offset, &pre_stage, &pre_brx) &&
+            pre_brx) {
+            options.optimize_stages |= (1u << static_cast<uint32_t>(pre_stage));
+        }
+    }
     // Traducción prudente (safe_variant): lo que más se ha visto que rompe los compiladores de los drivers, quitado por
     // pasos. Todo entra en la clave de la caché (cada nivel es su propia entrada).
     if (safe >= 1) options.nonuniform_indexing = false;
@@ -480,6 +527,8 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         out.cache_key = key;
         return true;
     }
+    if (cacheable && !t_prefetch && !t_cache_only && work == TranslationWork::Module)
+        await_inflight_translation(key);
     // La clave de la traducción sin barreras: la que se guarda de las de la lista y la que queda si con ellas no se puede.
     const bool stripped_cacheable = cacheable && keep && translation_key(out, bound, options, false, stripped_key);
     const bool cached = cacheable && nvn::spirv_cache::global().find(key, out.shader);
@@ -760,19 +809,50 @@ struct Snapshot {
 };
 constexpr size_t kControlBytes = 0x760;  // lo que se lee de ella (hasta +0x754)
 
-bool take_snapshot(uint64_t code, const void* control, Snapshot& out) {
+bool take_snapshot(uint64_t code, const void* control, Snapshot& out, bool fault_safe = false) {
     if (!code || !control) return false;
     const size_t bound = code_bound(code);
+    if (!bound) return false;
+    if (fault_safe) {
+        out.control.resize(kControlBytes);
+        if (safe_copy(out.control.data(), control, kControlBytes) != kControlBytes) return false;
+    } else {
+        out.control.assign(static_cast<const uint8_t*>(control), static_cast<const uint8_t*>(control) + kControlBytes);
+    }
     uint32_t begin = 0, end = 0;
-    memcpy(&begin, static_cast<const uint8_t*>(control) + 0x700, 4);
-    memcpy(&end, static_cast<const uint8_t*>(control) + 0x704, 4);
+    memcpy(&begin, out.control.data() + 0x700, 4);
+    memcpy(&end, out.control.data() + 0x704, 4);
     if (!begin || begin > 0x100000 || end > begin + 0x10000) return false;
     const size_t n = std::min<size_t>(std::max(begin, end) + 0x1000, bound);
     if (n < begin || n < sizeof(uint32_t)) return false;
-    const auto* c = reinterpret_cast<const uint8_t*>(code);
-    out.code.assign(c, c + n);
-    out.control.assign(static_cast<const uint8_t*>(control), static_cast<const uint8_t*>(control) + kControlBytes);
+    if (fault_safe) {
+        out.code.resize(n);
+        if (safe_copy(out.code.data(), reinterpret_cast<const void*>(code), n) != n) return false;
+    } else {
+        const auto* c = reinterpret_cast<const uint8_t*>(code);
+        out.code.assign(c, c + n);
+    }
     return true;
+}
+
+bool snapshot_needs_heavy_prewarm(const Snapshot& s) {
+    if (s.control.size() < kControlBytes || s.code.size() < 4) return false;
+    uint32_t magic = 0, stage = 0, code_end = 0, compute_off = 0;
+    memcpy(&magic, s.code.data(), 4);
+    memcpy(&code_end, s.control.data() + 0x700, 4);
+    memcpy(&compute_off, s.control.data() + 0x708, 4);
+    memcpy(&stage, s.control.data() + 0x714, 4);
+    if (!code_end || code_end > s.code.size()) return false;
+    nvnshader::Stage detected = nvnshader::Stage::Vertex;
+    bool has_brx = false;
+    if (!detect_stage_and_brx(s.code.data(), code_end, s.code.size(), magic, stage == 5, compute_off, &detected, &has_brx))
+        return false;
+    if (has_brx) return true;
+    // Also prewarm very large compute shaders (>= 32 KB Maxwell binary) or all compute when spirv_opt_stages covers compute.
+    if (detected == nvnshader::Stage::Compute &&
+        (code_end >= 32768 || (spirv_opt_stages() & (1u << static_cast<uint32_t>(nvnshader::Stage::Compute)))))
+        return true;
+    return false;
 }
 
 bool compute_snapshot(const Snapshot& s) {
@@ -810,11 +890,53 @@ std::condition_variable g_prefetch_cv;
 std::deque<PrefetchJob> g_prefetch_queue;
 std::unordered_set<uint64_t> g_prefetch_seen;  // código y sección de control ya encolados (2200 etapas, ~500 códigos)
 
+struct AsyncShader {
+    nvn::spirv_cache::Key key;
+    Snapshot snapshot;
+};
+std::mutex g_async_mutex;
+std::condition_variable g_async_cv;
+std::condition_variable g_async_done;
+std::deque<AsyncShader> g_async_queue;
+std::unordered_set<nvn::spirv_cache::Key, nvn::spirv_cache::KeyHash> g_async_pending;
+
+bool try_claim_async_key(const nvn::spirv_cache::Key& key) {
+    std::lock_guard lock(g_async_mutex);
+    return g_async_pending.insert(key).second;
+}
+
+void finish_translation(const nvn::spirv_cache::Key& key) {
+    {
+        std::lock_guard lock(g_async_mutex);
+        g_async_pending.erase(key);
+    }
+    g_async_done.notify_all();
+}
+
+void await_inflight_translation(const nvn::spirv_cache::Key& key) {
+    bool notify = false;
+    {
+        std::unique_lock lock(g_async_mutex);
+        if (!g_async_pending.contains(key)) return;
+        const auto it = std::find_if(g_async_queue.begin(), g_async_queue.end(),
+                                     [&](const AsyncShader& job) { return job.key == key; });
+        if (it != g_async_queue.end()) {
+            g_async_queue.erase(it);
+            g_async_pending.erase(key);
+            notify = true;
+        } else {
+            g_async_done.wait(lock, [&] { return !g_async_pending.contains(key); });
+        }
+    }
+    if (notify) g_async_done.notify_all();
+}
+
 void prefetch_loop() {
     pthread_setname_np(pthread_self(), "PrecargaShaders");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);  // por debajo de los hilos del juego
     nvn::pin_background_thread();  // núcleos pequeños (el que lo crea puede ser un hilo crítico)
     t_prefetch = true;
+    nvn::shader_cache_ready(5000);
     for (;;) {
         PrefetchJob job;
         {
@@ -824,9 +946,11 @@ void prefetch_loop() {
             g_prefetch_queue.pop_back();
         }
         std::this_thread::sleep_until(job.at + std::chrono::milliseconds(50));
-        if (!NVN_FLAG("shader_preload")) continue;
+        const bool full_preload = NVN_FLAG("shader_preload");
+        if (!full_preload && (NVN_FLAG("no_brx_preload") || NVN_FLAG("no_spirv_cache"))) continue;
         Snapshot first, second;
-        if (!take_snapshot(job.code, job.control, first) || !known_stage(first) || !compute_snapshot(first)) continue;
+        if (!take_snapshot(job.code, job.control, first, true) || !known_stage(first)) continue;
+        if (full_preload ? !compute_snapshot(first) : !snapshot_needs_heavy_prewarm(first)) continue;
         if (available_mb() < 1536) {  // el sistema va justo: más tarde
             std::this_thread::sleep_for(std::chrono::seconds(2));
             job.at = std::chrono::steady_clock::now();
@@ -835,7 +959,7 @@ void prefetch_loop() {
             continue;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        if (!take_snapshot(job.code, job.control, second) || first.code != second.code || first.control != second.control) {
+        if (!take_snapshot(job.code, job.control, second, true) || first.code != second.code || first.control != second.control) {
             if (++job.tries < 4) {  // aún cambia: más tarde (al fondo de la cola, que se atiende por el final)
                 job.at = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
                 std::lock_guard lock(g_prefetch_mutex);
@@ -843,20 +967,40 @@ void prefetch_loop() {
             }
             continue;
         }
+        nvn::ProgramStage probe;
+        probe.code = reinterpret_cast<uint64_t>(second.code.data());
+        probe.control = second.control.data();
+        set_stage_constants(probe);
+        if (!full_preload && !translate_stage(probe, ~0ull, 0, second.code.size(), 0, 0, TranslationWork::FindMissing))
+            continue;
+        const bool claimed = probe.cache_key != nvn::spirv_cache::Key{} && try_claim_async_key(probe.cache_key);
+        if (!full_preload && !claimed) continue;
         nvn::ProgramStage stage;
         stage.code = reinterpret_cast<uint64_t>(second.code.data());
         stage.control = second.control.data();
         set_stage_constants(stage);
-        if (translate_stage(stage, ~0ull, 0, second.code.size()) && stage.shader.stage == nvnshader::Stage::Compute)
-            nvn::prefetch_compute_pipeline(stage);
-        const VkDevice device = nvn::vk()->device;
-        if (stage.module) vkDestroyShaderModule(device, stage.module, nullptr);
-        if (stage.stripped_module) vkDestroyShaderModule(device, stage.stripped_module, nullptr);
+        const bool is_compute = compute_snapshot(second);
+        const auto mode = is_compute ? TranslationWork::Module : TranslationWork::PopulateCache;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (translate_stage(stage, ~0ull, 0, second.code.size(), 0, 0, mode)) {
+            if (is_compute && stage.shader.stage == nvnshader::Stage::Compute)
+                nvn::prefetch_compute_pipeline(stage);
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            NVN_LOG("precarga BRX/compute: %016llx (%s, %zu palabras) lista en segundo plano en %.1f ms\n",
+                    static_cast<unsigned long long>(stage.print), nvnshader::stage_name(stage.shader.stage),
+                    stage.shader.spirv.size(), ms);
+        }
+        if (claimed) finish_translation(probe.cache_key);
+        if (stage.module || stage.stripped_module) {
+            const VkDevice device = nvn::vk()->device;
+            if (stage.module) vkDestroyShaderModule(device, stage.module, nullptr);
+            if (stage.stripped_module) vkDestroyShaderModule(device, stage.stripped_module, nullptr);
+        }
     }
 }
 
 void prefetch(uint64_t code, const void* control) {
-    if (!code || !NVN_FLAG("shader_preload")) return;
+    if (!code || (!NVN_FLAG("shader_preload") && (NVN_FLAG("no_brx_preload") || NVN_FLAG("no_spirv_cache")))) return;
     static std::once_flag started;
     std::call_once(started, [] {
         std::thread(prefetch_loop).detach();  // vive lo que el proceso
@@ -874,24 +1018,6 @@ void prefetch(uint64_t code, const void* control) {
 // --- Graphics shaders translated in the background ---
 // Start cold graphics translations at bind time. A later draw can consume the
 // resulting cache entry even if the game binds the program only once.
-struct AsyncShader {
-    nvn::spirv_cache::Key key;
-    Snapshot snapshot;
-};
-std::mutex g_async_mutex;
-std::condition_variable g_async_cv;
-std::condition_variable g_async_done;
-std::deque<AsyncShader> g_async_queue;
-std::unordered_set<nvn::spirv_cache::Key, nvn::spirv_cache::KeyHash> g_async_pending;
-
-void finish_translation(const nvn::spirv_cache::Key& key) {
-    {
-        std::lock_guard lock(g_async_mutex);
-        g_async_pending.erase(key);
-    }
-    g_async_done.notify_all();
-}
-
 void async_shader_loop() {
     pthread_setname_np(pthread_self(), "ShaderAsync");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);
@@ -931,7 +1057,7 @@ void nvn::prewarm_graphics(const Program& program) {
     for (const auto& ps : program.stages) {
         if (ps.tried || ps.queued) continue;
         Snapshot snapshot;
-        if (!take_snapshot(ps.code, ps.control, snapshot) || !known_stage(snapshot) || compute_snapshot(snapshot)) continue;
+        if (!take_snapshot(ps.code, ps.control, snapshot) || !known_stage(snapshot)) continue;
         // The command stream may change the source before binding. Only prime the cache;
         // the actual bind still checks the key of the live bytes and translation options.
         ProgramStage probe;
