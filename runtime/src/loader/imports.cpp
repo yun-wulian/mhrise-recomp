@@ -1,4 +1,5 @@
 #include "loader/imports.h"
+#include "nnsdk/ini.h"
 
 #include <cxxabi.h>
 #include <dlfcn.h>
@@ -42,6 +43,7 @@ std::atomic<uint32_t> g_ring_pos{0};
 std::unordered_map<std::string, void*> g_host;
 void* g_nnsdk = nullptr;
 void* g_nnsdk_base = nullptr;
+bool g_verbose_stubs = false;
 struct {
     int nnsdk, host, sdk_data, zero_data, weak, stub;
 } g_counts{};
@@ -98,6 +100,7 @@ std::string demangle(const std::string& name) {
 }
 
 bool init_imports(const std::string& nnsdk_path, std::string& err) {
+    g_verbose_stubs = nnsdk::ini::on("verbose_log");
     if (!write_thunks(err)) return false;
     size_t n;
     const HostSymbol* hs = host_symbols(&n);
@@ -204,12 +207,16 @@ void dump_recent_stubs(FILE* out) {
 // (0 para los imports: nn::Result de éxito).
 extern "C" uint64_t nier_on_stub(uint64_t idx, const uint64_t* args, uint64_t lr) {
     Stub& s = g_stubs[idx];
-    uint64_t n = s.calls++;
-    g_ring[g_ring_pos++ % kRing] = {static_cast<uint32_t>(idx), lr, args[0], args[1], args[2]};
-    if (n < kLoggedCalls)
-        printf("[stub] %s  x0=%#lx x1=%#lx x2=%#lx  desde %s\n", s.pretty.c_str(), args[0], args[1], args[2],
-               describe_addr(lr).c_str());
-    else if (n == kLoggedCalls)
-        printf("[stub] %s: más llamadas, ya no las registro\n", s.pretty.c_str());
+    if (!g_verbose_stubs && s.calls.load(std::memory_order_relaxed) > kLoggedCalls) return s.ret;
+    uint64_t n = s.calls.fetch_add(1, std::memory_order_relaxed);
+    g_ring[g_ring_pos.fetch_add(1, std::memory_order_relaxed) % kRing] = {
+        static_cast<uint32_t>(idx), lr, args[0], args[1], args[2]};
+    if (g_verbose_stubs) {
+        if (n < kLoggedCalls)
+            printf("[stub] %s  x0=%#lx x1=%#lx x2=%#lx  desde %s\n", s.pretty.c_str(), args[0], args[1], args[2],
+                   describe_addr(lr).c_str());
+        else if (n == kLoggedCalls)
+            printf("[stub] %s: más llamadas, ya no las registro\n", s.pretty.c_str());
+    }
     return s.ret;
 }

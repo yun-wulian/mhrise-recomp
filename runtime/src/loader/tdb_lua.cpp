@@ -39,11 +39,17 @@ using namespace rise;
 
 std::mutex report_mutex;
 std::string panel_text;
+std::atomic<bool> g_verbose_lua_log{false};
 
 void write_log(int priority, const char *message) {
-  __android_log_write(priority, "RiseLua", message);
-  fprintf(priority >= ANDROID_LOG_ERROR ? stderr : stdout, "[RiseLua] %s\n",
-          message);
+  const bool verbose = g_verbose_lua_log.load(std::memory_order_relaxed);
+  if (priority >= ANDROID_LOG_WARN || verbose) {
+    __android_log_write(priority, "RiseLua", message);
+    fprintf(priority >= ANDROID_LOG_ERROR ? stderr : stdout, "[RiseLua] %s\n",
+            message);
+  }
+  if (priority < ANDROID_LOG_INFO && !verbose)
+    return;
   std::lock_guard lock(report_mutex);
   panel_text.append(message).append("\n");
   if (panel_text.size() > 8192)
@@ -795,6 +801,7 @@ Java_io_github_iamwilmar_mhriseport_SettingsMenu_nativeLuaReport(JNIEnv *env,
 }
 
 bool run_tdb_autorun(Module &main, const fs::path &directory, double adaptive_aspect) {
+  g_verbose_lua_log.store(nnsdk::ini::on("verbose_log"), std::memory_order_relaxed);
   try {
     auto roots = mod_lua::framework_roots(directory.parent_path());
     adaptive_gui_aspect = adaptive_aspect;

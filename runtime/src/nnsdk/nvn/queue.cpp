@@ -120,6 +120,10 @@ int nvnSyncWait(const void* sync, uint64_t timeout_ns) {
         return status;
     };
     if (nvn::wait_submit(s.submit, 0)) return result(kSyncAlreadySignaled);
+    if (!NVN_FLAG("verbose_log")) {
+        const bool ok = nvn::wait_submit(s.submit, timeout_ns);
+        return result(ok ? kSyncConditionSatisfied : kSyncTimeoutExpired);
+    }
     const auto start = std::chrono::steady_clock::now();
     const bool ok = nvn::wait_submit(s.submit, timeout_ns);
     count_wait((std::chrono::steady_clock::now() - start).count(), !ok, timeout_ns);

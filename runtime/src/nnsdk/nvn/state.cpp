@@ -187,6 +187,14 @@ void nvnMultisampleStateSetDefaults(MultisampleState* s) {
 void nvnMultisampleStateSetMultisampleEnable(MultisampleState* s, bool e) { s->enable = e; }
 void nvnMultisampleStateSetSamples(MultisampleState* s, int samples) { s->samples = samples; }
 void nvnMultisampleStateSetAlphaToCoverageEnable(MultisampleState* s, bool e) { s->alpha_to_coverage = e; }
+void nvnMultisampleStateSetAlphaToCoverageDither(MultisampleState*, bool) {}
+void nvnMultisampleStateSetSampleLocationsEnable(MultisampleState*, bool) {}
+void nvnMultisampleStateSetSampleLocationsGridEnable(MultisampleState*, bool) {}
+void nvnMultisampleStateSetSampleLocations(MultisampleState*, int, int, const float*) {}
+void nvnMultisampleStateSetCoverageToColorEnable(MultisampleState*, bool) {}
+void nvnMultisampleStateSetCoverageToColorOutput(MultisampleState*, int) {}
+void nvnMultisampleStateSetCoverageModulationMode(MultisampleState*, int) {}
+void nvnMultisampleStateSetRasterSamples(MultisampleState*, int) {}
 
 // --- Vértices ---
 void nvnVertexAttribStateSetDefaults(VertexAttribState* s) { *s = {}; }
@@ -239,6 +247,14 @@ NVN_PROC(nvnMultisampleStateSetDefaults);
 NVN_PROC(nvnMultisampleStateSetMultisampleEnable);
 NVN_PROC(nvnMultisampleStateSetSamples);
 NVN_PROC(nvnMultisampleStateSetAlphaToCoverageEnable);
+NVN_PROC(nvnMultisampleStateSetAlphaToCoverageDither);
+NVN_PROC(nvnMultisampleStateSetSampleLocationsEnable);
+NVN_PROC(nvnMultisampleStateSetSampleLocationsGridEnable);
+NVN_PROC(nvnMultisampleStateSetSampleLocations);
+NVN_PROC(nvnMultisampleStateSetCoverageToColorEnable);
+NVN_PROC(nvnMultisampleStateSetCoverageToColorOutput);
+NVN_PROC(nvnMultisampleStateSetCoverageModulationMode);
+NVN_PROC(nvnMultisampleStateSetRasterSamples);
 NVN_PROC(nvnVertexAttribStateSetDefaults);
 NVN_PROC(nvnVertexAttribStateSetFormat);
 NVN_PROC(nvnVertexAttribStateSetStreamIndex);

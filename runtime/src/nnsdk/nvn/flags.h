@@ -48,13 +48,27 @@ public:
         static LiveFlags* flags = new LiveFlags;
         return *flags;
     }
-    void add(LiveFlag* flag) {
+    bool register_flag(LiveFlag* flag, const char* name, bool* verbose_out) {
         std::lock_guard lock(mutex_);
+        if (!loaded_initial_) {
+            loaded_initial_ = true;
+            const char* env = getenv("NIER_DATA");
+            const std::string data = env ? env : ".";
+            if (DIR* dir = opendir(data.c_str())) {
+                while (const dirent* e = readdir(dir)) initial_present_.insert(e->d_name);
+                closedir(dir);
+            }
+            initial_values_ = ::nnsdk::ini::read();
+            initial_verbose_ = ::nnsdk::ini::on(initial_values_, "verbose_log", initial_present_.count("verbose_log") != 0);
+        }
+        const bool v = ::nnsdk::ini::on(initial_values_, name, initial_present_.count(name) != 0);
+        if (verbose_out) *verbose_out = initial_verbose_;
         flags_.push_back(flag);
         if (!started_) {
             started_ = true;
             std::thread([this] { run(); }).detach();
         }
+        return v;
     }
 
 private:
@@ -90,14 +104,18 @@ private:
 
     std::mutex mutex_;
     std::vector<LiveFlag*> flags_;
+    ::nnsdk::ini::Values initial_values_;
+    std::unordered_set<std::string> initial_present_;
+    bool loaded_initial_ = false;
+    bool initial_verbose_ = false;
     bool started_ = false;
 };
 
 inline LiveFlag::LiveFlag(const char* name) : name_(name) {
-    const bool v = ::nnsdk::ini::on(name_);
+    bool verbose = false;
+    const bool v = LiveFlags::instance().register_flag(this, name_, &verbose);
     value_.store(v, std::memory_order_relaxed);
-    NVN_LOG("switch %s: %s\n", name_, v ? "on" : "off");
-    LiveFlags::instance().add(this);
+    if (v || verbose) NVN_LOG("switch %s: %s\n", name_, v ? "on" : "off");
 }
 
 }  // namespace nvn

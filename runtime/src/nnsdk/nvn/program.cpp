@@ -246,6 +246,7 @@ void note_spirv_opt(uint64_t print, const nvnshader::Translated& t) {
     if (!t.spirv_opt) return;
     (t.spirv_opt > 0 ? g_opt_done : g_opt_failed)++;
     g_opt_us += t.spirv_opt_us;
+    if (!NVN_FLAG("verbose_log")) return;
     static std::mutex m;
     static std::unordered_set<uint64_t> seen;
     {
@@ -403,7 +404,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     const bool compute = magic == nvnshader::kNvnComputeCodeMagic;
     const uint64_t print = code_print(out, bound);
     out.print = print;
-    {
+    if (NVN_FLAG("verbose_log")) {
         std::lock_guard lock(g_prints_mutex);
         g_prints.insert(print);
     }
@@ -556,21 +557,25 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         // Con qué clave queda out.shader en la caché: la de keep, salvo que con las barreras no se haya podido traducir
         // (entonces es la de sin ellas, y la de keep se vuelve a intentar en la partida siguiente).
         const nvn::spirv_cache::Key* final_key = cacheable ? &key : nullptr;
-        if (ok && out.shader.shared_to_local)
+        const bool verbose = NVN_FLAG("verbose_log");
+        if (ok && verbose && out.shader.shared_to_local)
             NVN_LOG("shader %016llx (%s): memoria compartida privada de cada invocación a memoria local (%d accesos)\n",
                     static_cast<unsigned long long>(print), nvnshader::stage_name(out.shader.stage), out.shader.shared_to_local);
-        if (ok && out.shader.warp_barriers)
+        if (ok && verbose && out.shader.warp_barriers)
             NVN_LOG("shader %016llx (%s): one Switch warp on smaller subgroups, %d barriers added in its main flow\n",
                     static_cast<unsigned long long>(print), nvnshader::stage_name(out.shader.stage), out.shader.warp_barriers);
         if (ok && out.shader.conditional_barriers) {
-            NVN_LOG("shader %016llx (%s): %d barreras en flujo condicional, %s%s%s\n", static_cast<unsigned long long>(print),
-                    nvnshader::stage_name(out.shader.stage), out.shader.conditional_barriers, keep ? "se dejan" : "quitadas",
-                    barrier_entry >= 0 ? ", bucle uniforme conocido: " : "",
-                    barrier_entry >= 0 ? kUniformBarrierShaders[barrier_entry].name : "");
-            char name[40];
-            snprintf(name, sizeof name, "barrera_%016llx", static_cast<unsigned long long>(print));
-            dump_code(out.code, name);
-            if (out.control) dump_code(reinterpret_cast<uint64_t>(out.control), std::string(name) + "_ctrl");
+            if (verbose)
+                NVN_LOG("shader %016llx (%s): %d barreras en flujo condicional, %s%s%s\n", static_cast<unsigned long long>(print),
+                        nvnshader::stage_name(out.shader.stage), out.shader.conditional_barriers, keep ? "se dejan" : "quitadas",
+                        barrier_entry >= 0 ? ", bucle uniforme conocido: " : "",
+                        barrier_entry >= 0 ? kUniformBarrierShaders[barrier_entry].name : "");
+            if (NVN_FLAG("dump_barriers")) {
+                char name[40];
+                snprintf(name, sizeof name, "barrera_%016llx", static_cast<unsigned long long>(print));
+                dump_code(out.code, name);
+                if (out.control) dump_code(reinterpret_cast<uint64_t>(out.control), std::string(name) + "_ctrl");
+            }
             if (keep) {
                 options.keep_conditional_barriers = true;
                 nvnshader::Translated kept;
@@ -630,7 +635,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             out.shader = std::move(optimized);
             out.cache_key = opt_cacheable ? opt_key : nvn::spirv_cache::Key{};
             static std::atomic<int> logged{0};
-            if (logged++ < 16)
+            if (NVN_FLAG("verbose_log") && logged++ < 16)
                 NVN_LOG("shader %016llx (%s) with BRX: run through spirv-opt\n", static_cast<unsigned long long>(print),
                         nvnshader::stage_name(out.shader.stage));
         }
@@ -642,18 +647,24 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     // shader para cualquier cara. Ahora lo hace spirv_opt_stages en la Flip con todos los compute (sale el mismo módulo);
     // si hay fichero, gana el fichero. <datos>/no_spirv_replace al arrancar: el traducido de siempre.
     if (ok && !NVN_FLAG("no_spirv_replace")) {
-        const char* data = getenv("NIER_DATA");
-        char file[96];
-        snprintf(file, sizeof file, "/spirv_reemplazo/%016llx.spv", static_cast<unsigned long long>(print));
-        if (FILE* f = fopen((std::string(data ? data : ".") + file).c_str(), "rb")) {
-            std::vector<uint32_t> words;
-            uint32_t w;
-            while (fread(&w, 4, 1, f) == 1) words.push_back(w);
-            fclose(f);
-            if (words.size() > 5 && words[0] == 0x07230203u) {
-                out.shader.spirv = std::move(words);
-                NVN_LOG("shader %016llx (%s): SPIR-V reemplazado por <datos>%s (%zu palabras)\n", static_cast<unsigned long long>(print),
-                        nvnshader::stage_name(out.shader.stage), file, out.shader.spirv.size());
+        static const bool has_replace_dir = [] {
+            const char* data = getenv("NIER_DATA");
+            return access((std::string(data ? data : ".") + "/spirv_reemplazo").c_str(), F_OK) == 0;
+        }();
+        if (has_replace_dir) {
+            const char* data = getenv("NIER_DATA");
+            char file[96];
+            snprintf(file, sizeof file, "/spirv_reemplazo/%016llx.spv", static_cast<unsigned long long>(print));
+            if (FILE* f = fopen((std::string(data ? data : ".") + file).c_str(), "rb")) {
+                std::vector<uint32_t> words;
+                uint32_t w;
+                while (fread(&w, 4, 1, f) == 1) words.push_back(w);
+                fclose(f);
+                if (words.size() > 5 && words[0] == 0x07230203u) {
+                    out.shader.spirv = std::move(words);
+                    NVN_LOG("shader %016llx (%s): SPIR-V reemplazado por <datos>%s (%zu palabras)\n", static_cast<unsigned long long>(print),
+                            nvnshader::stage_name(out.shader.stage), file, out.shader.spirv.size());
+                }
             }
         }
     }
@@ -667,7 +678,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             if (have_stripped && stripped_cacheable) nvn::spirv_cache::global().insert(stripped_key, stripped);
         }
     }
-    if (ok && barrier_entry >= 0)
+    if (ok && barrier_entry >= 0 && NVN_FLAG("verbose_log"))
         NVN_LOG("shader %016llx: %s, %s%s\n", static_cast<unsigned long long>(print), kUniformBarrierShaders[barrier_entry].name,
                 barriers_kept ? "con las barreras de sus bucles" : "SIN las barreras de sus bucles (no se pudo con ellas)",
                 barriers_kept && !have_stripped ? " (sin la traducción de antes para su interruptor)" : "");
@@ -702,8 +713,9 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         NVN_LOG("shader %016llx (%s) volcado\n", static_cast<unsigned long long>(print), nvnshader::stage_name(out.shader.stage));
     }
     if (out.shader.has_brx) {  // para ampliar la lista de c1_allowed sin adivinar
-        NVN_LOG("shader %016llx (%s) con switch: tablas de c1 %s\n", static_cast<unsigned long long>(print),
-                nvnshader::stage_name(out.shader.stage), options.constants ? "sí" : "no");
+        if (NVN_FLAG("verbose_log"))
+            NVN_LOG("shader %016llx (%s) con switch: tablas de c1 %s\n", static_cast<unsigned long long>(print),
+                    nvnshader::stage_name(out.shader.stage), options.constants ? "sí" : "no");
         if (NVN_FLAG("dump_brx")) {  // DEPURACIÓN: su código y su sección de control, para estudiarlo con shadertool
             char name[40];
             snprintf(name, sizeof name, "brx_%016llx", static_cast<unsigned long long>(print));
@@ -730,7 +742,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             out.stripped_module = VK_NULL_HANDLE;
     }
     int n = ++g_translated;
-    if (n % 100 == 0) {
+    if (n % 100 == 0 && NVN_FLAG("verbose_log")) {
         size_t distinct = 0;
         {
             std::lock_guard lock(g_prints_mutex);
@@ -985,10 +997,12 @@ void prefetch_loop() {
         if (translate_stage(stage, ~0ull, 0, second.code.size(), 0, 0, mode)) {
             if (is_compute && stage.shader.stage == nvnshader::Stage::Compute)
                 nvn::prefetch_compute_pipeline(stage);
-            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            NVN_LOG("precarga BRX/compute: %016llx (%s, %zu palabras) lista en segundo plano en %.1f ms\n",
-                    static_cast<unsigned long long>(stage.print), nvnshader::stage_name(stage.shader.stage),
-                    stage.shader.spirv.size(), ms);
+            if (NVN_FLAG("verbose_log")) {
+                const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                NVN_LOG("precarga BRX/compute: %016llx (%s, %zu palabras) lista en segundo plano en %.1f ms\n",
+                        static_cast<unsigned long long>(stage.print), nvnshader::stage_name(stage.shader.stage),
+                        stage.shader.spirv.size(), ms);
+            }
         }
         if (claimed) finish_translation(probe.cache_key);
         if (stage.module || stage.stripped_module) {
@@ -1190,8 +1204,9 @@ nvn::ProgramStage::Variant nvn::vertex_variant(ProgramStage& stage, uint64_t inp
             v = {variant.module, variant.cache_key};
         } else {
             if (variant.module) vkDestroyShaderModule(vk()->device, variant.module, nullptr);
-            NVN_LOG("vertex %016llx: typed translation unavailable, specializing the base interface\n",
-                    static_cast<unsigned long long>(stage.print));
+            if (NVN_FLAG("verbose_log"))
+                NVN_LOG("vertex %016llx: typed translation unavailable, specializing the base interface\n",
+                        static_cast<unsigned long long>(stage.print));
         }
     }
     if (!v.module) {

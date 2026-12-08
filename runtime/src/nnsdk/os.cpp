@@ -886,7 +886,10 @@ int64_t wait_clock_ns() {
 std::atomic<const void*> g_hot_objects[8];
 std::atomic<uint32_t> g_hot_next{0};
 
+inline int64_t slow_wait_start() { return NVN_FLAG("verbose_log") ? wait_clock_ns() : 0; }
+
 void log_signal(const char* what, const void* object, const void* caller) {
+    if (!NVN_FLAG("verbose_log")) return;
     for (auto& hot : g_hot_objects) {
         if (hot.load(std::memory_order_relaxed) != object) continue;
         static std::atomic<int> logged{0};
@@ -899,8 +902,9 @@ void log_signal(const char* what, const void* object, const void* caller) {
 }
 
 void log_slow_wait(const char* what, const void* object, int64_t start_ns, const void* caller) {
+    if (!start_ns) return;
     const int64_t end_ns = wait_clock_ns(), ms = (end_ns - start_ns) / 1'000'000;
-    if (ms < 150 || !NVN_FLAG("verbose_log")) return;
+    if (ms < 150) return;
     // Solo los objetos en los que espera GameThread (el que despierta primero en cada ciclo lento de MH Rise).
     char waiter[32] = "?";
     pthread_getname_np(pthread_self(), waiter, sizeof waiter);
@@ -938,12 +942,12 @@ void BroadcastConditionVariable(ConditionVariableType* c) {
     g_conds.get(c).signal(true);
 }
 void WaitConditionVariable(ConditionVariableType* c, MutexType* m) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     g_conds.get(c).wait(&g_mutexes.get(m).m, kForever);
     nnsdk::log_slow_wait("WaitConditionVariable", c, start, __builtin_return_address(0));
 }
 ConditionVariableStatus TimedWaitConditionVariable(ConditionVariableType* c, MutexType* m, TimeSpan t) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     const bool ok = g_conds.get(c).wait(&g_mutexes.get(m).m, deadline_of(t));
     if (!ok) nnsdk::log_slow_wait("TimedWaitConditionVariable caducado", c, start, __builtin_return_address(0));
     return ok ? ConditionVariableStatus_NoTimeout : ConditionVariableStatus_Timeout;
@@ -1072,13 +1076,13 @@ void InitializeEvent(EventType* e, bool signaled, EventClearMode mode) {
 void FinalizeEvent(EventType* e) { g_events.erase(e); }
 void SignalEvent(EventType* e) { g_events.get(e).signal(); }
 void WaitEvent(EventType* e) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     g_events.get(e).wait();
     nnsdk::log_slow_wait("WaitEvent", e, start, __builtin_return_address(0));
 }
 bool TryWaitEvent(EventType* e) { return g_events.get(e).try_take(); }
 bool TimedWaitEvent(EventType* e, TimeSpan t) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     const bool ok = g_events.get(e).wait(t.ns);
     if (!ok) nnsdk::log_slow_wait("TimedWaitEvent caducado", e, start, __builtin_return_address(0));
     return ok;
@@ -1087,7 +1091,7 @@ void ClearEvent(EventType* e) { g_events.get(e).clear(); }
 
 void DestroySystemEvent(SystemEventType* e) { g_events.erase(e); }
 void WaitSystemEvent(SystemEventType* e) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     g_events.get(e).wait();
     nnsdk::log_slow_wait("WaitSystemEvent", e, start, __builtin_return_address(0));
 }
@@ -1102,12 +1106,12 @@ void InitializeSemaphore(SemaphoreType* s, int initial, int max) {
 }
 void FinalizeSemaphore(SemaphoreType* s) { g_semaphores.erase(s); }
 void AcquireSemaphore(SemaphoreType* s) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     acquire_semaphore(s, kForever);
     nnsdk::log_slow_wait("AcquireSemaphore", s, start, __builtin_return_address(0));
 }
 bool TimedAcquireSemaphore(SemaphoreType* s, TimeSpan t) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     const bool ok = acquire_semaphore(s, deadline_of(t));
     if (!ok) nnsdk::log_slow_wait("TimedAcquireSemaphore caducado", s, start, __builtin_return_address(0));
     return ok;
@@ -1185,7 +1189,7 @@ bool TrySendMessageQueue(MessageQueueType* q, uintptr_t data) { return send_mess
 void JamMessageQueue(MessageQueueType* q, uintptr_t data) { send_message(q, data, true, true); }
 bool TryJamMessageQueue(MessageQueueType* q, uintptr_t data) { return send_message(q, data, true, false); }
 void ReceiveMessageQueue(uintptr_t* out, MessageQueueType* q) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     receive_message(out, q, true);
     nnsdk::log_slow_wait("ReceiveMessageQueue", q, start, __builtin_return_address(0));
 }
@@ -1217,14 +1221,14 @@ void UnlinkMultiWaitHolder(MultiWaitHolderType* h) {
 void SetMultiWaitHolderUserData(MultiWaitHolderType* h, uintptr_t data) { g_holders.get(h).user_data = data; }
 uintptr_t GetMultiWaitHolderUserData(const MultiWaitHolderType* h) { return g_holders.get(h).user_data; }
 MultiWaitHolderType* WaitAny(MultiWaitType* w) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     MultiWaitHolderType* h = wait_any(w, kForever);
     nnsdk::log_slow_wait("WaitAny", w, start, __builtin_return_address(0));
     return h;
 }
 MultiWaitHolderType* TryWaitAny(MultiWaitType* w) { return wait_any(w, 0); }
 MultiWaitHolderType* TimedWaitAny(MultiWaitType* w, TimeSpan t) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     MultiWaitHolderType* h = wait_any(w, deadline_of(t));
     if (!h) nnsdk::log_slow_wait("TimedWaitAny caducado", w, start, __builtin_return_address(0));
     return h;
@@ -1356,8 +1360,9 @@ void StartThread(ThreadType* type) {
     set_state(type, Started);
     t.started = pthread_create(&t.pthread, &attr, thread_entry, &t) == 0;
     pthread_attr_destroy(&attr);
-    printf("[nnsdk] hilo '%s' fn=%p arg=%p pila=%zu KB núcleo %d%s\n", t.name, reinterpret_cast<void*>(t.fn), t.arg,
-           t.stack_size / 1024, t.ideal_core, t.started ? "" : " NO SE PUDO CREAR");
+    if (!t.started || NVN_FLAG("verbose_log"))
+        printf("[nnsdk] hilo '%s' fn=%p arg=%p pila=%zu KB núcleo %d%s\n", t.name, reinterpret_cast<void*>(t.fn), t.arg,
+               t.stack_size / 1024, t.ideal_core, t.started ? "" : " NO SE PUDO CREAR");
 }
 
 void WaitThread(ThreadType* type) {
@@ -1517,7 +1522,7 @@ Result AllocateAddressRegion(uintptr_t* out, size_t size) {
     std::lock_guard lock(g_regions_m);
     g_regions[reinterpret_cast<uintptr_t>(p)] = size;
     *out = reinterpret_cast<uintptr_t>(p);
-    printf("[nnsdk] AllocateAddressRegion %p +%zu KB\n", p, size / 1024);
+    if (NVN_FLAG("verbose_log")) printf("[nnsdk] AllocateAddressRegion %p +%zu KB\n", p, size / 1024);
     return ResultSuccess;
 }
 Result FreeAddressRegion(uintptr_t address) {
@@ -1529,12 +1534,12 @@ Result FreeAddressRegion(uintptr_t address) {
     return ResultSuccess;
 }
 Result AllocateMemoryPages(uintptr_t address, size_t size) {
-    printf("[nnsdk] AllocateMemoryPages 0x%lx +%zu KB\n", address, size / 1024);
+    if (NVN_FLAG("verbose_log")) printf("[nnsdk] AllocateMemoryPages 0x%lx +%zu KB\n", address, size / 1024);
     return mprotect(reinterpret_cast<void*>(address), size, PROT_READ | PROT_WRITE) == 0 ? ResultSuccess
                                                                                          : Result{0x1801};
 }
 Result FreeMemoryPages(uintptr_t address, size_t size) {
-    printf("[nnsdk] FreeMemoryPages 0x%lx +%zu KB\n", address, size / 1024);
+    if (NVN_FLAG("verbose_log")) printf("[nnsdk] FreeMemoryPages 0x%lx +%zu KB\n", address, size / 1024);
     madvise(reinterpret_cast<void*>(address), size, MADV_DONTNEED);
     mprotect(reinterpret_cast<void*>(address), size, PROT_NONE);
     return ResultSuccess;

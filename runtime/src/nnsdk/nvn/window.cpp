@@ -232,6 +232,7 @@ namespace {
 // DEPURACIÓN: <datos>/lsfg_margen con unos milisegundos (p. ej. "4"): margen fijo entre el generado y el real, en vez
 // del que se ajusta solo. Se lee como mucho una vez por segundo; -1 si no hay fichero.
 int64_t live_margin_ns() {
+    if (!NVN_FLAG("lsfg_margen")) return -1;
     static int64_t value = -1;
     static std::chrono::steady_clock::time_point next{};
     const auto now = std::chrono::steady_clock::now();
@@ -244,7 +245,7 @@ int64_t live_margin_ns() {
             fclose(f);
         }
         const int64_t v = ms < 0 ? -1 : static_cast<int64_t>(ms * 1e6);
-        if (v != value) {
+        if (v != value && NVN_FLAG("verbose_log")) {
             if (v < 0) NVN_LOG("lsfg: margen del real tras el generado: automático\n");
             else NVN_LOG("lsfg: margen del real tras el generado fijo en %.1f ms\n", ms);
         }
@@ -426,8 +427,9 @@ void dynamic_resolution(int64_t period_ns) {
     const BaseResolution base = base_resolution();
     static int base_logged = 0;
     if (base.lines != base_logged) {
-        NVN_LOG("resolución base: ajuste %dp, factor %.3f%s\n", base.lines, base.rate,
-                NVN_FLAG("no_dynamic_resolution") ? ", fija" : ", la dinámica baja desde ahí");
+        if (NVN_FLAG("verbose_log"))
+            NVN_LOG("resolución base: ajuste %dp, factor %.3f%s\n", base.lines, base.rate,
+                    NVN_FLAG("no_dynamic_resolution") ? ", fija" : ", la dinámica baja desde ahí");
         base_logged = base.lines;
     }
     if (NVN_FLAG("no_dynamic_resolution")) {
@@ -462,7 +464,7 @@ void dynamic_resolution(int64_t period_ns) {
             if (worst * up * up < 0.78 * budget) level--;
         }
         if (level != d.level) {
-            if (d.logged++ < 40)
+            if (NVN_FLAG("verbose_log") && d.logged++ < 40)
                 NVN_LOG("resolución dinámica: x%.3f -> x%.3f, GPU del juego %.1f ms\n", kRates[d.level],
                         kRates[level], gpu / 1e6);
             d.level = level;
@@ -484,6 +486,7 @@ void dynamic_resolution(int64_t period_ns) {
 // Sin frames lentos, una cada 60 s. Con fflush: si el juego se cierra, no se pierde lo último (va por la tubería, no a la
 // SD desde aquí).
 void log_pace(const nvn::Window& w) {
+    if (!NVN_FLAG("perf_stats") && !NVN_FLAG("verbose_log")) return;
     using clock = std::chrono::steady_clock;
     auto proc_cpu_ns = []() -> uint64_t {
         timespec ts{};
@@ -597,7 +600,8 @@ float game_max_fps(int cap) {
         ours = 0.0f;
     }
     if (target != logged) {
-        NVN_LOG("reloj del juego: MaxFps %.0f%s\n", target, cap ? " (límite del menú)" : "");
+        if (NVN_FLAG("verbose_log"))
+            NVN_LOG("reloj del juego: MaxFps %.0f%s\n", target, cap ? " (límite del menú)" : "");
         logged = target;
     }
     return target;
@@ -839,8 +843,9 @@ void nvn::present(Window& w, int index) {
         dynamic_resolution(period_ns);
         game_tweaks();
         if (period_ns != logged_period) {
-            NVN_LOG("ritmo de presentación: %.1f ms por frame (%.0f fps)%s\n", period_ns / 1e6, 1e9 / period_ns,
-                    cap ? " (límite del menú)" : "");
+            if (NVN_FLAG("verbose_log"))
+                NVN_LOG("ritmo de presentación: %.1f ms por frame (%.0f fps)%s\n", period_ns / 1e6, 1e9 / period_ns,
+                        cap ? " (límite del menú)" : "");
             logged_period = period_ns;
         }
         const auto period = std::chrono::nanoseconds(period_ns);
@@ -937,7 +942,10 @@ int nvnWindowGetPresentInterval(const void* window) {
 }
 void nvnWindowSetPresentInterval(void* window, int interval) {
     static int last = -1;
-    if (interval != last) NVN_LOG("intervalo de presentación %d\n", interval), last = interval;
+    if (interval != last) {
+        if (NVN_FLAG("verbose_log")) NVN_LOG("intervalo de presentación %d\n", interval);
+        last = interval;
+    }
     if (nvn::Window* w = nvn::g_windows.get(window)) w->present_interval = interval;
 }
 int nvnWindowGetNumTextures(const void* window) {
@@ -949,7 +957,8 @@ void nvnWindowSetCrop(void* window, int x, int y, int w, int h) {
     if (!win) return;
     static VkRect2D logged{};  // DEPURACIÓN: cada recorte nuevo
     const VkRect2D crop{{x, y}, {static_cast<uint32_t>(std::max(w, 0)), static_cast<uint32_t>(std::max(h, 0))}};
-    if (memcmp(&crop, &logged, sizeof crop) != 0) NVN_LOG("recorte de la ventana %d,%d %dx%d\n", x, y, w, h), logged = crop;
+    if (NVN_FLAG("verbose_log") && memcmp(&crop, &logged, sizeof crop) != 0)
+        NVN_LOG("recorte de la ventana %d,%d %dx%d\n", x, y, w, h), logged = crop;
     win->crop = crop;
 }
 // NVNrectangle: x, y, ancho, alto.

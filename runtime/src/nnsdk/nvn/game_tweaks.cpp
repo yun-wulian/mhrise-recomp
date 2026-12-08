@@ -236,12 +236,12 @@ struct ByteSwitch {
 void byte_switch(uint8_t* renderer, ByteSwitch& b, bool on) {
     volatile uint8_t* v = renderer + b.offset;
     if (!b.seen || !b.ours || *v != b.want) b.game = *v;  // the game set it (a load): that's the new default
-    if (!b.seen) NVN_LOG("game settings: %s is %u in the game\n", b.name, b.game);
+    if (!b.seen && NVN_FLAG("verbose_log")) NVN_LOG("game settings: %s is %u in the game\n", b.name, b.game);
     b.seen = true;
     const uint8_t target = on ? b.want : b.game;
     if (*v != target) {
         *v = target;
-        NVN_LOG("game settings: %s %u (game's %u)\n", b.name, target, b.game);
+        if (NVN_FLAG("verbose_log")) NVN_LOG("game settings: %s %u (game's %u)\n", b.name, target, b.game);
     }
     b.ours = on;
 }
@@ -258,12 +258,12 @@ template <typename Want>
 void int_switch(uint8_t* renderer, IntSwitch& s, bool on, Want want) {
     volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(renderer + s.offset);
     if (!s.seen || !s.ours || *v != s.last) s.game = *v;  // the game set it: that's the new default
-    if (!s.seen) NVN_LOG("game settings: %s is %u in the game\n", s.name, s.game);
+    if (!s.seen && NVN_FLAG("verbose_log")) NVN_LOG("game settings: %s is %u in the game\n", s.name, s.game);
     s.seen = true;
     const uint32_t target = on ? want(s.game) : s.game;
     if (*v != target) {
         *v = target;
-        NVN_LOG("game settings: %s %u (game's %u)\n", s.name, target, s.game);
+        if (NVN_FLAG("verbose_log")) NVN_LOG("game settings: %s %u (game's %u)\n", s.name, target, s.game);
     }
     s.last = target;
     s.ours = on;
@@ -283,7 +283,7 @@ void draw_distance(uint8_t* renderer) {
     static float game = 0, last = 0;
     static bool seen = false, ours = false;
     if (!seen || !ours || *ratio != last) {  // the game set it (a new area): that's the new default
-        if (!seen || *ratio != game) NVN_LOG("game settings: SmallObjectCullingRatio = %g\n", *ratio);
+        if ((!seen || *ratio != game) && NVN_FLAG("verbose_log")) NVN_LOG("game settings: SmallObjectCullingRatio = %g\n", *ratio);
         game = *ratio;
     }
     seen = true;
@@ -291,7 +291,8 @@ void draw_distance(uint8_t* renderer) {
     const float target = share < 1.0f ? game / share : game;
     if (*ratio != target) {
         *ratio = target;
-        NVN_LOG("game settings: render distance %.0f%% (culling ratio %g, game's %g)\n", share * 100, target, game);
+        if (NVN_FLAG("verbose_log"))
+            NVN_LOG("game settings: render distance %.0f%% (culling ratio %g, game's %g)\n", share * 100, target, game);
     }
     last = target;
     ours = share < 1.0f;
@@ -315,14 +316,14 @@ void renderer_switches(const uint8_t* base) {
     static uint8_t game_dynamic = 0;
     static bool seen = false, ours = false;
     if (!seen || !ours || *dynamic != 0) game_dynamic = *dynamic;
-    if (!seen) NVN_LOG("game settings: dynamic shadows is %u in the game\n", game_dynamic);
+    if (!seen && NVN_FLAG("verbose_log")) NVN_LOG("game settings: dynamic shadows is %u in the game\n", game_dynamic);
     seen = true;
     const bool off = NVN_FLAG("no_dynamic_shadows");
     const uint8_t target = off ? 0 : game_dynamic;
     if (*dynamic != target) {
         using Setter = void (*)(void*, bool);
         reinterpret_cast<Setter>(const_cast<uint8_t*>(base) + kDynamicShadowSetter)(renderer, target != 0);
-        NVN_LOG("game settings: dynamic shadows %u (game's %u)\n", target, game_dynamic);
+        if (NVN_FLAG("verbose_log")) NVN_LOG("game settings: dynamic shadows %u (game's %u)\n", target, game_dynamic);
     }
     ours = off;
 
@@ -334,6 +335,7 @@ void renderer_switches(const uint8_t* base) {
     }
     draw_distance(renderer);
 
+    if (!NVN_FLAG("verbose_log")) return;
     // The numbers we don't change yet: logged when the game sets them, to learn what it uses.
     struct Logged {
         const char* name;

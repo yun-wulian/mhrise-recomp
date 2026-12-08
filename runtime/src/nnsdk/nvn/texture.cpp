@@ -540,7 +540,8 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
         NVN_LOG("textura con formato 0x%x sin mapear: %dx%dx%d target %d niveles %d flags 0x%x\n", b->format, b->width,
                 b->height, b->depth, b->target, b->levels, b->flags);
     t.layout = layout_of(*b);
-    if (b->flags & 0x20) {  // DEPURACIÓN: texturas sparse (streaming): ¿cómo las crea y re-crea?
+    const bool verbose = NVN_FLAG("verbose_log");
+    if (verbose && (b->flags & 0x20)) {  // DEPURACIÓN: texturas sparse (streaming): ¿cómo las crea y re-crea?
         static int logged = 0;
         if (logged++ < 200)
             NVN_LOG("textura sparse %p%s: %dx%d formato 0x%x niveles %d pool %p +0x%llx -> %p\n", texture,
@@ -548,7 +549,7 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
                     static_cast<unsigned long long>(b->offset), static_cast<void*>(nvn::g_memory_pools.get(b->pool) ?
                     nvn::g_memory_pools.get(b->pool)->storage + b->offset : nullptr));
     }
-    if (b->has_packaged_layout) {  // DEPURACIÓN: qué dice el empaquetador frente a nuestros bloques
+    if (verbose && b->has_packaged_layout) {  // DEPURACIÓN: qué dice el empaquetador frente a nuestros bloques
         static int logged = 0;
         if (logged++ < 400) {
             const auto& l0 = t.layout.levels.empty() ? nvn::LevelLayout{} : t.layout.levels[0];
@@ -565,7 +566,7 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
         t.virtual_storage = pool->reserved;
         t.gpu_only_virtual = pool->reserved && (pool->flags & nvn::kPoolFlagCpuNoAccess) && !t.layout.linear;
     }
-    if ((b->width == 1600 && b->height == 904) || (b->width == 800 && b->height == 452))  // DEPURACIÓN: vídeo
+    if (verbose && ((b->width == 1600 && b->height == 904) || (b->width == 800 && b->height == 452)))  // DEPURACIÓN: vídeo
         NVN_LOG("textura de vídeo %p: %dx%d formato 0x%x flags 0x%x stride %d pool %p +0x%llx -> %p\n", texture, b->width,
                 b->height, b->format, b->flags, b->stride, b->pool, static_cast<unsigned long long>(b->offset),
                 static_cast<void*>(t.storage));
@@ -713,15 +714,17 @@ void nvnTextureViewSetDepthStencilMode(TextureViewDesc* v, int mode) {
     v->depth_stencil_mode = mode;
 }
 void nvnTextureViewSetSwizzle(TextureViewDesc* v, int r, int g, int b, int a) {
-    static int logged = 0;  // DEPURACIÓN: qué combinaciones usa el juego
-    static int seen[16][4];
-    bool fresh = true;
-    for (int k = 0; k < std::min(logged, 16); k++)
-        if (seen[k][0] == r && seen[k][1] == g && seen[k][2] == b && seen[k][3] == a) fresh = false;
-    if (fresh && logged < 16) {
-        seen[logged][0] = r, seen[logged][1] = g, seen[logged][2] = b, seen[logged][3] = a;
-        logged++;
-        NVN_LOG("swizzle de vista: %d %d %d %d\n", r, g, b, a);
+    if (NVN_FLAG("verbose_log")) {
+        static int logged = 0;  // DEPURACIÓN: qué combinaciones usa el juego
+        static int seen[16][4];
+        bool fresh = true;
+        for (int k = 0; k < std::min(logged, 16); k++)
+            if (seen[k][0] == r && seen[k][1] == g && seen[k][2] == b && seen[k][3] == a) fresh = false;
+        if (fresh && logged < 16) {
+            seen[logged][0] = r, seen[logged][1] = g, seen[logged][2] = b, seen[logged][3] = a;
+            logged++;
+            NVN_LOG("swizzle de vista: %d %d %d %d\n", r, g, b, a);
+        }
     }
     v->flags |= nvn::kViewSwizzle;
     v->swizzle[0] = r, v->swizzle[1] = g, v->swizzle[2] = b, v->swizzle[3] = a;
@@ -786,7 +789,7 @@ void nvnTexturePoolRegisterTexture(void* pool, int id, const void* texture, cons
     const auto entry = nvn::TexturePoolEntry{owner ? owner->ref : nvn::ResourceRef<nvn::Texture>{}, view ? *view : TextureViewDesc{}};
     if (owner && view && (view->flags & nvn::kViewFormat)) nvn::declare_texture_view_format(*owner, *view);
     p->register_texture(id, entry);
-    {  // DEPURACIÓN: ¿limita el juego los niveles al registrar (streaming)?
+    if (NVN_FLAG("verbose_log")) {  // DEPURACIÓN: ¿limita el juego los niveles al registrar (streaming)?
         static std::atomic<unsigned> with_levels{}, total{};
         const unsigned registered = total.fetch_add(1, std::memory_order_relaxed) + 1;
         const nvn::Texture* t = owner.get();
@@ -884,7 +887,7 @@ void nvnSamplerBuilderSetWrapMode(SamplerDesc* b, int s, int t, int r) { b->wrap
 void nvnSamplerBuilderSetLodClamp(SamplerDesc* b, float min, float max) {
     b->lod_min = min, b->lod_max = max;
     static int logged = 0;  // DEPURACIÓN
-    if (min > 0 && logged++ < 20) NVN_LOG("sampler con LOD mínimo %.2f (máximo %.2f)\n", min, max);
+    if (min > 0 && NVN_FLAG("verbose_log") && logged++ < 20) NVN_LOG("sampler con LOD mínimo %.2f (máximo %.2f)\n", min, max);
 }
 void nvnSamplerBuilderSetLodBias(SamplerDesc* b, float bias) { b->lod_bias = bias; }
 void nvnSamplerBuilderSetCompare(SamplerDesc* b, int mode, int func) { b->compare_mode = mode, b->compare_func = func; }

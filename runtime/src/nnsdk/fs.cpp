@@ -133,7 +133,8 @@ void mount(const char* name, const std::string& dir, bool read_only = false, boo
     mkdir(dir.c_str(), 0775);
     std::lock_guard lock(g_mounts_m);
     g_mounts[name] = Mount{dir, read_only, journaled};
-    printf("[fs] %s: -> %s%s\n", name, dir.c_str(), read_only ? " (solo lectura)" : "");
+    if (NVN_FLAG("verbose_log"))
+        printf("[fs] %s: -> %s%s\n", name, dir.c_str(), read_only ? " (solo lectura)" : "");
 }
 
 // Mods, as LayeredFS does on a Switch: <datos>/mods/<any name>/romfs/... holds files that take the place of the game's
@@ -154,7 +155,8 @@ const std::vector<std::string>& mod_roots() {
             closedir(d);
         }
         std::sort(r.begin(), r.end());
-        for (const std::string& m : r) printf("[fs] mod: %s\n", m.c_str());
+        if (NVN_FLAG("verbose_log"))
+            for (const std::string& m : r) printf("[fs] mod: %s\n", m.c_str());
         return r;
     }();
     return roots;
@@ -173,7 +175,7 @@ std::string host_path(const char* path, Mount* out = nullptr) {
             struct stat st;
             if (stat(modded.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                 static std::atomic<int> logged{0};
-                if (logged++ < 64) printf("[fs] mod file: %s\n", modded.c_str());
+                if (NVN_FLAG("verbose_log") && logged++ < 64) printf("[fs] mod file: %s\n", modded.c_str());
                 std::lock_guard lock(g_mounts_m);
                 auto it = g_mounts.find(name);
                 if (it == g_mounts.end()) return {};
@@ -225,6 +227,7 @@ void backup(const Mount& m, const std::string& host) {
 }
 
 void log_open(const char* path, bool ok) {
+    if (!NVN_FLAG("verbose_log")) return;
     if (!ok)
         printf("[fs] no existe: %s\n", path);
     else if (g_logged_opens++ < 40)
@@ -325,7 +328,7 @@ Result GetFreeSpaceSize(int64_t* out, const char* path) {
 
 // Confirma lo escrito: a disco, y el próximo cambio vuelve a copiar la versión (nueva) confirmada.
 Result Commit(const char* name) {
-    printf("[fs] commit %s\n", name);
+    if (NVN_FLAG("verbose_log")) printf("[fs] commit %s\n", name);
     sync();
     Mount m;
     if (!host_path(name, &m).empty() && m.journaled) {
@@ -364,8 +367,9 @@ void CloseFile(FileHandle h) {
 // Los pak de rom: se leen a trozos al azar: pread directo, repetido si el kernel devuelve menos (señal o FUSE).
 Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t size) {
     int fd = static_cast<File*>(h.handle)->fd;
-    timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const bool trace = NVN_FLAG("fs_trace");
+    timespec t0{};
+    if (trace) clock_gettime(CLOCK_MONOTONIC, &t0);
     nnsdk::watch::BlockWrite inflight(uintptr_t(buffer),size);
     nnsdk::watch::before_kernel_write(buffer, size);  // pread en memoria vigilada daría EFAULT
     size_t done = 0;
@@ -386,7 +390,7 @@ Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t 
     // DEPURACIÓN: <datos>/fs_trace registra las primeras lecturas (ruta, offset, tamaño, leído y un hash del
     // contenido) para compararlas con el archivo de verdad en el Mac.
     static std::atomic<int> traced{0};
-    if (NVN_FLAG("fs_trace") && traced++ < 3000) {
+    if (trace && traced++ < 3000) {
         uint64_t hash = 1469598103934665603ull;
         for (size_t k = 0; k < done; k++) hash = (hash ^ static_cast<uint8_t*>(buffer)[k]) * 1099511628211ull;
         timespec t1;
@@ -433,7 +437,7 @@ Result CreateFile(const char* path, int64_t size) {
     Mount m;
     std::string p = host_path(path, &m);
     if (m.read_only) return kWriteNotPermitted;
-    printf("[fs] crea %s (%lld bytes)\n", path, static_cast<long long>(size));
+    if (NVN_FLAG("verbose_log")) printf("[fs] crea %s (%lld bytes)\n", path, static_cast<long long>(size));
     int fd = p.empty() ? -1 : open(p.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0664);
     if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
     int ok = ftruncate(fd, size);
@@ -445,7 +449,7 @@ Result DeleteFile(const char* path) {
     std::string p = host_path(path, &m);
     if (m.read_only) return kWriteNotPermitted;
     if (p.empty()) return kPathNotFound;
-    printf("[fs] borra %s\n", path);
+    if (NVN_FLAG("verbose_log")) printf("[fs] borra %s\n", path);
     backup(m, p);
     return unlink(p.c_str()) == 0 ? ResultSuccess : from_errno();
 }
@@ -486,7 +490,7 @@ Result OpenDirectory(DirectoryHandle* out, const char* path, int mode) {
     std::string p = host_path(path);
     DIR* d = p.empty() ? nullptr : opendir(p.c_str());
     if (!d) {
-        printf("[fs] no existe la carpeta: %s\n", path);
+        if (NVN_FLAG("verbose_log")) printf("[fs] no existe la carpeta: %s\n", path);
         return kPathNotFound;
     }
     auto* dir = new Directory;

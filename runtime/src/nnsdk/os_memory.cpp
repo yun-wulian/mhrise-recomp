@@ -32,6 +32,7 @@
 #include "nnsdk/types.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/ini.h"
+#include "nnsdk/nvn/flags.h"
 
 namespace nnsdk {
 bool alias_heap_pages(void* dst, const void* src, size_t size);
@@ -236,7 +237,8 @@ Result SetMemoryHeapSize(size_t size) {
         nnsdk::watch::heap_forget(new_end, old_end - new_end);
         mprotect(reinterpret_cast<void*>(new_end), old_end - new_end, PROT_NONE);
     }
-    printf("[nnsdk] SetMemoryHeapSize %zu MB (antes %zu MB)\n", size / kMB, g_heap_size / kMB);
+    if (NVN_FLAG("verbose_log"))
+        printf("[nnsdk] SetMemoryHeapSize %zu MB (antes %zu MB)\n", size / kMB, g_heap_size / kMB);
     g_heap_size = size;
     return ResultSuccess;
 }
@@ -258,7 +260,8 @@ Result AllocateMemoryBlock(uintptr_t* out, size_t size) {
     if (left) g_free[address + want] = left;
     g_allocated += want;
     *out = address;
-    printf("[nnsdk] AllocateMemoryBlock 0x%lx +%zu KB\n", address, size / 1024);
+    if (NVN_FLAG("verbose_log"))
+        printf("[nnsdk] AllocateMemoryBlock 0x%lx +%zu KB\n", address, size / 1024);
     return ResultSuccess;
 }
 
@@ -273,7 +276,8 @@ void FreeMemoryBlock(uintptr_t address, size_t size) {
     discard(address, len);
     add_free(address, len);
     g_allocated = g_allocated > len ? g_allocated - len : 0;
-    printf("[nnsdk] FreeMemoryBlock 0x%lx +%zu KB\n", address, size / 1024);
+    if (NVN_FLAG("verbose_log"))
+        printf("[nnsdk] FreeMemoryBlock 0x%lx +%zu KB\n", address, size / 1024);
 }
 
 // El thread_local ELF del juego lo monta el loader (loader/tls.cpp) sin pedir memoria al juego; solo se apunta.

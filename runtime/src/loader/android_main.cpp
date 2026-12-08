@@ -39,6 +39,7 @@ namespace {
 // <datos>: la carpeta del juego que eligió el usuario en la pantalla de inicio (SetupActivity, files/carpeta.txt).
 std::string g_data;
 RunConfig g_cfg;
+bool g_verbose_log = false;
 
 // El log pasa por una tubería de 1 MB que vacía un hilo propio ("LogSD"). Antes cada printf escribía en la SD (FUSE →
 // MediaProvider → exFAT) desde el hilo que lo hacía, y con <datos>/verbose_log línea a línea: ~100 escrituras por segundo
@@ -150,9 +151,22 @@ enum : uint64_t {
 // botón de abajo también en los mandos de otras consolas). La consola sin esa propiedad (otro firmware): por nombre solo
 // si su mando se presenta como el del modo Retro (2022:3001, "Retroid Pocket Controller").
 // <datos>/xbox_buttons y <datos>/retro_buttons (en vivo) fuerzan una u otra para todos.
-int forced_layout() {  // 1: Xbox (por posición), 0: Retro (por nombre), -1: sin forzar
-    static int checks = 0, forced = -1;
-    if (checks++ % 32 == 0) forced = nnsdk::ini::on("xbox_buttons") ? 1 : nnsdk::ini::on("retro_buttons") ? 0 : -1;
+int forced_layout(bool force_refresh = false) {  // 1: Xbox (por posición), 0: Retro (por nombre), -1: sin forzar
+    static int forced = -1;
+    static long long last_stamp = -2;
+    static std::chrono::steady_clock::time_point next_check{};
+    const auto now = std::chrono::steady_clock::now();
+    if (force_refresh || now >= next_check) {
+        next_check = now + std::chrono::seconds(2);
+        const long long stamp = nnsdk::ini::stamp();
+        if (force_refresh || stamp != last_stamp) {
+            last_stamp = stamp;
+            const auto values = nnsdk::ini::read();
+            const bool xbox = nnsdk::ini::on(values, "xbox_buttons", access((g_data + "/xbox_buttons").c_str(), F_OK) == 0);
+            const bool retro = !xbox && nnsdk::ini::on(values, "retro_buttons", access((g_data + "/retro_buttons").c_str(), F_OK) == 0);
+            forced = xbox ? 1 : retro ? 0 : -1;
+        }
+    }
     return forced;
 }
 struct PadInfo {
@@ -625,7 +639,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (!mapped_key(keycode, &bit))
             bit = button_for(keycode, face && xbox_layout(app->activity, AInputEvent_getDeviceId(event)));
         static int logged = 0;  // DEPURACIÓN: las primeras teclas que llegan (de qué dispositivo)
-        if (logged++ < 12)
+        if (g_verbose_log && logged++ < 12)
             printf("[entrada] tecla %d acción %d dispositivo %d fuente %#x -> %#llx (en %p)\n", AKeyEvent_getKeyCode(event),
                    AKeyEvent_getAction(event), AInputEvent_getDeviceId(event), AInputEvent_getSource(event),
                    static_cast<unsigned long long>(bit), static_cast<void*>(&g_input));
@@ -834,13 +848,16 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     {
         std::lock_guard lock(g_pad_mutex);
         g_pad = std::move(set);
-        printf("[entrada] mando: zona muerta %.0f %%, gatillos desde %.0f %%, stick derecho %s, %zu combo(s)\n",
-               g_pad.deadzone * 100.0f, g_pad.trigger * 100.0f,
-               g_pad.right_axes == kAxesZ ? "en Z/RZ" : g_pad.right_axes == kAxesRx ? "en RX/RY" : "según el mando",
-               g_pad.combos.size());
-        for (const auto& [key, buttons] : g_pad.mapping)
-            printf("[input] controller key %d mapped to %#llx\n", key, static_cast<unsigned long long>(buttons));
+        if (g_verbose_log) {
+            printf("[entrada] mando: zona muerta %.0f %%, gatillos desde %.0f %%, stick derecho %s, %zu combo(s)\n",
+                   g_pad.deadzone * 100.0f, g_pad.trigger * 100.0f,
+                   g_pad.right_axes == kAxesZ ? "en Z/RZ" : g_pad.right_axes == kAxesRx ? "en RX/RY" : "según el mando",
+                   g_pad.combos.size());
+            for (const auto& [key, buttons] : g_pad.mapping)
+                printf("[input] controller key %d mapped to %#llx\n", key, static_cast<unsigned long long>(buttons));
+        }
     }
+    forced_layout(true);
     g_key_buttons = 0;  // (a key held while its mapping changed would stay pressed)
     publish();
 }
@@ -905,9 +922,13 @@ void* text_asker(void*) {
 #ifdef MHRISE_LUA_DEBUG
 std::vector<int32_t> g_hotkey;
 long long g_hotkey_stamp = -1;
+std::chrono::steady_clock::time_point g_hotkey_next_check{};
 std::vector<int32_t> g_held_keys, g_hotkey_swallowed;
 
 void read_hotkey() {
+    const auto now = std::chrono::steady_clock::now();
+    if (g_hotkey_stamp != -1 && now < g_hotkey_next_check) return;
+    g_hotkey_next_check = now + std::chrono::seconds(2);
     const long long stamp = nnsdk::ini::stamp();
     if (stamp == g_hotkey_stamp) return;
     g_hotkey_stamp = stamp;
@@ -1042,6 +1063,7 @@ void android_main(android_app* app) {
         // a línea (para leerlo en vivo, y lo último no se pierde si el proceso se cae).
         static char buffer[1 << 16];
         const bool verbose = nnsdk::ini::on("verbose_log") || nnsdk::ini::on("log_lines");
+        g_verbose_log = verbose;
         setvbuf(stdout, verbose ? nullptr : buffer, verbose ? _IOLBF : _IOFBF, verbose ? 0 : sizeof buffer);
         const bool direct = access((g_data + "/log_direct").c_str(), F_OK) == 0;
         const bool piped = !direct && start_log_pipe();
@@ -1085,7 +1107,8 @@ void android_main(android_app* app) {
         pthread_create(&thread, nullptr, replayer, nullptr);
         pthread_detach(thread);
     }
-    {
+    if (g_verbose_log || access((g_data + "/walk").c_str(), F_OK) == 0 ||
+        access((g_data + "/scripted_pad").c_str(), F_OK) == 0) {
         pthread_t thread;
         pthread_create(&thread, nullptr, walk, nullptr);
         pthread_detach(thread);

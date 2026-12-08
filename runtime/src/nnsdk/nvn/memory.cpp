@@ -214,7 +214,7 @@ nvn::Boolean nvnMemoryPoolInitialize(void* pool, const MemoryPoolBuilder* b) {
         nnsdk::watch::add_virtual_range(reinterpret_cast<uintptr_t>(p), size);
     }
     static int logged = 0;  // DEPURACIÓN: los pools físicos y virtuales (para confirmar sus flags)
-    if (((b->flags & (nvn::kPoolFlagPhysical | nvn::kPoolFlagVirtual)) || reserved) && logged++ < 12)
+    if (NVN_FLAG("verbose_log") && ((b->flags & (nvn::kPoolFlagPhysical | nvn::kPoolFlagVirtual)) || reserved) && logged++ < 12)
         NVN_LOG("memory pool %p %s: %zu KB, flags 0x%x, memoria %p%s\n", pool,
                 reserved ? "virtual" : (b->flags & nvn::kPoolFlagPhysical) ? "físico" : "", b->size >> 10, b->flags,
                 static_cast<void*>(storage), reserved && b->storage ? " (la del juego no se usa)" : "");
@@ -320,7 +320,7 @@ nvn::Boolean nvnMemoryPoolMapVirtual(void* pool, int count, const MappingRequest
             else
                 changed.emplace_back(begin, end);
         }
-        if (logged < 24) {  // DEPURACIÓN: las primeras (las del arranque: 6, 8 y 1 peticiones)
+        if (NVN_FLAG("verbose_log") && logged < 24) {  // DEPURACIÓN: las primeras (las del arranque: 6, 8 y 1 peticiones)
             logged++;
             NVN_LOG("MapVirtual %p: +0x%llx <- %p+0x%llx (%llu KB, clase 0x%x)%s\n", pool,
                     static_cast<unsigned long long>(r.virtual_offset), r.physical_pool,

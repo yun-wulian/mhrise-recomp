@@ -858,7 +858,7 @@ public:
         if (next.in_flight) return false;
         Generation& old = gens_[active_];
         static int logged = 0;
-        if (logged++ < 20 || logged % 100 == 0)
+        if (NVN_FLAG("verbose_log") && (logged++ < 20 || logged % 100 == 0))
             NVN_LOG("caché de vértices: generación nueva (%zu entradas, %llu MB, %llu frames desde la anterior)\n",
                     entries_.size(), static_cast<unsigned long long>(old.used >> 20),
                     static_cast<unsigned long long>(frame - reset_frame_));
@@ -889,7 +889,7 @@ public:
     void maybe_reset(uint64_t frame) {
         if (!needs_reset(frame)) return;
         static int logged = 0;
-        if (logged++ < 20 || logged % 100 == 0)
+        if (NVN_FLAG("verbose_log") && (logged++ < 20 || logged % 100 == 0))
             NVN_LOG("caché de vértices vaciada (%zu entradas, %llu frames desde la anterior)\n", entries_.size(),
                     static_cast<unsigned long long>(frame - reset_frame_));
         gens_[active_].arena.reset();
@@ -998,6 +998,7 @@ uint64_t record_sum(const PipelineRecord& r) {
 // puntuales también son cubos y se escriben cada frame).
 static void note_cube_write(const Texture& t, const TextureViewDesc& v, const char* how, const Texture* src,
                             uint64_t pixel_print, uint64_t frame) {
+    if (!NVN_FLAG("verbose_log")) return;
     static std::mutex m;
     static std::set<std::tuple<const void*, const char*, const void*>> seen;
     const int layer = (v.flags & kViewLayers) ? v.base_layer : 0, level = (v.flags & kViewLevels) ? v.base_level : 0;
@@ -1619,6 +1620,7 @@ private:
     // El hilo del guardado lee la caché del driver (vkGetPipelineCacheData): una pipeline que el ejecutor crea a la vez
     // puede esperar dentro del driver a que acabe. note_pipeline_during_save lo dice (con lo que tardó).
     void note_pipeline_during_save(uint64_t us) {
+        if (!NVN_FLAG("verbose_log")) return;
         static int logged = 0;
         if (logged++ < 32)
             NVN_LOG("pipeline creada mientras el guardado leía la caché del driver: %.1f ms en NvnSubmit (%d veces)\n",
@@ -2006,7 +2008,7 @@ private:
     // DEPURACIÓN (perfil): bytes copiados por (dirección, tamaño, si es SSBO y la etapa), para ver qué rangos pesan.
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> prof_copied_ranges_;  // clave -> (bytes, veces)
     void note_copy(uint64_t address, uint64_t size, bool ssbo, int stage) {
-        if (size < 256 * 1024) return;
+        if (!prof_active_ || size < 256 * 1024) return;
         auto& e = prof_copied_ranges_[address * 31 + size * 7 + ssbo * 2 + stage];
         e.first += size, e.second++;
         if (e.second == 1) prof_copied_keys_[address * 31 + size * 7 + ssbo * 2 + stage] = {address, size, ssbo, stage};
@@ -2082,6 +2084,7 @@ private:
                     (unsigned long long)frame_, (unsigned long long)address, (unsigned long long)o.size,
                     (unsigned long long)o.producer.shader, (unsigned long long)o.producer.frame,
                     (unsigned long long)erase_by_, (unsigned long long)erase_by_size_, erase_why_);
+        if (!prof_active_) return;
         for (LostCount& l : prof_lost_)
             if (l.why == erase_why_ || strcmp(l.why, erase_why_) == 0) {
                 l.count++, l.bytes += o.size;
@@ -2252,7 +2255,7 @@ private:
             std::find(linear_written_.begin(), linear_written_.end(), &t) == linear_written_.end()) {
             linear_written_.push_back(&t);
             static int logged = 0;
-            if (logged++ < 16)
+            if (log_state_ && logged++ < 16)
                 NVN_LOG("linear texture %dx%d format 0x%x written by the GPU (%s): goes back to its memory at %p\n",
                         t.desc.width, t.desc.height, t.desc.format, what, static_cast<void*>(t.storage));
         }
@@ -2671,6 +2674,7 @@ private:
     std::map<uint64_t, uint64_t> gpu_written_ranges_;  // DEPURACIÓN: [inicio, fin) escritos por compute
     uint64_t prof_reads_[6] = {};                       // lecturas de eso: vértices, índices, ubo, ssbo, indirecto, cs-ssbo
     void note_read(int kind, uint64_t a, uint64_t size) {
+        if (!prof_active_) return;
         auto it = gpu_written_ranges_.upper_bound(a);
         if (it == gpu_written_ranges_.begin()) return;
         --it;
@@ -2753,20 +2757,26 @@ private:
     void log_hunt_probe() const;
     void hunt_mirror(const char* action, uint64_t base, const Mirror& mirror, uint64_t requested = 0,
                      uint64_t requested_size = 0) const;
+    bool prof_active_ = false;
     uint64_t load_period_runs_ = 0, load_period_slow_ = 0, load_period_run_ns_ = 0, load_period_worst_ns_ = 0;
     struct LoadTimer {
         Executor& e;
         LoadKind kind;
         std::chrono::steady_clock::time_point t0;
-        LoadTimer* parent;
+        LoadTimer* parent = nullptr;
         uint64_t child_ns = 0;
+        bool active = false;
         LoadTimer(Executor& ex, LoadKind k, uint64_t bytes = 0)
-            : e(ex), kind(k), t0(std::chrono::steady_clock::now()), parent(ex.load_top_) {
+            : e(ex), kind(k), active(ex.prof_active_) {
+            if (!active) return;
+            t0 = std::chrono::steady_clock::now();
+            parent = e.load_top_;
             e.load_top_ = this;
             e.load_run_.n[k]++;
             e.load_run_.bytes[k] += bytes;
         }
         ~LoadTimer() {
+            if (!active) return;
             const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
             e.load_run_.ns[kind] += ns > child_ns ? ns - child_ns : 0;
             if (parent) parent->child_ns += ns;
@@ -3230,7 +3240,7 @@ void Executor::compact_overlays() {
             if (!overlays_.count(address)) w.orphan = wb_orphans_ = true;
     }
     static int logged = 0;
-    if (logged++ < 10 || logged % 100 == 0)
+    if (log_state_ && (logged++ < 10 || logged % 100 == 0))
         NVN_LOG("overlays: arena llena (%zu); se conservan %zu (%zu de estado de la GPU, %.1f KB; %.1f MB usados hace poco; "
                 "%zu más escritos por la GPU, %.1f KB; %zu escritos por la GPU se pierden)\n",
                 before, restored, small_kept, small_bytes / 1024.0, bytes / 1048576.0, gpu_kept, gpu_bytes / 1024.0, gpu_lost);
@@ -3263,6 +3273,7 @@ void Executor::log_small_state(const char* why) {
 void Executor::prof_gpu_mark(const char* kind, const char* custom) {
     if (!prof_pool_) return;
     if (prof_frame_ == ~0ull) {  // ¿empezar? se mira al empezar el primer pase de cada frame, no en cada pase
+        if (!NVN_FLAG("profile_gpu")) return;
         static uint64_t checked = ~0ull;
         if (checked == frame_) return;
         checked = frame_;
@@ -3487,6 +3498,7 @@ void Executor::prof_gpu_report() {
 // Margen que se reserva además del coste de LSFG (ns): <datos>/lsfg_reserva con milisegundos, leído como mucho una vez
 // por segundo; sin fichero, 2 ms.
 int64_t Executor::reserve_margin_ns() {
+    if (!NVN_FLAG("lsfg_reserva")) return 2'000'000;
     const auto now = std::chrono::steady_clock::now();
     if (now >= reserve_next_) {
         reserve_next_ = now + std::chrono::seconds(1);
@@ -3497,7 +3509,7 @@ int64_t Executor::reserve_margin_ns() {
             fclose(f);
         }
         const int64_t v = static_cast<int64_t>(ms * 1e6);
-        if (v != reserve_margin_) NVN_LOG("resolución dinámica: margen para LSFG %.1f ms\n", ms);
+        if (v != reserve_margin_ && NVN_FLAG("verbose_log")) NVN_LOG("resolución dinámica: margen para LSFG %.1f ms\n", ms);
         reserve_margin_ = v;
     }
     return reserve_margin_;
@@ -3670,7 +3682,7 @@ void Executor::deliver_write_backs(uint64_t up_to) {
             readback_busy_[b->second]--;
             busy_readbacks_.erase(b);
         }
-        prof_wb_seen_[w.address] = {w.size, w.writers};
+        if (prof_active_) prof_wb_seen_[w.address] = {w.size, w.writers};
         auto st = wb_state_.find(w.address);
         if (st == wb_state_.end() || st->second.base.size() != w.size) continue;  // overlay rehecho: sin referencia
         if (st->second.generation != w.generation) continue;  // de antes de que la CPU lo reescribiera
@@ -3685,8 +3697,10 @@ void Executor::deliver_write_backs(uint64_t up_to) {
             memcpy(ws.base.data(), w.data, w.size);
             if (ws.watched) nnsdk::watch::collect(w.address, w.size, ws.keys, nullptr);
             prof_written_back_ += w.size;
-            auto& pd = prof_delivered_[w.address];
-            pd.first = w.size, pd.second += w.size;
+            if (prof_active_) {
+                auto& pd = prof_delivered_[w.address];
+                pd.first = w.size, pd.second += w.size;
+            }
             delivered_hash_[w.address] = range_hash(game, w.size);
             continue;
         }
@@ -3712,8 +3726,10 @@ void Executor::deliver_write_backs(uint64_t up_to) {
                 }
                 memcpy(game + at, w.data + at, n);
                 prof_written_back_ += n;
-                auto& pd = prof_delivered_[w.address];
-                pd.first = w.size, pd.second += n;
+                if (prof_active_) {
+                    auto& pd = prof_delivered_[w.address];
+                    pd.first = w.size, pd.second += n;
+                }
             }
             if (gpu_changed || cpu_changed) memcpy(base, game + at, n);
         }
@@ -3847,25 +3863,29 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (frame_ == trace_frame_ && !retire_fence_copy(true)) return false;
     cpu_publication_ok_ = true;
     auto t0 = std::chrono::steady_clock::now();
+    log_state_ = NVN_FLAG("verbose_log");
+    const bool perf_stats = NVN_FLAG("perf_stats");
+    prof_active_ = log_state_ || perf_stats || hunt_.start_ns != 0;
     // Perfil de cargas: lo de este envío (lo de fuera de run, p. ej. presentar, también cae aquí).
-    const uint64_t protect_ns0 = nnsdk::watch::protect_ns(), protects0 = nnsdk::watch::protects();
-    const uint64_t staging_ns0 = g_staging_new_ns.load(std::memory_order_relaxed), staging_new0 = g_staging_new.load(std::memory_order_relaxed),
-                   staging_bytes0 = g_staging_new_bytes.load(std::memory_order_relaxed),
-                   staging_reused0 = g_staging_reused.load(std::memory_order_relaxed);
+    const uint64_t protect_ns0 = prof_active_ ? nnsdk::watch::protect_ns() : 0,
+                   protects0 = prof_active_ ? nnsdk::watch::protects() : 0;
+    const uint64_t staging_ns0 = prof_active_ ? g_staging_new_ns.load(std::memory_order_relaxed) : 0,
+                   staging_new0 = prof_active_ ? g_staging_new.load(std::memory_order_relaxed) : 0,
+                   staging_bytes0 = prof_active_ ? g_staging_new_bytes.load(std::memory_order_relaxed) : 0,
+                   staging_reused0 = prof_active_ ? g_staging_reused.load(std::memory_order_relaxed) : 0;
     const uint64_t draws0 = draws_, dispatches0 = dispatches_;
     // CPU de este hilo y cambios de contexto: si el envío dura mucho más que su CPU, estuvo esperando (cerrojos, el
     // kernel) o le quitaron el núcleo (involuntarios: otros hilos en los núcleos grandes, p. ej. los de carga del juego).
     timespec cpu0{};
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
+    if (log_state_ || hunt_.start_ns) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
     rusage ru0{};
-    getrusage(RUSAGE_THREAD, &ru0);
+    if (log_state_) getrusage(RUSAGE_THREAD, &ru0);
     submit_index_++;
     // Interruptores, una vez por envío del juego. no_generations cambia la caché en el siguiente punto seguro
     // (entre draws o al terminar un envío de Vulkan).
     split_ = !NVN_FLAG("single_submit");
     gpu_stamps_ = !NVN_FLAG("ts_cpu");
     skip_compaction_gs_ = !NVN_FLAG("no_gs_skip");
-    log_state_ = NVN_FLAG("verbose_log");
     fast_depth_ = NVN_FLAG("fast_depth");
     prof_gpu_report();
     run_stamps_ = 0;
@@ -3916,12 +3936,14 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     prof_run_us_ += run_ns / 1000;
     frame_run_ns_ += run_ns;
     LoadProf& p = load_run_;
-    p.protect_ns = nnsdk::watch::protect_ns() - protect_ns0;
-    p.protects = nnsdk::watch::protects() - protects0;
-    p.staging_ns = g_staging_new_ns.load(std::memory_order_relaxed) - staging_ns0;
-    p.staging_new = g_staging_new.load(std::memory_order_relaxed) - staging_new0;
-    p.staging_bytes = g_staging_new_bytes.load(std::memory_order_relaxed) - staging_bytes0;
-    p.staging_reused = g_staging_reused.load(std::memory_order_relaxed) - staging_reused0;
+    if (prof_active_) {
+        p.protect_ns = nnsdk::watch::protect_ns() - protect_ns0;
+        p.protects = nnsdk::watch::protects() - protects0;
+        p.staging_ns = g_staging_new_ns.load(std::memory_order_relaxed) - staging_ns0;
+        p.staging_new = g_staging_new.load(std::memory_order_relaxed) - staging_new0;
+        p.staging_bytes = g_staging_new_bytes.load(std::memory_order_relaxed) - staging_bytes0;
+        p.staging_reused = g_staging_reused.load(std::memory_order_relaxed) - staging_reused0;
+    }
     const bool slow = run_ns >= kSlowRunMs * 1e6;
     if (slow && log_state_) {
         timespec cpu1{};
@@ -3936,7 +3958,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
                 static_cast<unsigned long long>(frame_), lists.size(), static_cast<unsigned long long>(draws_ - draws0),
                 static_cast<unsigned long long>(dispatches_ - dispatches0), load_summary(p, run_ns).c_str());
     }
-    if (run_ns >= 40'000'000) {  // para el log de ritmo (window.cpp), siempre
+    if (prof_active_ && run_ns >= 40'000'000) {  // para el log de ritmo (window.cpp)
         std::lock_guard lock(g_drop_stats.slow_mutex);
         if (run_ns > g_drop_stats.slow_ns) {
             g_drop_stats.slow_ns = run_ns;
@@ -4034,7 +4056,7 @@ void Executor::read_flags() {
         size_t n = 0;
         for (const auto& [address, o] : overlays_)
             if (o.size <= kWriteBackMax && !wb_state_.count(address)) wb_reference(address, o.size), n++;
-        NVN_LOG("devolución encendida: %zu overlays con referencia nueva\n", n);
+        if (log_state_) NVN_LOG("devolución encendida: %zu overlays con referencia nueva\n", n);
     }
     write_back_on_ = write_back;
 }
@@ -4375,7 +4397,7 @@ void Executor::apply(const Command& c) {
                                     find_overlay(v.src, 16, &cube_off) ? "copia de un buffer de la GPU" : "copia de un buffer",
                                     nullptr, 0, frame_);
                 }
-                {  // DEPURACIÓN: las primeras copias
+                if (log_state_) {  // DEPURACIÓN: las primeras copias
                     static int logged = 0;
                     if (logged++ < 40 && v.dst)
                         NVN_LOG("CopyBufferToTexture %#llx -> textura %llu %dx%d formato 0x%x flags 0x%x nivel %d región %d,%d,%d %dx%dx%d\n",
@@ -4386,7 +4408,7 @@ void Executor::apply(const Command& c) {
                 }
                 if (v.dst && v.src) {
                     VkDeviceSize off = 0;
-                    if (find_overlay(v.src, 16, &off)) {
+                    if (log_state_ && find_overlay(v.src, 16, &off)) {
                         static int logged = 0;
                         if (logged++ < 4) NVN_LOG("CopyBufferToTexture desde un buffer que escribió la GPU: se copia la memoria\n");
                     }
@@ -4651,7 +4673,7 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     t.gpu_bytes = req.size;
     g_texture_gpu_bytes += req.size;
     g_texture_gpu_images++;
-    if (++allocations_ % 500 == 0)
+    if (++allocations_ % 500 == 0 && log_state_)
         NVN_LOG("%u imágenes creadas; vivas %llu, %llu MB\n", allocations_, (unsigned long long)g_texture_gpu_images.load(),
                 (unsigned long long)(g_texture_gpu_bytes.load() >> 20));
     vkBindImageMemory(c->device, t.image, t.memory.memory, t.memory.offset);
@@ -4788,7 +4810,7 @@ ProgramStage* Executor::count_check_stage(const ProgramStage& vs) {
     ensure_translated(*stage);
     if (!stage->module || stage->shader.stage != Stage::Vertex) stage.reset();
     static int logged = 0;
-    if (logged++ < 4)
+    if (log_state_ && logged++ < 4)
         NVN_LOG("vertex %016llx with the draw count check%s\n", static_cast<unsigned long long>(vs.print),
                 stage ? "" : ": didn't translate, drawn without it");
     return (count_check_stages_[key] = std::move(stage)).get();
@@ -5129,7 +5151,7 @@ void Executor::upload(Texture& t) {
         t.watch_keys.clear();
         prof_watched_textures_++;
         static int logged = 0;  // DEPURACIÓN
-        if (logged++ < 20)
+        if (log_state_ && logged++ < 20)
             NVN_LOG("textura vigilada %llu: %dx%dx%d formato 0x%x niveles %d (%zu KB) en %p\n", static_cast<unsigned long long>(t.serial),
                     t.desc.width, t.desc.height, t.desc.depth, t.desc.format, t.desc.levels, t.layout.total_size() >> 10,
                     static_cast<void*>(t.storage));
@@ -5346,7 +5368,7 @@ bool Executor::collect_texture_writes(Texture& t) {
             t.watched = false;
             t.no_watch = true;
             static int logged = 0;  // DEPURACIÓN
-            if (logged++ < 20)
+            if (log_state_ && logged++ < 20)
                 NVN_LOG("textura %llu %dx%d formato 0x%x: cambia entera cada vez, deja de vigilarse\n",
                         static_cast<unsigned long long>(t.serial), t.desc.width, t.desc.height, t.desc.format);
         }
@@ -5577,7 +5599,7 @@ VkSampler Executor::sampler(Sampler* s) {
         reduction.pNext = si.pNext;
         si.pNext = &reduction;
     }
-    if (border_used || d.reduction || d.compare_mode) {  // DEPURACIÓN: los que no son un sampler normal, una vez
+    if (log_state_ && (border_used || d.reduction || d.compare_mode)) {  // DEPURACIÓN: los que no son un sampler normal, una vez
         static std::atomic<int> logged{0};
         if (logged++ < 64)
             NVN_LOG("sampler nuevo: wrap %d/%d/%d borde %.3g %.3g %.3g %.3g (%s) compare %d func %d reducción %d (%s) filtros %d/%d "
@@ -6031,8 +6053,9 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
             else cs.fits++, prof_passes_fit_++;
         }
         static char suffix[128];
-        if (kind) snprintf(suffix, sizeof suffix, " tras %s: %s", kind, last_end_why_);
-        prof_pass_suffix_ = kind ? suffix : nullptr;
+        const bool want_suffix = kind && (prof_frame_ != ~0ull || NVN_FLAG("profile_gpu"));
+        if (want_suffix) snprintf(suffix, sizeof suffix, " tras %s: %s", kind, last_end_why_);
+        prof_pass_suffix_ = want_suffix ? suffix : nullptr;
         last_end_why_ = nullptr;
         last_end_fb_ = VK_NULL_HANDLE;
         cur_fb_ = fb;
@@ -6666,7 +6689,7 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
                            r.cbuf_offset < kComputeImageHandleBase && (r.cbuf_offset - kLowTextureHandleBase) % 8 == 0;
     if (!bank_ok || (r.cbuf_offset < kTextureHandleBase && !low_table)) return false;
     static int logged31 = 0;  // DEPURACIÓN: ranuras altas
-    if (!low_table && (r.cbuf_offset - kTextureHandleBase) / 8 >= 24 && logged31++ < 10)
+    if (log_state_ && !low_table && (r.cbuf_offset - kTextureHandleBase) / 8 >= 24 && logged31++ < 10)
         NVN_LOG("textura en c%u[0x%x] (%s), ranura %u: %s\n", r.cbuf_index, r.cbuf_offset, nvnshader::stage_name(s),
                 (r.cbuf_offset - kTextureHandleBase) / 8,
                 st_.bindings[static_cast<int>(s)].textures[std::min<uint32_t>((r.cbuf_offset - kTextureHandleBase) / 8, kMaxTextures - 1)] ? "enlazada" : "vacía");
@@ -6678,7 +6701,7 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
     const bool from_combined = low_table ? combined_handle != 0 : !separate && combined_handle;
     uint64_t handle = from_combined ? combined_handle : separate;
     const bool combined = from_combined || b.combined[index];
-    if (low_table) {  // qué sale de ahí (para comprobar en la Flip que son los iconos), unas pocas veces
+    if (low_table && log_state_) {  // qué sale de ahí (para comprobar en la Flip que son los iconos), unas pocas veces
         static int logged_low = 0;
         if (logged_low++ < 24) {
             const uint32_t id = handle_texture_id(handle);
@@ -6730,7 +6753,7 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
     if (fixed) log_sampler_once(sampler_id, smp, "fijo del shader");
     // DEPURACIÓN: qué texturas muestrean los primeros draws.
     static int logged = 0;
-    if (logged < 16 || (frame_ == trace_frame_ && traced_draws_ < trace_cap())) {
+    if ((log_state_ && logged < 16) || (frame_ == trace_frame_ && traced_draws_ < trace_cap())) {
         logged++;
         std::string hex;
         char buf[4];
@@ -6787,7 +6810,7 @@ bool Executor::resolve_bindless(Stage s, const Resource& r, Texture*& tex, Textu
     };
     uint32_t w0 = 0, w1 = 0;
     const bool have0 = read_u32(r.cbuf_index, r.cbuf_offset, &w0), have1 = read_u32(r.cbuf_index, r.cbuf_offset + 4, &w1);
-    {  // DEPURACIÓN: qué hay ahí (una vez por sitio, y en la traza)
+    if (log_state_ || frame_ == trace_frame_) {  // DEPURACIÓN: qué hay ahí (una vez por sitio, y en la traza)
         static std::set<std::tuple<int, uint32_t, uint32_t>> seen;
         const bool fresh = seen.size() < 48 && seen.insert({static_cast<int>(s), r.cbuf_index, r.cbuf_offset}).second;
         if (fresh || frame_ == trace_frame_)
@@ -6808,7 +6831,7 @@ bool Executor::resolve_bindless(Stage s, const Resource& r, Texture*& tex, Textu
     }
     const bool ok = resolve_handle(word, r, tex, v, smp);
     static int logged = 0;  // DEPURACIÓN
-    if (logged++ < 24 || frame_ == trace_frame_)
+    if ((log_state_ && logged++ < 24) || frame_ == trace_frame_)
         NVN_LOG("%sbindless %s c%u[0x%x]: palabra %08x -> %s\n", frame_ == trace_frame_ ? "F " : "", nvnshader::stage_name(s),
                 r.cbuf_index, r.cbuf_offset, word, ok ? "textura" : "la de reserva");
     return ok;
@@ -7030,6 +7053,7 @@ VkImageView Executor::dummy_view(uint32_t texture_type, ViewUse use) {
 }
 
 void Executor::log_sampler_once(uint32_t id, const Sampler* smp, const char* why) {
+    if (!log_state_) return;
     static std::vector<bool> logged(4096);  // se llama por textura y draw: sin búsquedas en un set
     static int count = 0;
     if (id >= logged.size() || logged[id] || count >= 48) return;
@@ -7074,7 +7098,7 @@ VkDescriptorSetLayout Executor::bindless_layout_locked(const nvnshader::Translat
     if (VkResult res = vkCreateDescriptorSetLayout(vk()->device, &si, nullptr, &layout); res != VK_SUCCESS) {
         NVN_LOG("bindless: vkCreateDescriptorSetLayout del set 1 (%s): %s\n", counts.c_str(), vk_result_name(res));
         layout = VK_NULL_HANDLE;
-    } else {
+    } else if (NVN_FLAG("verbose_log")) {
         NVN_LOG("bindless: layout del set 1 nuevo (binding x count:%s)\n", counts.c_str());
     }
     return bindless_layouts_[signature] = layout;
@@ -7167,7 +7191,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         return index >= 0 && index < kMaxUniforms ? st_.bindings[s].uniforms[index] : BufferRange{};
     };
     size_t total = 0;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = prof_active_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool trace = frame_ == trace_frame_;
     const auto textures = st_.texture_pool ? st_.texture_pool->texture_snapshot() : nullptr;
     const auto samplers = st_.sampler_pool ? st_.sampler_pool->sampler_snapshot() : nullptr;
@@ -7395,9 +7419,10 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
     remember(set);
     prof_bindless_sets_++;
     prof_bindless_textures_ += resolved;
-    prof_bindless_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (prof_active_)
+        prof_bindless_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     static int logged = 0;
-    if (logged++ < 12)
+    if (log_state_ && logged++ < 12)
         NVN_LOG("bindless: set 1 armado (%zu arrays, %zu descriptores, %llu texturas del juego)\n", writes.size(), infos.size(),
                 static_cast<unsigned long long>(resolved));
     return set;
@@ -7434,14 +7459,16 @@ bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r,
             if (b.images[k] && seen++ == rank) slot = k;
     }
     // Qué se decidió para cada offset (la primera vez): con varias imágenes, si el orden no cuadra, aquí se ve la base.
-    static std::set<std::tuple<int, uint32_t, uint32_t, int>> seen;
-    if (seen.size() < 32 && seen.insert({static_cast<int>(s), r.cbuf_index, r.cbuf_offset, slot}).second) {
-        std::string bound;
-        for (int k = 0; k < kMaxImages; k++)
-            if (b.images[k]) bound += " " + std::to_string(k) + ":" + std::to_string(handle_texture_id(b.images[k]));
-        NVN_LOG("imagen %s en c%u[0x%x] (%s): ranura %d por %s; enlazadas (ranura:id):%s\n", nvnshader::stage_name(s),
-                r.cbuf_index, r.cbuf_offset, r.is_written ? "escrita" : "leída", slot, by_offset ? "offset" : "orden",
-                bound.empty() ? " ninguna" : bound.c_str());
+    if (log_state_) {
+        static std::set<std::tuple<int, uint32_t, uint32_t, int>> seen;
+        if (seen.size() < 32 && seen.insert({static_cast<int>(s), r.cbuf_index, r.cbuf_offset, slot}).second) {
+            std::string bound;
+            for (int k = 0; k < kMaxImages; k++)
+                if (b.images[k]) bound += " " + std::to_string(k) + ":" + std::to_string(handle_texture_id(b.images[k]));
+            NVN_LOG("imagen %s en c%u[0x%x] (%s): ranura %d por %s; enlazadas (ranura:id):%s\n", nvnshader::stage_name(s),
+                    r.cbuf_index, r.cbuf_offset, r.is_written ? "escrita" : "leída", slot, by_offset ? "offset" : "orden",
+                    bound.empty() ? " ninguna" : bound.c_str());
+        }
     }
     if (slot < 0) return false;
     const uint32_t id = handle_texture_id(b.images[slot]);
@@ -7452,7 +7479,7 @@ bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r,
     }
     if (tex && r.is_written && (tex->desc.target == kTargetCube || tex->desc.target == kTargetCubeArray))
         note_cube_write(*tex, v, "imagen de un shader", nullptr, ps.print, frame_);
-    if (tex && r.is_written) {  // DEPURACIÓN: qué shader escribe qué textura (los volúmenes de luz que hace la GPU)
+    if (log_state_ && tex && r.is_written) {  // DEPURACIÓN: qué shader escribe qué textura (los volúmenes de luz que hace la GPU)
         static std::set<std::pair<uint64_t, uint32_t>> written;
         if (written.size() < 96 && written.insert({ps.print, id}).second)
             NVN_LOG("imagen escrita: %s %016llx -> textura id %u (%dx%dx%d target %d formato 0x%x) en c%u[0x%x], frame %llu\n",
@@ -7472,7 +7499,7 @@ VkImageView Executor::storage_view(Texture* t, const TextureViewDesc& v, uint32_
             bound = t;
             return iv;
         }
-    if (t) {
+    if (t && log_state_) {
         static std::set<std::pair<int, int>> logged;  // (formato, flags)
         if (logged.size() < 16 && logged.insert({t->desc.format, t->desc.flags}).second)
             NVN_LOG("imagen sin STORAGE (formato 0x%x, flags 0x%x, %dx%d%s): se enlaza la de reserva\n", t->desc.format,
@@ -7882,7 +7909,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
                 v = geometry_variant(*const_cast<ProgramStage*>(st_.stages[s]), previous, 0);
                 if (!v.module) return pipelines_[h] = VK_NULL_HANDLE;
                 static int logged = 0;
-                if (logged++ < 8)
+                if (log_state_ && logged++ < 8)
                     NVN_LOG("pixel %016llx lee genéricos 0x%llx que no escribe la etapa anterior (0x%llx): variante\n",
                             static_cast<unsigned long long>(st_.stages[s]->print),
                             static_cast<unsigned long long>(st_.stages[s]->shader.input_generics),
@@ -8051,7 +8078,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
         rec.key = key;
         record_pipeline(rec);
     }
-    if (pipelines_.size() % 100 == 99) NVN_LOG("%zu pipelines\n", pipelines_.size() + 1);
+    if (log_state_ && pipelines_.size() % 100 == 99) NVN_LOG("%zu pipelines\n", pipelines_.size() + 1);
     if (p) driver_cache_.note_created(frame_);
     return pipelines_[h] = p;
 }
@@ -8789,7 +8816,7 @@ void Executor::draw(const cmd::Draw& in) {
         crumb_stage(st_.stages[static_cast<int>(Stage::Vertex)]);
         crumb_stage(st_.stages[static_cast<int>(Stage::Fragment)]);
     }
-    if (draws_ <= kLoggedDraws) log_draw(d);
+    if (log_state_ && draws_ <= kLoggedDraws) log_draw(d);
     // DEPURACIÓN: los draws con argumentos de la GPU (balas, partículas) se trazan siempre, con sus shaders.
     const bool gpu_counted = gpu_args != VK_NULL_HANDLE;
     if (frame_ == trace_frame_ && (traced_draws_++ < trace_cap() || gpu_counted)) {
@@ -9262,7 +9289,7 @@ void Executor::draw(const cmd::Draw& in) {
             if (frame_ == trace_frame_)
                 NVN_LOG("F SSBO escrito %#llx+%llu\n", static_cast<unsigned long long>(range.address),
                         static_cast<unsigned long long>(range.size));
-            if (logged++ < 4)
+            if (log_state_ && logged++ < 4)
                 NVN_LOG("SSBO escrito desde un shader %s: %#llx+%llu, se queda en la GPU\n",
                         nvnshader::stage_name(static_cast<Stage>(s)), static_cast<unsigned long long>(range.address),
                         static_cast<unsigned long long>(range.size));
@@ -9920,7 +9947,7 @@ Executor::BufferCopySource Executor::copy_from_overlay(uint64_t src, uint64_t ds
                 if (!wb_state_.count(it->first)) {
                     wb_reference(it->first, o.size);
                     static int logged = 0;
-                    if (logged++ < 8)
+                    if (log_state_ && logged++ < 8)
                         NVN_LOG("copy for the CPU to read: %#llx+%llu goes back to the game's memory\n",
                                 static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(o.size));
                 }
@@ -9933,7 +9960,7 @@ Executor::BufferCopySource Executor::copy_from_overlay(uint64_t src, uint64_t ds
 }
 
 void Executor::note_gpu_write_vs_mirrors(uint64_t address, uint64_t size, const char* what) {
-    if (mirrors_.empty() || !address || !size) return;
+    if (!log_state_ || mirrors_.empty() || !address || !size) return;
     static std::set<std::pair<uint64_t, const char*>> logged;  // (espejo, tipo): los tipos son literales
     auto it = mirrors_.upper_bound(address + size - 1);           // el primero que empieza después del rango
     for (int k = 0; k < 4 && it != mirrors_.begin(); k++) {       // los anteriores (pueden solaparse entre ellos)
@@ -10020,23 +10047,26 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         fresh.watched = nnsdk::watch::watchable(address, size);
         mirror_bytes_ += size;
         hunt_mirror("create", address, fresh, address, size);
-        NVN_LOG("espejo nuevo %#llx+%llu KB%s (%llu MB en espejos)\n", static_cast<unsigned long long>(address),
-                static_cast<unsigned long long>(size >> 10), fresh.watched ? " vigilado" : "",
-                static_cast<unsigned long long>(mirror_bytes_ >> 20));
+        if (log_state_)
+            NVN_LOG("espejo nuevo %#llx+%llu KB%s (%llu MB en espejos)\n", static_cast<unsigned long long>(address),
+                    static_cast<unsigned long long>(size >> 10), fresh.watched ? " vigilado" : "",
+                    static_cast<unsigned long long>(mirror_bytes_ >> 20));
         m = &(mirrors_[address] = std::move(fresh));
         base = address;
-        // DIAGNÓSTICO (ver note_gpu_write_vs_mirrors): overlays que la GPU ya escribió dentro del espejo nuevo.
-        uint32_t written = 0;
-        uint64_t first_at = 0, first_size = 0;
-        auto o = overlays_.upper_bound(address);
-        if (o != overlays_.begin()) --o;
-        for (; o != overlays_.end() && o->first < address + size; ++o)
-            if (o->second.writers && o->first + o->second.size > address && written++ == 0)
-                first_at = o->first, first_size = o->second.size;
-        if (written)
-            NVN_LOG("espejo nuevo %#llx+%llu KB: %u overlays escritos por la GPU dentro (el primero %#llx+%llu): quien lea el "
-                    "espejo no los ve\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(size >> 10),
-                    written, static_cast<unsigned long long>(first_at), static_cast<unsigned long long>(first_size));
+        if (log_state_) {
+            // DIAGNÓSTICO (ver note_gpu_write_vs_mirrors): overlays que la GPU ya escribió dentro del espejo nuevo.
+            uint32_t written = 0;
+            uint64_t first_at = 0, first_size = 0;
+            auto o = overlays_.upper_bound(address);
+            if (o != overlays_.begin()) --o;
+            for (; o != overlays_.end() && o->first < address + size; ++o)
+                if (o->second.writers && o->first + o->second.size > address && written++ == 0)
+                    first_at = o->first, first_size = o->second.size;
+            if (written)
+                NVN_LOG("espejo nuevo %#llx+%llu KB: %u overlays escritos por la GPU dentro (el primero %#llx+%llu): quien lea el "
+                        "espejo no los ve\n", static_cast<unsigned long long>(address), static_cast<unsigned long long>(size >> 10),
+                        written, static_cast<unsigned long long>(first_at), static_cast<unsigned long long>(first_size));
+        }
     }
     m->used_frame = frame_;
     m->used_submit = submitted_.load(std::memory_order_relaxed) + 1;
@@ -10114,7 +10144,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         copy_timer2.emplace(*this, kLdMirrorCopy, m->size);
         memcpy(m->version_data[pick], reinterpret_cast<const void*>(base), m->size);
         prof_direct_bytes_ += m->size;
-        prof_mirror_top_[base] += m->size;
+        if (prof_active_) prof_mirror_top_[base] += m->size;
         m->cur = pick;
         m->buffer = m->versions[pick];
         m->version_submit[pick] = submitted_.load(std::memory_order_relaxed) + 1;
@@ -10134,7 +10164,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
             memcpy(a.data, reinterpret_cast<const void*>(base + at), len);
             copies.push_back({a, VkBufferCopy{a.offset, at, len}});
             prof_mirror_bytes_ += len;
-            prof_mirror_top_[base] += len;
+            if (prof_active_) prof_mirror_top_[base] += len;
             at += len;
         }
     m->checked = submit_index_;
@@ -10568,8 +10598,9 @@ bool Executor::promote_mirror(Mirror& m) {
     m.buffer = m.versions[0];
     mirror_bytes_ += m.size * (Mirror::kVersions - 1);
     prof_mirrors_direct_++;
-    NVN_LOG("espejo directo: %llu KB en 3 copias que lee la GPU (se reescribía entero en cada frame)\n",
-            static_cast<unsigned long long>(m.size >> 10));
+    if (log_state_)
+        NVN_LOG("espejo directo: %llu KB en 3 copias que lee la GPU (se reescribía entero en cada frame)\n",
+                static_cast<unsigned long long>(m.size >> 10));
     return true;
 }
 
@@ -10951,7 +10982,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
     }
     if (!pieces.empty()) {
         static int logged = 0;
-        if (logged++ < 16 || logged % 1000 == 0)
+        if (log_state_ && (logged++ < 16 || logged % 1000 == 0))
             NVN_LOG("overlays partidos: %#llx+%llu keeps what the GPU wrote around it in %zu piece(s) (%d times)\n",
                     static_cast<unsigned long long>(address), static_cast<unsigned long long>(size), piece_copies.size(),
                     logged);
@@ -11004,7 +11035,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         p.submit = submitted_.load(std::memory_order_relaxed) + 1;
     }
     static int logged = 0;  // siempre (con tope): dónde se conserva lo de la GPU que antes se perdía
-    if (logged++ < 16 || logged % 1000 == 0)
+    if (log_state_ && (logged++ < 16 || logged % 1000 == 0))
         NVN_LOG("overlays unidos: %#llx+%llu (%s) conserva lo de la GPU de %zu overlays de dentro%s (%d veces)\n",
                 static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
                 for_read ? "una lectura" : "un rango escrito", parts.size(),
@@ -11021,15 +11052,17 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
         if (const Overlay* o = merge_overlays(address, size, offset, false)) return o;
     // Un rango nuevo que solape otros los sustituye (sin unión: nada de la GPU dentro, solo solapados en parte, sin sitio,
     // con el pase abierto o no_keep_overlays).
-    {  // DEPURACIÓN: lo que la GPU escribió en los sustituidos se pierde (el nuevo sale de la memoria del juego)
+    if (log_state_) {  // DEPURACIÓN: lo que la GPU escribió en los sustituidos se pierde (el nuevo sale de la memoria del juego)
         static int logged = 0;
-        auto it = overlays_.upper_bound(address);
-        if (it != overlays_.begin()) --it;
-        for (; it != overlays_.end() && it->first < address + size && logged < 16; ++it)
-            if (it->first + it->second.size > address && it->second.writers)
-                logged++, NVN_LOG("overlay nuevo %#llx+%llu pisa %#llx+%llu escrito por la GPU: se pierde lo suyo\n",
-                                  static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
-                                  static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.size));
+        if (logged < 16) {
+            auto it = overlays_.upper_bound(address);
+            if (it != overlays_.begin()) --it;
+            for (; it != overlays_.end() && it->first < address + size && logged < 16; ++it)
+                if (it->first + it->second.size > address && it->second.writers)
+                    logged++, NVN_LOG("overlay nuevo %#llx+%llu pisa %#llx+%llu escrito por la GPU: se pierde lo suyo\n",
+                                      static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+                                      static_cast<unsigned long long>(it->first), static_cast<unsigned long long>(it->second.size));
+        }
     }
     if (overlay_maybe_in(address, size))
         for (auto it = first_overlay_touching(address); it != overlays_.end() && it->first < address + size;) {
@@ -11668,7 +11701,7 @@ void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t 
         p.patch_frame = frame_;
     }
     static int logged = 0;  // DEPURACIÓN
-    if (logged++ < 8 || logged % 1000 == 0)
+    if (log_state_ && (logged++ < 8 || logged % 1000 == 0))
         NVN_LOG("overlay %#llx+%llu: la CPU escribe %llu bytes en %#llx; se copian también al overlay (%d veces)\n",
                 static_cast<unsigned long long>(start), static_cast<unsigned long long>(o.size),
                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(address), logged);
@@ -11908,7 +11941,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             const uint32_t index = kComputeUbeFirst + (r.cbuf_offset - kComputeUbeBase) / 16;
             if (index < static_cast<uint32_t>(kMaxUniforms)) range = sb.uniforms[index];
             static int logged = 0;  // DEPURACIÓN: que el juego los enlaza de verdad
-            if (logged++ < 16 || frame_ == trace_frame_)
+            if ((log_state_ && logged++ < 16) || frame_ == trace_frame_)
                 NVN_LOG("%scompute UBE c0[0x%x] -> uniform buffer %u %#llx+%llu\n", frame_ == trace_frame_ ? "F " : "",
                         r.cbuf_offset, index, static_cast<unsigned long long>(range.address),
                         static_cast<unsigned long long>(range.size));
@@ -13480,30 +13513,32 @@ void Executor::dump_frame(Texture* presented) {
         NVN_LOG("traza del frame %llu (pedida por el detector)\n", static_cast<unsigned long long>(trace_frame_));
     }
     if (frame_ % 30 == 0) {  // ¿piden una traza?
-        const char* data = getenv("NIER_DATA");
-        std::string flag = std::string(data ? data : "/sdcard/NieR") + "/trazar";
-        const bool lequal = access((std::string(data ? data : "/sdcard/NieR") + "/profundidad_lequal").c_str(), F_OK) == 0;
+        const bool lequal = NVN_FLAG("profundidad_lequal");
         if (lequal != depth_lequal_) NVN_LOG("depth EQUAL como LEQUAL: %s\n", lequal ? "sí" : "no");
         depth_lequal_ = lequal;
-        if (access(flag.c_str(), F_OK) == 0) {
-            // "completa" dentro del archivo: también vuelca los render targets del frame (si no, solo log e imagen).
-            char mode[16] = {};
-            if (FILE* f = fopen(flag.c_str(), "r")) {
-                fread(mode, 1, sizeof mode - 1, f);
-                fclose(f);
-            }
-            unlink(flag.c_str());
-            const std::string_view request(mode, strcspn(mode, "\r\n"));
-            if (request == "loading_iam") {
-                loading_armed_ = true;
-                NVN_LOG("armed loading illustration capture\n");
-            } else {
-                trace_mode_ = strstr(mode, "completa") ? TraceMode::Full : TraceMode::Basic;
-                if (request == "face_nan") trace_mode_ = TraceMode::FaceNaN;
-                trace_frame_ = frame_ + 1;
-                traced_draws_ = 0;
-                memset(trace_counts_, 0, sizeof trace_counts_);
-                NVN_LOG("traza del frame %llu\n", static_cast<unsigned long long>(trace_frame_));
+        if (NVN_FLAG("trazar")) {
+            const char* data = getenv("NIER_DATA");
+            std::string flag = std::string(data ? data : "/sdcard/NieR") + "/trazar";
+            if (access(flag.c_str(), F_OK) == 0) {
+                // "completa" dentro del archivo: también vuelca los render targets del frame (si no, solo log e imagen).
+                char mode[16] = {};
+                if (FILE* f = fopen(flag.c_str(), "r")) {
+                    fread(mode, 1, sizeof mode - 1, f);
+                    fclose(f);
+                }
+                unlink(flag.c_str());
+                const std::string_view request(mode, strcspn(mode, "\r\n"));
+                if (request == "loading_iam") {
+                    loading_armed_ = true;
+                    NVN_LOG("armed loading illustration capture\n");
+                } else {
+                    trace_mode_ = strstr(mode, "completa") ? TraceMode::Full : TraceMode::Basic;
+                    if (request == "face_nan") trace_mode_ = TraceMode::FaceNaN;
+                    trace_frame_ = frame_ + 1;
+                    traced_draws_ = 0;
+                    memset(trace_counts_, 0, sizeof trace_counts_);
+                    NVN_LOG("traza del frame %llu\n", static_cast<unsigned long long>(trace_frame_));
+                }
             }
         }
     }
@@ -14003,7 +14038,7 @@ void Executor::return_linear_textures() {
         uint8_t* dst = t.storage + l.offset;
         nnsdk::watch::before_kernel_write(dst, size_t{t.layout.stride} * l.height);
         for (uint32_t y = 0; y < l.height; y++) memcpy(dst + size_t{y} * t.layout.stride, c.a.data + size_t{y} * c.row, c.row);
-        if (++t.returned == kReturnLinearMax)
+        if (++t.returned == kReturnLinearMax && log_state_)
             NVN_LOG("linear texture %dx%d went back to its memory %u times: no more (it isn't for the CPU)\n", t.desc.width,
                     t.desc.height, t.returned);
     }
@@ -14180,12 +14215,7 @@ private:
         void* host_sync = nullptr;
         Executor::FlushedRanges flushed;
     };
-    bool async() {
-        if (++checks_ % 64 == 1) {  // mirar el fichero de vez en cuando, no en cada envío
-            sync_mode_ = nnsdk::ini::on("sincrono");
-        }
-        return !sync_mode_;
-    }
+    bool async() { return !NVN_FLAG("sincrono"); }
     void start_locked() {
         if (started_) return;
         started_ = true;
@@ -14255,9 +14285,9 @@ private:
     uint64_t last_flush_ticket_ = 0;
     std::deque<std::pair<uint64_t, CommandList*>> garbage_;  // (último ticket encolado al soltarla, lista)
     std::map<uint64_t, uint64_t> gpu_submit_;                 // ticket -> envío de Vulkan
-    uint64_t queued_ = 0, done_ = 0, checks_ = 0;
+    uint64_t queued_ = 0, done_ = 0;
     int presents_pending_ = 0;
-    bool busy_ = false, sync_mode_ = false, started_ = false;
+    bool busy_ = false, started_ = false;
 };
 SubmitQueue g_submit_queue;
 

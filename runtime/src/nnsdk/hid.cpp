@@ -17,6 +17,7 @@
 
 #include "nnsdk/runtime.h"
 #include "nnsdk/types.h"
+#include "nnsdk/nvn/flags.h"
 
 namespace nn::util {
 
@@ -168,9 +169,11 @@ uint32_t style_of(NpadIdType id) {
 // una Switch un mando desconectado, y así no se cuenta dos veces la misma pulsación si el juego lee varios estilos.
 void fill_state(void* state, NpadIdType id, uint32_t style) {
     static std::atomic<int> calls{0};  // DEPURACIÓN: qué mandos y estilos lee el juego mientras hay una pulsación
-    if (NnsdkInput* in = nnsdk::host().input; in && (in->latched.load() || in->buttons.load()) && calls++ < 40)
-        printf("[hid] GetNpadState id %#x estilo %#x (conectado %#x) con botones %#llx\n", id, style, style_of(id),
-               static_cast<unsigned long long>(in->buttons.load() | in->latched.load()));
+    if (NVN_FLAG("verbose_log")) {
+        if (NnsdkInput* in = nnsdk::host().input; in && (in->latched.load() || in->buttons.load()) && calls++ < 40)
+            printf("[hid] GetNpadState id %#x estilo %#x (conectado %#x) con botones %#llx\n", id, style, style_of(id),
+                   static_cast<unsigned long long>(in->buttons.load() | in->latched.load()));
+    }
     auto* out = static_cast<NpadState*>(state);
     memset(out, 0, sizeof *out);
     out->sampling_number = ++g_sampling;
@@ -186,11 +189,13 @@ void fill_state(void* state, NpadIdType id, uint32_t style) {
             in->latched.fetch_and(~latched);
     }
     out->buttons = buttons;
-    static uint64_t last = 0;  // DEPURACIÓN: qué ve el juego cuando cambian los botones
-    if (buttons != last) {
-        static int logged = 0;
-        if (logged++ < 60) printf("[hid] botones 0x%llx\n", static_cast<unsigned long long>(buttons));
-        last = buttons;
+    if (NVN_FLAG("verbose_log")) {
+        static uint64_t last = 0;  // DEPURACIÓN: qué ve el juego cuando cambian los botones
+        if (buttons != last) {
+            static int logged = 0;
+            if (logged++ < 60) printf("[hid] botones 0x%llx\n", static_cast<unsigned long long>(buttons));
+            last = buttons;
+        }
     }
     out->lx = in->sticks[0], out->ly = in->sticks[1], out->rx = in->sticks[2], out->ry = in->sticks[3];
     out->attributes = kHandheldAttributes;
@@ -225,13 +230,16 @@ void InitializeMouse() {}
 void InitializeKeyboard() {}
 
 void SetSupportedNpadIdType(const NpadIdType* ids, size_t count) {
+    if (!NVN_FLAG("verbose_log")) return;
     char list[128] = "";  // DEPURACIÓN: qué mandos acepta el juego en cada momento
     for (size_t k = 0, n = 0; k < count && n < sizeof list - 8; k++) n += snprintf(list + n, sizeof list - n, " %#x", ids[k]);
     printf("[hid] SetSupportedNpadIdType:%s\n", list);
 }
 // El juego pide 0x1f (todos los estilos de Joy-Con y Pro) y, con el agarre en horizontal, solo Joy-Con sueltos (0x18).
 // No se hace caso: en una Switch eso desconectaría el portátil, y la Flip no tiene otro mando que ofrecer.
-void SetSupportedNpadStyleSet(NpadStyleSet styles) { printf("[hid] SetSupportedNpadStyleSet %#x\n", styles.storage[0]); }
+void SetSupportedNpadStyleSet(NpadStyleSet styles) {
+    if (NVN_FLAG("verbose_log")) printf("[hid] SetSupportedNpadStyleSet %#x\n", styles.storage[0]);
+}
 void SetNpadJoyHoldType(NpadJoyHoldType) {}
 void SetNpadHandheldActivationMode(NpadHandheldActivationMode) {}
 

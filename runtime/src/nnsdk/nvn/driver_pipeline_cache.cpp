@@ -145,9 +145,10 @@ void DriverPipelineCache::save(uint64_t frame) {
             return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(d).count());
         };
         // Para medir: lo que tarda cada guardado (0,5-0,9 s con la SD sana) y cuántos hay.
-        NVN_LOG("caché de pipelines %s: %zu KB (%llu nuevas) en %lld ms (driver %lld ms, SD %lld ms, en segundo plano)\n",
-                written ? "guardada" : "SIN guardar", data.size() >> 10, static_cast<unsigned long long>(fresh),
-                ms(std::chrono::steady_clock::now() - start), ms(got - start), ms(std::chrono::steady_clock::now() - got));
+        if (!written || NVN_FLAG("verbose_log"))
+            NVN_LOG("caché de pipelines %s: %zu KB (%llu nuevas) en %lld ms (driver %lld ms, SD %lld ms, en segundo plano)\n",
+                    written ? "guardada" : "SIN guardar", data.size() >> 10, static_cast<unsigned long long>(fresh),
+                    ms(std::chrono::steady_clock::now() - start), ms(got - start), ms(std::chrono::steady_clock::now() - got));
         if (written) pipelines_saved_ = snapshot;
         cache_saving_ = false;
     }).detach();

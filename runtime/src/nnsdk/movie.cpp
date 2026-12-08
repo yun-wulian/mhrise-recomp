@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "nnsdk/movie_ff.h"
+#include "nnsdk/nvn/flags.h"
 #include "nnsdk/os.h"
 #include "nnsdk/runtime.h"
 
@@ -351,13 +352,13 @@ struct Decoder::Impl {
                 info.presentationTimeUs = f.pts_us;
                 if (!sw_format_sent) {
                     sw_format_sent = true;
-                    printf("[movie] salida por software %dx%d\n", sw_w, sw_h);
+                    if (NVN_FLAG("verbose_log")) printf("[movie] salida por software %dx%d\n", sw_w, sw_h);
                     signal(events.format_changed);
                 }
             }
             sw_busy[slot] = true;
             outputs.emplace_back(slot, info);
-            if (++decoded % 60 == 0)
+            if (++decoded % 60 == 0 && NVN_FLAG("verbose_log"))
                 printf("[movie] %d frames decodificados (t=%lld us), %d entradas enviadas, %d liberados\n", decoded,
                        static_cast<long long>(info.presentationTimeUs), sent, released);
             signal(events.output_available);
@@ -445,8 +446,10 @@ void on_input(AMediaCodec*, void* user, int32_t index) {
     {
         std::lock_guard lock(d->m);
         d->inputs.push_back(index);
-        static int n = 0;
-        if (++n <= 40) printf("[movie] on_input %d (índice %d, en cola %zu)\n", n, index, d->inputs.size());
+        if (NVN_FLAG("verbose_log")) {
+            static int n = 0;
+            if (++n <= 40) printf("[movie] on_input %d (índice %d, en cola %zu)\n", n, index, d->inputs.size());
+        }
         d->signal(d->events.input_available);
     }
 }
@@ -460,21 +463,25 @@ void on_output(AMediaCodec*, void* user, int32_t index, AMediaCodecBufferInfo* i
             if (pf) {
                 d->layout = layout_of(pf);
                 AMediaFormat_delete(pf);
-                printf("[movie] salida forzada %dx%d, stride %d, corte %d, color %d\n", d->layout.width,
-                       d->layout.height, d->layout.stride, d->layout.slice, d->layout.color);
+                if (NVN_FLAG("verbose_log"))
+                    printf("[movie] salida forzada %dx%d, stride %d, corte %d, color %d\n", d->layout.width,
+                           d->layout.height, d->layout.stride, d->layout.slice, d->layout.color);
                 d->signal(d->events.format_changed);
             }
         }
         d->outputs.emplace_back(index, *info);
-        static int n = 0;
-        if (++n <= 40) printf("[movie] on_output %d (índice %d, t=%lld, flags %u)\n", n, index, static_cast<long long>(info->presentationTimeUs), info->flags);
-        if (++d->decoded % 60 == 0)
-            printf("[movie] %d frames decodificados (t=%lld us), %d entradas enviadas, %d liberados\n", d->decoded,
-                   static_cast<long long>(info->presentationTimeUs), d->sent, d->released);
-        if (!d->logged_first_frame) {
-            d->logged_first_frame = true;
-            printf("[movie] primer frame decodificado (%d bytes, t=%lld us)\n", info->size,
-                   static_cast<long long>(info->presentationTimeUs));
+        ++d->decoded;
+        if (NVN_FLAG("verbose_log")) {
+            static int n = 0;
+            if (++n <= 40) printf("[movie] on_output %d (índice %d, t=%lld, flags %u)\n", n, index, static_cast<long long>(info->presentationTimeUs), info->flags);
+            if (d->decoded % 60 == 0)
+                printf("[movie] %d frames decodificados (t=%lld us), %d entradas enviadas, %d liberados\n", d->decoded,
+                       static_cast<long long>(info->presentationTimeUs), d->sent, d->released);
+            if (!d->logged_first_frame) {
+                d->logged_first_frame = true;
+                printf("[movie] primer frame decodificado (%d bytes, t=%lld us)\n", info->size,
+                       static_cast<long long>(info->presentationTimeUs));
+            }
         }
         d->signal(d->events.output_available);
     }
@@ -484,8 +491,9 @@ void on_format(AMediaCodec*, void* user, AMediaFormat* format) {
     auto* d = static_cast<Impl*>(user);
     if (d->video && format) {
         FrameLayout l = layout_of(format);
-        printf("[movie] salida %dx%d, stride %d, corte %d, color %d, recorte (%d,%d)-(%d,%d)\n", l.width, l.height,
-               l.stride, l.slice, l.color, l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
+        if (NVN_FLAG("verbose_log"))
+            printf("[movie] salida %dx%d, stride %d, corte %d, color %d, recorte (%d,%d)-(%d,%d)\n", l.width, l.height,
+                   l.stride, l.slice, l.color, l.crop[0], l.crop[1], l.crop[2], l.crop[3]);
         std::lock_guard lock(d->m);
         d->layout = l;
     }
@@ -502,7 +510,7 @@ void on_error(AMediaCodec*, void* user, media_status_t error, int32_t, const cha
 }  // namespace
 
 static void trace(const char* what, int n) {  // DEPURACIÓN
-    if (n <= 6 || n % 100 == 0) printf("[movie] %s #%d\n", what, n);
+    if (NVN_FLAG("verbose_log") && (n <= 6 || n % 100 == 0)) printf("[movie] %s #%d\n", what, n);
 }
 
 Decoder::Decoder(DecoderType, DecoderOutputFormat, DecoderMode, int) : impl_(new Impl) {}
@@ -555,10 +563,10 @@ Status Decoder::Configure(MediaData* format) {
             impl_->video = true;
             impl_->sw_w = w;
             impl_->sw_h = h;
-            printf("[movie] decoder video/avc por software (FFmpeg) %dx%d\n", w, h);
+            if (NVN_FLAG("verbose_log")) printf("[movie] decoder video/avc por software (FFmpeg) %dx%d\n", w, h);
             return kOk;
         }
-        printf("[movie] sin decoder por software: se usa MediaCodec\n");
+        if (NVN_FLAG("verbose_log")) printf("[movie] sin decoder por software: se usa MediaCodec\n");
     }
     static int failures = 0;
     AMediaCodec* codec = AMediaCodec_createDecoderByType(type.c_str());
@@ -590,10 +598,12 @@ Status Decoder::Configure(MediaData* format) {
     AMediaCodecOnAsyncNotifyCallback callbacks{on_input, on_output, on_format, on_error};
     AMediaCodec_setAsyncNotifyCallback(codec, callbacks, impl_);
     impl_->codec = codec;
-    char* name = nullptr;
-    AMediaCodec_getName(codec, &name);
-    printf("[movie] decoder %s listo (%s)\n", type.c_str(), name ? name : "?");
-    if (name) AMediaCodec_releaseName(codec, name);
+    if (NVN_FLAG("verbose_log")) {
+        char* name = nullptr;
+        AMediaCodec_getName(codec, &name);
+        printf("[movie] decoder %s listo (%s)\n", type.c_str(), name ? name : "?");
+        if (name) AMediaCodec_releaseName(codec, name);
+    }
     return kOk;
 }
 
@@ -694,7 +704,7 @@ Status Decoder::SendInputBufferForDecode(int index, int offset, int size, long t
     if (impl_->sw) {
         if (index < 0 || index >= Impl::kSwIn) return kError;
         std::lock_guard lock(impl_->m);
-        if (impl_->sent++ < 40 || (flags & 4))
+        if ((impl_->sent++ < 40 || (flags & 4)) && NVN_FLAG("verbose_log"))
             printf("[movie] entrada %d: %d bytes t=%ld flags 0x%x (software)\n", impl_->sent, size, time_us, flags);
         auto& v = impl_->sw_in[index];
         std::vector<movie_ff::SwFrame> frames;
@@ -713,7 +723,7 @@ Status Decoder::SendInputBufferForDecode(int index, int offset, int size, long t
         return kOk;
     }
     if (!impl_->codec) return kError;
-    if (impl_->sent++ < 40 || (flags & 4))
+    if ((impl_->sent++ < 40 || (flags & 4)) && NVN_FLAG("verbose_log"))
         printf("[movie] entrada %d: %d bytes t=%ld flags 0x%x\n", impl_->sent, size, time_us, flags);
     return from_media(AMediaCodec_queueInputBuffer(impl_->codec, index, offset, size, time_us < 0 ? 0 : time_us,
                                                    flags));
@@ -777,7 +787,7 @@ Status Decoder::GetOutputBuffer(int index, Buffer* out) {
         size_t n = pack_nv12(layout, data + info.offset, info.size, static_cast<uint8_t*>(out->Base()),
                              out->Capacity());
         static int logged = 0;
-        if (logged++ < 2)
+        if (NVN_FLAG("verbose_log") && logged++ < 2)
             printf("[movie] frame recolocado en NV12 compacto: %zu de %zu bytes (el juego da %zu)\n", n,
                    static_cast<size_t>(info.size), out->Capacity());
         out->SetRange(0, static_cast<int>(n));
@@ -818,7 +828,7 @@ Status Decoder::GetOutputBufferSize(int* size, int* count) {
     *size = static_cast<int>((bytes + 4095) & ~size_t{4095});
     *count = 1;
     static int logged = 0;
-    if (logged++ < 8)
+    if (NVN_FLAG("verbose_log") && logged++ < 8)
         printf("[movie] tamaño de frame %d bytes (%dx%d, stride %d, corte %d)\n", *size, width, height, stride, slice);
     return kOk;
 }
@@ -932,7 +942,7 @@ ssize_t source_read(void* user, off64_t offset, void* buffer, size_t size) {
     }
     // Diagnóstico: las primeras lecturas por el lector del juego (hilo, offset, tamaño, resultado).
     static std::atomic<int> logged{0};
-    if (s->reader && logged++ < 24)
+    if (s->reader && NVN_FLAG("verbose_log") && logged++ < 24)
         printf("[movie] source_read tid %d offset %lld size %zu -> %ld\n", gettid(), (long long)offset, size, n);
     return n > 0 ? n : -1;
 }
@@ -1010,23 +1020,25 @@ struct Extractor::Impl {
         if (!source || !source->memory || source->size <= 0) return kUnsupported;
         ff = movie_ff::open(source->memory, static_cast<size_t>(source->size));
         if (!ff) return kUnsupported;
-        printf("[movie] FFmpeg abre el vídeo: %d pistas\n", movie_ff::track_count(ff));
+        if (NVN_FLAG("verbose_log")) printf("[movie] FFmpeg abre el vídeo: %d pistas\n", movie_ff::track_count(ff));
         return kOk;
     }
 
     Status report(media_status_t r) {
         if (r != AMEDIA_OK) {
-            printf("[movie] el extractor no abre el vídeo: %d\n", r);
+            if (NVN_FLAG("verbose_log")) printf("[movie] el extractor no abre el vídeo: %d\n", r);
             Status st = try_ffmpeg();
             return st == kOk ? st : from_media(r);
         }
         size_t tracks = AMediaExtractor_getTrackCount(ex);
-        printf("[movie] extractor: %zu pistas\n", tracks);
+        if (NVN_FLAG("verbose_log")) printf("[movie] extractor: %zu pistas\n", tracks);
         if (tracks == 0) return try_ffmpeg();
-        for (size_t i = 0; i < tracks; i++) {
-            AMediaFormat* f = AMediaExtractor_getTrackFormat(ex, i);
-            printf("[movie]   pista %zu: %s\n", i, AMediaFormat_toString(f));
-            AMediaFormat_delete(f);
+        if (NVN_FLAG("verbose_log")) {
+            for (size_t i = 0; i < tracks; i++) {
+                AMediaFormat* f = AMediaExtractor_getTrackFormat(ex, i);
+                printf("[movie]   pista %zu: %s\n", i, AMediaFormat_toString(f));
+                AMediaFormat_delete(f);
+            }
         }
         return tracks ? kOk : kUnsupported;
     }
@@ -1043,7 +1055,7 @@ Extractor::~Extractor() {
 Status Extractor::SetDataSource(const char* path) {
     impl_->reset();
     impl_->ex = AMediaExtractor_new();
-    printf("[movie] extractor sobre %s\n", path);
+    if (NVN_FLAG("verbose_log")) printf("[movie] extractor sobre %s\n", path);
     return impl_->report(AMediaExtractor_setDataSource(impl_->ex, path));
 }
 
@@ -1052,7 +1064,7 @@ Status Extractor::SetDataSource(const void* data, int size) {
     auto* s = new Source;
     s->memory = static_cast<const uint8_t*>(data);
     s->size = size;
-    printf("[movie] extractor sobre %d bytes en memoria\n", size);
+    if (NVN_FLAG("verbose_log")) printf("[movie] extractor sobre %d bytes en memoria\n", size);
     return impl_->open(s);
 }
 
@@ -1090,13 +1102,17 @@ Status Extractor::SetDataSource(ClientStreamReader* reader, const char* path) {
             s->memory = s->owned.data();
             s->reader = nullptr;
             s->handle = nullptr;
-            printf("[movie] vídeo copiado a memoria (%ld bytes)\n", size);
-            dump_boxes(s->memory, static_cast<size_t>(size));
+            if (NVN_FLAG("verbose_log")) {
+                printf("[movie] vídeo copiado a memoria (%ld bytes)\n", size);
+                dump_boxes(s->memory, static_cast<size_t>(size));
+            }
             return impl_->open(s);
         }
-        printf("[movie] copia a memoria incompleta (%ld de %ld bytes): se lee por streaming\n", got, size);
+        if (NVN_FLAG("verbose_log"))
+            printf("[movie] copia a memoria incompleta (%ld de %ld bytes): se lee por streaming\n", got, size);
     }
-    printf("[movie] extractor sobre el lector del juego (%s, %ld bytes)\n", path ? path : "", size);
+    if (NVN_FLAG("verbose_log"))
+        printf("[movie] extractor sobre el lector del juego (%s, %ld bytes)\n", path ? path : "", size);
     return impl_->open(s);
 }
 

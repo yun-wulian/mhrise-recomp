@@ -302,7 +302,7 @@ uint64_t nvnCommandBufferEndRecording(void* cmd) {
     int64_t live = ++g_live_lists;
     static int64_t next_report = 1000;
     if (live >= next_report) {  // DEPURACIÓN: si esto crece sin parar, hay listas que no se liberan
-        NVN_LOG("%lld listas de comandos vivas\n", static_cast<long long>(live));
+        if (NVN_FLAG("verbose_log")) NVN_LOG("%lld listas de comandos vivas\n", static_cast<long long>(live));
         next_report *= 2;
     }
     return reinterpret_cast<uint64_t>(list);
@@ -321,7 +321,7 @@ void nvnCommandBufferSetRenderTargets(void* cmd, int count, void* const* colors,
     c.depth = depth ? g_textures.reference(depth) : nullptr;
     c.depth_view = view_of(depth_view);
     static int logged = 0;  // DEPURACIÓN: ¿se pierde algún target de un MRT?
-    if (count > 1 && logged < 20) {
+    if (count > 1 && logged < 20 && NVN_FLAG("verbose_log")) {
         logged++;
         std::string s;
         for (int k = 0; k < count && k < 8; k++) {
@@ -460,7 +460,7 @@ void nvnCommandBufferBindSeparateTexture(void* cmd, int stage, int index, uint64
 }
 void nvnCommandBufferBindTexture(void* cmd, int stage, int index, uint64_t handle) {
     static int logged = 0;  // DEPURACIÓN: ¿índices fuera de 0..31?
-    if (index >= 32 && logged++ < 20) NVN_LOG("BindTexture etapa %d índice %d\n", stage, index);
+    if (index >= 32 && NVN_FLAG("verbose_log") && logged++ < 20) NVN_LOG("BindTexture etapa %d índice %d\n", stage, index);
     record(cmd, cmd::BindTexture{stage, index, handle, true});
 }
 void nvnCommandBufferBindSeparateSampler(void* cmd, int stage, int index, uint64_t handle) {

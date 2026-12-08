@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 
+#include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/vk.h"
 
@@ -153,7 +154,8 @@ bool gpu_alloc(const VkMemoryRequirements& req, uint32_t memory_type, GpuAllocat
     if (!carve(b, req.size, req.alignment, &out.offset)) return false;  // no pasa: el bloque está vacío
     out.memory = b.memory;
     out.block = static_cast<int>(index);
-    if (index % 8 == 0) NVN_LOG("memoria de texturas: bloque %zu de %llu MB\n", index, (unsigned long long)(b.size >> 20));
+    if (index % 8 == 0 && NVN_FLAG("verbose_log"))
+        NVN_LOG("memoria de texturas: bloque %zu de %llu MB\n", index, (unsigned long long)(b.size >> 20));
     return true;
 }
 
