@@ -485,7 +485,14 @@ void dynamic_resolution(int64_t period_ns) {
 // SD desde aquí).
 void log_pace(const nvn::Window& w) {
     using clock = std::chrono::steady_clock;
+    auto proc_cpu_ns = []() -> uint64_t {
+        timespec ts{};
+        return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0
+                   ? static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec)
+                   : 0ull;
+    };
     static clock::time_point window_start = clock::now(), last_present = window_start, last_line = window_start;
+    static uint64_t window_proc_cpu_ns = proc_cpu_ns();
     static uint64_t frames = 0, slow = 0, worst_ns = 0;
     const clock::time_point now = clock::now();
     const uint64_t gap = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_present).count());
@@ -505,6 +512,15 @@ void log_pace(const nvn::Window& w) {
     const uint64_t known = take(d.pipelines_known), known_ns = take(d.pipelines_known_ns);
     const uint64_t translated = take(d.translated_live), translated_ns = take(d.translated_live_ns);
     const uint64_t prefetched = take(d.prefetched), prefetch_ns = take(d.prefetch_ns);
+    const uint64_t uma_vb_h = take(d.uma_vb_hits), uma_vb_f = take(d.uma_vb_fallbacks);
+    const uint64_t uma_ib_h = take(d.uma_ib_hits), uma_ib_f = take(d.uma_ib_fallbacks);
+    const uint64_t uma_ssbo_h = take(d.uma_ssbo_hits), uma_ssbo_f = take(d.uma_ssbo_fallbacks);
+    const uint64_t uma_waits = take(d.uma_cmd_waits);
+    const uint64_t uma_pools = d.uma_pools.load(std::memory_order_relaxed);
+    const uint64_t uma_bytes = d.uma_bytes.load(std::memory_order_relaxed);
+    const uint64_t now_proc_cpu_ns = proc_cpu_ns();
+    const uint64_t proc_cpu_delta_ns = now_proc_cpu_ns >= window_proc_cpu_ns ? now_proc_cpu_ns - window_proc_cpu_ns : 0;
+    window_proc_cpu_ns = now_proc_cpu_ns;
     std::string slowest;
     uint64_t slowest_ns = 0;
     {
@@ -513,20 +529,33 @@ void log_pace(const nvn::Window& w) {
         slowest = std::move(d.slow_summary);
         d.slow_summary.clear();
     }
-    if (slow || now - last_line >= std::chrono::seconds(60)) {
+    if (slow || uma_pools || now - last_line >= std::chrono::seconds(60)) {
         last_line = now;
+        const uint64_t denom = std::max<uint64_t>(frames, 1);
         NVN_LOG("ritmo: %.1f fps, %llu frames de más de 40 ms (el peor %.0f ms), intervalo %d, resolución x%.3f (%llu cambios); "
                 "GPU del juego %.1f ms (peor "
-                "%.1f); ejecutor %.1f ms/frame (peor %.1f, %.1f esperando a la GPU); pipelines en NvnSubmit %llu (%.0f ms), "
+                "%.1f); ejecutor %.2f ms/frame (peor %.1f, %.1f esperando a la GPU); CPU proceso %.2f ms/frame; pipelines en NvnSubmit %llu (%.0f ms), "
                 "en segundo plano %llu (%.1f ms esperando pipelines), %llu draws omitidos por traducción, registradas %llu (%.0f ms); traducciones en NvnSubmit %llu (%.0f ms), precargadas %llu "
                 "(%.0f ms)\n",
                 frames / secs, static_cast<unsigned long long>(slow), worst_ns / 1e6, w.present_interval, kRates[g_dynres.level],
                 static_cast<unsigned long long>(std::exchange(g_dynres.changes, 0)),
-                gpu_frames ? gpu_sum / 1e6 / gpu_frames : 0.0, gpu_max / 1e6, run / 1e6 / std::max<uint64_t>(frames, 1),
-                run_max / 1e6, wait / 1e6 / std::max<uint64_t>(frames, 1), static_cast<unsigned long long>(live), live_ns / 1e6,
+                gpu_frames ? gpu_sum / 1e6 / gpu_frames : 0.0, gpu_max / 1e6, run / 1e6 / denom,
+                run_max / 1e6, wait / 1e6 / denom, proc_cpu_delta_ns / 1e6 / denom,
+                static_cast<unsigned long long>(live), live_ns / 1e6,
                 static_cast<unsigned long long>(async), pipeline_wait / 1e6, static_cast<unsigned long long>(skipped),
                 static_cast<unsigned long long>(known), known_ns / 1e6, static_cast<unsigned long long>(translated), translated_ns / 1e6, static_cast<unsigned long long>(prefetched),
                 prefetch_ns / 1e6);
+        if (uma_pools || uma_vb_h || uma_ib_h || uma_ssbo_h) {
+            NVN_LOG("uma: pools %llu (%llu MB) | VB %llu/%llu (%.1f%%) | IB %llu/%llu (%.1f%%) | SSBO %llu/%llu (%.1f%%) | syncs %llu\n",
+                    static_cast<unsigned long long>(uma_pools), static_cast<unsigned long long>(uma_bytes >> 20),
+                    static_cast<unsigned long long>(uma_vb_h), static_cast<unsigned long long>(uma_vb_h + uma_vb_f),
+                    (uma_vb_h + uma_vb_f) ? 100.0 * uma_vb_h / (uma_vb_h + uma_vb_f) : 0.0,
+                    static_cast<unsigned long long>(uma_ib_h), static_cast<unsigned long long>(uma_ib_h + uma_ib_f),
+                    (uma_ib_h + uma_ib_f) ? 100.0 * uma_ib_h / (uma_ib_h + uma_ib_f) : 0.0,
+                    static_cast<unsigned long long>(uma_ssbo_h), static_cast<unsigned long long>(uma_ssbo_h + uma_ssbo_f),
+                    (uma_ssbo_h + uma_ssbo_f) ? 100.0 * uma_ssbo_h / (uma_ssbo_h + uma_ssbo_f) : 0.0,
+                    static_cast<unsigned long long>(uma_waits));
+        }
         if (slowest_ns) NVN_LOG("ritmo: el envío más lento, %.0f ms: %s\n", slowest_ns / 1e6, slowest.c_str());
         fflush(stdout);
     }

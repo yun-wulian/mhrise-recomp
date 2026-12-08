@@ -136,6 +136,7 @@ CommandList* new_list(size_t hint) {
     if (CommandList* list = take_list(hint)) {
         list->commands.clear();
         list->first_binds.clear();
+        list->buffer_writes.clear();
         list->spilled.clear();
         list->reset_inline();
         return list;
@@ -163,9 +164,19 @@ void grow(CommandList& list) {
 // Se construye directamente en la lista (sin un Command temporal de 344 bytes que luego se mueve).
 template <typename T>
 void add(CommandList& list, T&& c) {
+    using CmdT = std::decay_t<T>;
+    if constexpr (std::is_same_v<CmdT, cmd::UpdateBuffer> || std::is_same_v<CmdT, cmd::ClearBuffer>) {
+        if (c.address && c.size) list.buffer_writes.push_back({c.address, c.size});
+    } else if constexpr (std::is_same_v<CmdT, cmd::CopyBuffer>) {
+        if (c.dst && c.size) list.buffer_writes.push_back({c.dst, c.size});
+    } else if constexpr (std::is_same_v<CmdT, cmd::ReportValue>) {
+        if (c.address) list.buffer_writes.push_back({c.address, 4});
+    } else if constexpr (std::is_same_v<CmdT, cmd::ReportCounter>) {
+        if (c.address) list.buffer_writes.push_back({c.address, 16});
+    }
     if (list.commands.size() == list.commands.capacity()) [[unlikely]]
         grow(list);
-    list.commands.emplace_back(std::in_place_type<std::decay_t<T>>, std::forward<T>(c));
+    list.commands.emplace_back(std::in_place_type<CmdT>, std::forward<T>(c));
 }
 template <typename T>
 void record(void* cmd, T&& c) {

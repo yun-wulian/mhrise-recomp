@@ -17,6 +17,7 @@
 
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
 
@@ -24,6 +25,8 @@ namespace nnsdk {
 // os_memory.cpp: [dst, dst + size) pasa a ver las páginas del heap que hay en src. false si no se puede (src fuera del
 // heap, sin alinear a página o sin memfd); entonces dst no cambia.
 bool alias_heap_pages(void* dst, const void* src, size_t size);
+bool install_uma_pages(void* addr, size_t size, int dma_buf_fd);
+bool restore_uma_pages(void* addr, size_t size);
 }  // namespace nnsdk
 
 namespace {
@@ -61,6 +64,75 @@ bool map_zeros(void* p, size_t size) {
         return false;
     nnsdk::watch::virtual_mapped(reinterpret_cast<uintptr_t>(p), size, 0);
     return true;
+}
+
+constexpr int kNonUmaPoolFlags =
+    nvn::kPoolFlagPhysical | nvn::kPoolFlagVirtual | nvn::kPoolFlagCompressible | nvn::kPoolFlagShaderCode |
+    nvn::kPoolFlagCpuNoAccess;
+
+void try_adopt_uma_pool(const void* key, uint8_t* storage, size_t size, int flags, VkBuffer* out_buf,
+                        VkDeviceMemory* out_mem, std::shared_ptr<nvn::UmaPoolTrack>* out_track) {
+    if (!storage || !size || (flags & kNonUmaPoolFlags) || NVN_FLAG("no_uma")) return;
+    const size_t page = page_size();
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(storage);
+    if ((addr | size) & (page - 1)) return;
+    nvn::VkContext* c = nvn::vk();
+    if (!c || !c->uma_dma_buf || !c->get_memory_fd) return;
+    if (nvn::g_memory_pools.find_if([&](const void* other_key, const nvn::MemoryPool& existing) {
+            if (other_key == key || !existing.uma_buffer || !existing.storage) return false;
+            const uintptr_t s = reinterpret_cast<uintptr_t>(existing.storage);
+            return addr < s + existing.size && s < addr + size;
+        })) {
+        return;
+    }
+    VkExternalMemoryBufferCreateInfo embi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+    embi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &embi};
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(c->device, &bci, nullptr, &buf) != VK_SUCCESS) return;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(c->device, buf, &req);
+    if (!(req.memoryTypeBits & (1u << c->uma_memory_type))) {
+        vkDestroyBuffer(c->device, buf, nullptr);
+        return;
+    }
+    VkExportMemoryAllocateInfo emai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+    emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &emai};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = c->uma_memory_type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(c->device, &mai, nullptr, &mem) != VK_SUCCESS) {
+        vkDestroyBuffer(c->device, buf, nullptr);
+        return;
+    }
+    if (vkBindBufferMemory(c->device, buf, mem, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(c->device, buf, nullptr);
+        vkFreeMemory(c->device, mem, nullptr);
+        return;
+    }
+    VkMemoryGetFdInfoKHR fdi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+    fdi.memory = mem;
+    fdi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    int fd = -1;
+    const bool exported = c->get_memory_fd(c->device, &fdi, &fd) == VK_SUCCESS && fd >= 0;
+    const bool mapped = exported && nnsdk::install_uma_pages(storage, size, fd);
+    if (fd >= 0) close(fd);
+    if (!mapped) {
+        vkDestroyBuffer(c->device, buf, nullptr);
+        vkFreeMemory(c->device, mem, nullptr);
+        return;
+    }
+    *out_buf = buf;
+    *out_mem = mem;
+    *out_track = std::make_shared<nvn::UmaPoolTrack>();
+    nvn::g_drop_stats.uma_pools.fetch_add(1, std::memory_order_relaxed);
+    nvn::g_drop_stats.uma_bytes.fetch_add(size, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -123,8 +195,10 @@ size_t nvnMemoryPoolBuilderGetSize(const MemoryPoolBuilder* b) { return b->size;
 int nvnMemoryPoolBuilderGetFlags(const MemoryPoolBuilder* b) { return b->flags; }
 
 void* nvnMemoryPoolBuilderGetDevice(const MemoryPoolBuilder* b) { return b->device; }
+void nvnMemoryPoolFinalize(void* pool);
 
 nvn::Boolean nvnMemoryPoolInitialize(void* pool, const MemoryPoolBuilder* b) {
+    if (nvn::g_memory_pools.get(pool)) nvnMemoryPoolFinalize(pool);
     uint8_t* storage = static_cast<uint8_t*>(b->storage);
     bool reserved = false;
     // Virtual (o sin memoria, que en NVN solo vale para los virtuales): direcciones propias, a cero hasta MapVirtual.
@@ -144,29 +218,45 @@ nvn::Boolean nvnMemoryPoolInitialize(void* pool, const MemoryPoolBuilder* b) {
         NVN_LOG("memory pool %p %s: %zu KB, flags 0x%x, memoria %p%s\n", pool,
                 reserved ? "virtual" : (b->flags & nvn::kPoolFlagPhysical) ? "físico" : "", b->size >> 10, b->flags,
                 static_cast<void*>(storage), reserved && b->storage ? " (la del juego no se usa)" : "");
+    VkBuffer uma_buf = VK_NULL_HANDLE;
+    VkDeviceMemory uma_mem = VK_NULL_HANDLE;
+    std::shared_ptr<nvn::UmaPoolTrack> uma_track;
+    if (!reserved) try_adopt_uma_pool(pool, storage, b->size, b->flags, &uma_buf, &uma_mem, &uma_track);
     nvn::MemoryPool& p = nvn::g_memory_pools.create(pool);
     p.storage = storage;
     p.size = b->size;
     p.flags = b->flags;
     p.reserved = reserved;
+    p.uma_buffer = uma_buf;
+    p.uma_memory = uma_mem;
+    p.uma_track = std::move(uma_track);
     if (reserved) {
         p.backed_pages.resize((p.size - 1) / page_size() + 1);
         p.cpu_readable_pages.resize(p.backed_pages.size());
     }
+    nvn::g_memory_pools.bump_generation();
     return 1;
 }
 void nvnMemoryPoolFinalize(void* pool) {
     nvn::before_buffer_mapping_change();
     auto* current = nvn::g_memory_pools.get(pool);
-    if (current && (current->flags & nvn::kPoolFlagPhysical) &&
+    if (current && ((current->flags & nvn::kPoolFlagPhysical) || current->uma_buffer) &&
         !nvn::before_guest_texture_access(current->storage, current->size)) return;
     if (current && current->reserved) {
         nvn::wait_idle();
         if (!nvn::publish_virtual_pool(pool)) return;
     }
-    if (std::unique_ptr<nvn::MemoryPool> p = nvn::g_memory_pools.take(pool); p && p->reserved) {
-        nnsdk::watch::remove_virtual_range(reinterpret_cast<uintptr_t>(p->storage));
-        munmap(p->storage, (p->size + page_size() - 1) & ~(page_size() - 1));
+    if (std::unique_ptr<nvn::MemoryPool> p = nvn::g_memory_pools.take(pool)) {
+        if (p->uma_buffer) {
+            nnsdk::restore_uma_pages(p->storage, p->size);
+            nvn::retire_uma_pool(p->uma_buffer, p->uma_memory, p->size);
+            p->uma_buffer = VK_NULL_HANDLE;
+            p->uma_memory = VK_NULL_HANDLE;
+        }
+        if (p->reserved) {
+            nnsdk::watch::remove_virtual_range(reinterpret_cast<uintptr_t>(p->storage));
+            munmap(p->storage, (p->size + page_size() - 1) & ~(page_size() - 1));
+        }
     }
 }
 

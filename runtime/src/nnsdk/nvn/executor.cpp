@@ -1126,6 +1126,7 @@ public:
     void retire_texture(Texture& t);
     void require_wide_hdr_views(Texture& t);
     void retire_sampler(VkSampler s);
+    void retire_uma(VkBuffer buffer, VkDeviceMemory memory, size_t bytes);
     PicturePath blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat format, VkExtent2D extent, VkCommandBuffer cmd);
     void dump_frame(Texture* presented);
     void finish_loading_capture(ResourceRef<Texture> presented, const VkRect2D& crop);
@@ -1552,6 +1553,8 @@ private:
         GpuAllocation memory;
         uint64_t bytes = 0;
         VkSampler sampler = VK_NULL_HANDLE;
+        VkBuffer uma_buffer = VK_NULL_HANDLE;
+        VkDeviceMemory uma_memory = VK_NULL_HANDLE;
         uint64_t submit = 0;
     };
     std::vector<Retired> retired_;
@@ -2302,13 +2305,23 @@ private:
     // son multi-draw). Los últimos encontrados se recuerdan mientras no se cree ni se destruya ningún pool
     // (Objects::generation). <datos>/no_pool_memo (en vivo): se recorre siempre, como antes.
     bool pool_range(uint64_t address, uint64_t* start, uint64_t* size);
-    struct PoolMemo {
+    struct PoolEntry {
         uint64_t start = 0, size = 0;
+        VkBuffer uma_buffer = VK_NULL_HANDLE;
+        std::shared_ptr<UmaPoolTrack> uma_track;
     };
-    static constexpr int kPoolMemo = 8;
-    PoolMemo pool_memo_[kPoolMemo];
-    uint64_t pool_memo_generation_ = ~0ull;
-    int pool_memo_next_ = 0;
+    std::vector<PoolEntry> pool_table_;
+    uint64_t pool_table_generation_ = ~0ull;
+    size_t pool_table_last_ = 0;
+    void refresh_pool_table();
+    const PoolEntry* find_pool_entry(uint64_t address);
+    bool has_clean_uma(uint64_t address, uint64_t size, VkDeviceSize align);
+    bool find_uma_buffer(uint64_t address, uint64_t size, VkDeviceSize align, VkBuffer* out_buffer, VkDeviceSize* out_offset);
+    void mark_uma_submit_writes(const std::vector<const CommandList*>& lists);
+    void before_uma_cpu_write(uint64_t address, uint64_t size);
+    uint64_t uma_vb_hits_ = 0, uma_vb_fallbacks_ = 0;
+    uint64_t uma_ib_hits_ = 0, uma_ib_fallbacks_ = 0;
+    uint64_t uma_ssbo_hits_ = 0, uma_ssbo_fallbacks_ = 0;
     void reap_mirrors();
     // Cuántos overlays tocan cada bloque de 64 KB (por hash: una colisión solo hace mirar el mapa). Casi todas las
     // búsquedas fallan, y así se descartan sin recorrer el mapa. Todo cambio de overlays_ pasa por aquí.
@@ -3559,6 +3572,17 @@ void Executor::retire_sampler(VkSampler s) {
     retired_.push_back(r);
 }
 
+void Executor::retire_uma(VkBuffer buffer, VkDeviceMemory memory, size_t bytes) {
+    if (!buffer && !memory) return;
+    std::lock_guard lock(g_mutex);
+    Retired r;
+    r.uma_buffer = buffer;
+    r.uma_memory = memory;
+    r.bytes = bytes;
+    r.submit = submitted_.load(std::memory_order_relaxed) + 1;
+    retired_.push_back(r);
+}
+
 // Destruye lo retirado cuyo último envío ya terminó. Las vistas van por imagen; los
 // framebuffers, por los handles de las vistas que llevan en la clave (el pase de render, las vistas y el
 // tamaño): un handle de vista destruido puede volver a salir en una vista nueva.
@@ -3581,6 +3605,12 @@ void Executor::reap_retired() {
             g_texture_gpu_images--;
         }
         if (r.sampler) vkDestroySampler(c->device, r.sampler, nullptr);
+        if (r.uma_buffer || r.uma_memory) {
+            if (r.uma_buffer) vkDestroyBuffer(c->device, r.uma_buffer, nullptr);
+            if (r.uma_memory) vkFreeMemory(c->device, r.uma_memory, nullptr);
+            g_drop_stats.uma_pools.fetch_sub(1, std::memory_order_relaxed);
+            g_drop_stats.uma_bytes.fetch_sub(r.bytes, std::memory_order_relaxed);
+        }
         if (r.image) images.push_back(r.image);
     }
     retired_.resize(keep);
@@ -3852,6 +3882,8 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     read_flags();
     for (const CommandList* list : lists)
         for (const Program* program : list->first_binds) prewarm_graphics(*program);
+    uma_vb_hits_ = uma_vb_fallbacks_ = uma_ib_hits_ = uma_ib_fallbacks_ = uma_ssbo_hits_ = uma_ssbo_fallbacks_ = 0;
+    mark_uma_submit_writes(lists);
     begin();
     for (const auto& [start, end] : flushed) flush_mapped(start, end - start);
     drain_texel_writes();
@@ -3868,6 +3900,12 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (!virtual_writes_.empty() && !publish_virtual_pool(nullptr, nullptr, Visibility::Submission)) cpu_publication_ok_ = false;
     finish();
     if (!linear_written_.empty()) return_linear_textures();
+    if (uma_vb_hits_) g_drop_stats.uma_vb_hits.fetch_add(uma_vb_hits_, std::memory_order_relaxed);
+    if (uma_vb_fallbacks_) g_drop_stats.uma_vb_fallbacks.fetch_add(uma_vb_fallbacks_, std::memory_order_relaxed);
+    if (uma_ib_hits_) g_drop_stats.uma_ib_hits.fetch_add(uma_ib_hits_, std::memory_order_relaxed);
+    if (uma_ib_fallbacks_) g_drop_stats.uma_ib_fallbacks.fetch_add(uma_ib_fallbacks_, std::memory_order_relaxed);
+    if (uma_ssbo_hits_) g_drop_stats.uma_ssbo_hits.fetch_add(uma_ssbo_hits_, std::memory_order_relaxed);
+    if (uma_ssbo_fallbacks_) g_drop_stats.uma_ssbo_fallbacks.fetch_add(uma_ssbo_fallbacks_, std::memory_order_relaxed);
     const uint64_t run_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     prof_run_us_ += run_ns / 1000;
     frame_run_ns_ += run_ns;
@@ -4207,6 +4245,7 @@ void Executor::apply(const Command& c) {
                 auto keep = overlay_containing(v.address, v.size);  // antes de escribir: ¿sigue valiendo?
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.address, v.size) : std::vector<uint64_t>{};
+                before_uma_cpu_write(v.address, v.size);
                 for (uint64_t k = 0; k < v.size / 4; k++) p[k] = v.value;
                 cpu_wrote_mirrors(v.address, v.size);
                 if (keep != overlays_.end()) {
@@ -4228,6 +4267,7 @@ void Executor::apply(const Command& c) {
                 auto keep = overlay_containing(v.address, v.size);
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.address, v.size) : std::vector<uint64_t>{};
+                before_uma_cpu_write(v.address, v.size);
                 memcpy(reinterpret_cast<void*>(v.address), v.data, v.size);
                 cpu_wrote_mirrors(v.address, v.size);
                 if (keep != overlays_.end()) {
@@ -4259,7 +4299,10 @@ void Executor::apply(const Command& c) {
                 if (frame_ == trace_frame_ && v.address)
                     NVN_LOG("F ReportValue %u -> %#llx (había %08x)\n", v.value, static_cast<unsigned long long>(v.address),
                             *reinterpret_cast<const uint32_t*>(v.address));
-                if (v.address) *reinterpret_cast<volatile uint32_t*>(v.address) = v.value;
+                if (v.address) {
+                    before_uma_cpu_write(v.address, 4);
+                    *reinterpret_cast<volatile uint32_t*>(v.address) = v.value;
+                }
             } else if constexpr (std::is_same_v<T, cmd::CopyBuffer>) {
                 if (frame_ == trace_frame_)
                     NVN_LOG("F CopyBuffer %#llx -> %#llx (%llu bytes)\n", (unsigned long long)v.src, (unsigned long long)v.dst,
@@ -4292,6 +4335,7 @@ void Executor::apply(const Command& c) {
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.dst, v.size) : std::vector<uint64_t>{};
                 const void* bytes = source == BufferCopySource::Snapshot ? snapshot.data() : reinterpret_cast<const void*>(v.src);
+                before_uma_cpu_write(v.dst, v.size);
                 memmove(reinterpret_cast<void*>(v.dst), bytes, v.size);
                 cpu_wrote_mirrors(v.dst, v.size);
                 if (keep != overlays_.end()) {
@@ -4367,6 +4411,7 @@ void Executor::apply(const Command& c) {
                     slot.stamps.push_back({q, v.address, end ? stamp_extra_ : 0, end});
                 } else {
                     asm volatile("mrs %0, cntvct_el0" : "=r"(report[1]));
+                    if (v.address) before_uma_cpu_write(v.address, sizeof report);
                     memcpy(reinterpret_cast<void*>(v.address), report, sizeof report);
                 }
                 if (frame_ == trace_frame_)
@@ -8848,7 +8893,9 @@ void Executor::draw(const cmd::Draw& in) {
             if (draw_snapshot_slots_[s] & (1u << slot)) continue;
             const BufferRange& range = st_.bindings[s].storage[slot];
             VkDeviceSize off = 0;
-            if (range.size >= kMirrorMin && !find_overlay(range.address, std::min<uint64_t>(range.size, kStagingChunk), &off))
+            const VkDeviceSize ssbo_align_pre = std::max<VkDeviceSize>(context.props.limits.minStorageBufferOffsetAlignment, 16);
+            if (range.size >= kMirrorMin && !find_overlay(range.address, std::min<uint64_t>(range.size, kStagingChunk), &off) &&
+                !has_clean_uma(range.address, std::min<uint64_t>(range.size, context.props.limits.maxStorageBufferRange), ssbo_align_pre))
                 mirror(range.address, range.size, &off);
         }
     }
@@ -8890,10 +8937,18 @@ void Executor::draw(const cmd::Draw& in) {
         return;
     }
     if (indices && !gpu_index) note_read(1, d.index_address, uint64_t{isize} * d.count);
+    VkBuffer uma_index = VK_NULL_HANDLE;
+    VkDeviceSize uma_index_offset = 0;
+    if (indices && !gpu_index && d.primitive != 7 && d.index_type != 0 && index_bytes) {
+        if (find_uma_buffer(d.index_address, index_bytes, isize, &uma_index, &uma_index_offset))
+            uma_ib_hits_++;
+        else
+            uma_ib_fallbacks_++;
+    }
     // A guest-memory mirror is valid only after checking the readable window for GPU writes.
     VkBuffer mirror_index = VK_NULL_HANDLE;
     VkDeviceSize mirror_index_offset = 0;
-    if (gpu_args && !gpu_index) {
+    if (gpu_args && !gpu_index && !uma_index) {
         // Once the exact range proved guest-owned, adjacent multi-draws can still share a mirror.
         auto backing = window;
         uint64_t start = 0, pool_size = 0;
@@ -8910,44 +8965,63 @@ void Executor::draw(const cmd::Draw& in) {
         }
     }
     const BufferCache::Entry* cached_indices =
-        indices && !gpu_index && !mirror_index && d.primitive != 7 && index_bytes
+        indices && !gpu_index && !uma_index && !mirror_index && d.primitive != 7 && index_bytes
             ? buffer_cache_.get(d.index_address, index_bytes, d.index_type, submit_index_)
             : nullptr;
     VkBuffer host_index = VK_NULL_HANDLE;  // ese rango, si cambia demasiado para la caché: copia directa
     VkDeviceSize host_index_offset = 0;
-    if (gpu_args && indices && !gpu_index && !cached_indices && index_bytes && !mirror_index) {
+    if (gpu_args && indices && !gpu_index && !uma_index && !cached_indices && index_bytes && !mirror_index) {
         Staging::Alloc al = alloc_read_snapshot(d.index_address, index_bytes);
         if (!al.data) return;
         memcpy(al.data, indices, index_bytes);
         host_index = al.buffer;
         host_index_offset = al.offset;
     }
-    if (gpu_args && indices && !gpu_index && !cached_indices && !host_index && !mirror_index) {
+    if (gpu_args && indices && !gpu_index && !uma_index && !cached_indices && !host_index && !mirror_index) {
         skip_draw(11);  // (indices)
         return;
     }
-    const VkBuffer cached_index_buffer = cached_indices ? cached_indices->buffer : VK_NULL_HANDLE;
-    const VkDeviceSize cached_index_offset = cached_indices ? cached_indices->offset : 0;
+    const VkBuffer cached_index_buffer = uma_index ? uma_index : (cached_indices ? cached_indices->buffer : VK_NULL_HANDLE);
+    const VkDeviceSize cached_index_offset = uma_index ? uma_index_offset : (cached_indices ? cached_indices->offset : 0);
     // GPU-generated arguments can supply both the first vertex and the base instance.
     const bool known_vertices = !gpu_args && !gpu_index;
+    bool uma_direct_vertices = false;
     uint32_t first_vertex = 0;
     uint64_t vertex_count = uint32_t(d.count);
     int32_t vertex_offset = d.base_vertex;
     if (known_vertices && indices) {
-        uint32_t lo, hi;
-        if (cached_indices) {
-            lo = cached_indices->min_index;
-            hi = cached_indices->max_index;
-        } else {
-            BufferCache::index_range(indices, index_bytes, d.index_type, &lo, &hi);
+        if (uma_index && d.primitive != 7) {
+            uma_direct_vertices = true;
+            uint32_t checked_streams = 0;
+            for (uint32_t used = vertex_inputs; used;) {
+                const auto k = take_location(used);
+                const auto a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
+                if (a.stream >= kMaxVertexBuffers || (checked_streams & (1u << a.stream))) continue;
+                const BufferRange r = st_.vertex_buffers[a.stream];
+                if (!r.address || a.offset >= r.size) continue;
+                checked_streams |= (1u << a.stream);
+                if (overlay_maybe_in(r.address, r.size) || !has_clean_uma(r.address, r.size, 1)) {
+                    uma_direct_vertices = false;
+                    break;
+                }
+            }
         }
-        if (lo > hi) lo = hi = 0;
-        if (d.base_vertex >= 0) {
-            first_vertex = lo + uint32_t(d.base_vertex);
-            vertex_count = uint64_t{hi} - lo + 1;
-            vertex_offset = static_cast<int32_t>(0u - lo);
-        } else {
-            vertex_count = uint64_t(std::max<int64_t>(0, int64_t{hi} + d.base_vertex + 1));
+        if (!uma_direct_vertices) {
+            uint32_t lo, hi;
+            if (cached_indices && !uma_index) {
+                lo = cached_indices->min_index;
+                hi = cached_indices->max_index;
+            } else {
+                BufferCache::index_range(indices, index_bytes, d.index_type, &lo, &hi);
+            }
+            if (lo > hi) lo = hi = 0;
+            if (d.base_vertex >= 0) {
+                first_vertex = lo + uint32_t(d.base_vertex);
+                vertex_count = uint64_t{hi} - lo + 1;
+                vertex_offset = static_cast<int32_t>(0u - lo);
+            } else {
+                vertex_count = uint64_t(std::max<int64_t>(0, int64_t{hi} + d.base_vertex + 1));
+            }
         }
     } else if (known_vertices) {
         first_vertex = uint32_t(d.first);
@@ -8990,7 +9064,7 @@ void Executor::draw(const cmd::Draw& in) {
         if (!source.buffer) {
             range.address += skip;
             range.size -= skip;
-            const bool known = stream.divisor ? !gpu_args : known_vertices;
+            const bool known = stream.divisor ? !gpu_args : (known_vertices && !uma_direct_vertices);
             const uint64_t elements = stream.divisor ? uint64_t(uint32_t(d.base_instance)) + std::max(d.instances, 1) : vertex_count;
             if (known || !stream.stride) {
                 // Compare before multiplying: a guest base instance plus count can exceed 32 bits.
@@ -9209,22 +9283,33 @@ void Executor::draw(const cmd::Draw& in) {
                     static_cast<unsigned long long>(size), ov ? "de la GPU, último valor:" :
                     snapshot ? "de una copia de la GPU y la memoria" : "de la memoria", vals.c_str());
         }
+        VkBuffer uma_ssbo = VK_NULL_HANDLE;
+        VkDeviceSize uma_ssbo_offset = 0;
+        const VkDeviceSize uma_ssbo_size = from_game ? std::min<VkDeviceSize>(range.size, context.props.limits.maxStorageBufferRange) : 0;
+        if (!ov && !snapshot && from_game && !r.is_written) {
+            if (find_uma_buffer(range.address, uma_ssbo_size, ssbo_align, &uma_ssbo, &uma_ssbo_offset))
+                uma_ssbo_hits_++;
+            else
+                uma_ssbo_fallbacks_++;
+        }
         VkDeviceSize mirror_offset = 0;
-        const Mirror* mir = !ov && !snapshot && from_game && !r.is_written
+        const Mirror* mir = !ov && !snapshot && !uma_ssbo && from_game && !r.is_written
                                 ? mirror(range.address, range.size, &mirror_offset, false)
                                 : nullptr;
         // The previously captured billboard consumes 160-byte particle records from vertex SSBO 0.
         if (hunt_.probe && s == static_cast<int>(Stage::Vertex) && r.kind == Resource::StorageBuffer &&
             !r.is_written && r.cbuf_index == 0 && r.cbuf_offset == kGraphicsStorageBase && from_game &&
             range.size && range.size % 160 == 0 && (d.instances > 1 || d.indirect || d.count == 4 || d.count == 6)) {
-            particle_guest = !ov && !snapshot && !mir;
+            particle_guest = !ov && !snapshot && !mir && !uma_ssbo;
             if (ov) particle_producer = ov->producer;
-            particle_source = ov ? "overlay" : snapshot ? "snapshot" : mir ? "mirror" : "guest";
+            particle_source = ov ? "overlay" : snapshot ? "snapshot" : uma_ssbo ? "uma" : mir ? "mirror" : "guest";
         }
         if (ov) {
             push_buffer(ov->buffer, ov_offset, size);
         } else if (snapshot) {
             push_buffer(snapshot->buffer, snapshot->offset, snapshot->range);
+        } else if (uma_ssbo) {
+            push_buffer(uma_ssbo, uma_ssbo_offset, uma_ssbo_size);
         } else if (mir) {
             push_buffer(mir->buffer, mirror_offset, range.size);
         } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
@@ -10080,17 +10165,52 @@ void Executor::preload_mirrors() {
     if (mirror_batch_barrier_) full_barrier();  // las copias, visibles para todo lo que venga
 }
 
+void Executor::refresh_pool_table() {
+    const uint64_t generation = g_memory_pools.generation();
+    if (generation == pool_table_generation_) return;
+    if (prof_timing_) fine_.pool_scans++;
+    pool_table_.clear();
+    g_memory_pools.for_each([&](const void*, const MemoryPool& pool) {
+        if (prof_timing_) fine_.pool_visits++;
+        if (!pool.storage || !pool.size) return;
+        pool_table_.push_back({reinterpret_cast<uint64_t>(pool.storage), pool.size, pool.uma_buffer, pool.uma_track});
+    });
+    std::sort(pool_table_.begin(), pool_table_.end(), [](const PoolEntry& a, const PoolEntry& b) {
+        return a.start != b.start ? a.start < b.start : a.size > b.size;
+    });
+    pool_table_generation_ = generation;
+    pool_table_last_ = 0;
+}
+
+const Executor::PoolEntry* Executor::find_pool_entry(uint64_t address) {
+    if (!address) return nullptr;
+    refresh_pool_table();
+    if (pool_table_.empty()) return nullptr;
+    if (pool_table_last_ < pool_table_.size()) {
+        const PoolEntry& last = pool_table_[pool_table_last_];
+        if (address >= last.start && address < last.start + last.size) {
+            if (prof_timing_) fine_.pool_memo++;
+            return &last;
+        }
+    }
+    auto it = std::upper_bound(pool_table_.begin(), pool_table_.end(), address,
+                               [](uint64_t addr, const PoolEntry& e) { return addr < e.start; });
+    if (it == pool_table_.begin()) return nullptr;
+    --it;
+    if (address < it->start || address - it->start >= it->size) return nullptr;
+    pool_table_last_ = static_cast<size_t>(it - pool_table_.begin());
+    if (prof_timing_) fine_.pool_memo++;
+    return &(*it);
+}
+
 bool Executor::pool_range(uint64_t address, uint64_t* start, uint64_t* size) {
-    const bool memo = !NVN_FLAG("no_pool_memo");
-    const uint64_t generation = g_memory_pools.generation();  // antes de recorrer: lo que cambie durante, invalida el memo
-    if (memo && generation == pool_memo_generation_)
-        for (const PoolMemo& m : pool_memo_)
-            if (m.size && address >= m.start && address < m.start + m.size) {
-                if (prof_timing_) fine_.pool_memo++;
-                *start = m.start;
-                *size = m.size;
-                return true;
-            }
+    if (!NVN_FLAG("no_pool_memo")) {
+        const PoolEntry* e = find_pool_entry(address);
+        if (!e) return false;
+        *start = e->start;
+        *size = e->size;
+        return true;
+    }
     if (prof_timing_) fine_.pool_scans++;
     bool found = false;
     g_memory_pools.find_if([&](const void*, const MemoryPool& pool) {
@@ -10102,15 +10222,133 @@ bool Executor::pool_range(uint64_t address, uint64_t* start, uint64_t* size) {
         found = true;
         return true;
     });
-    if (!found || !memo) return found;
-    if (generation != pool_memo_generation_) {
-        for (PoolMemo& m : pool_memo_) m = {};
-        pool_memo_generation_ = generation;
-        pool_memo_next_ = 0;
+    return found;
+}
+
+bool Executor::has_clean_uma(uint64_t address, uint64_t size, VkDeviceSize align) {
+    if (!address || !size || NVN_FLAG("no_uma")) return false;
+    const PoolEntry* e = find_pool_entry(address);
+    if (!e || !e->uma_buffer || !e->uma_track) return false;
+    const uint64_t offset = address - e->start;
+    if (size > e->size - offset || offset > UINT32_MAX || (align > 1 && (offset % align) != 0)) return false;
+    const UmaPoolTrack& track = *e->uma_track;
+    if (!track.has_page_table) return true;
+    const size_t p0 = static_cast<size_t>(offset >> 12);
+    const size_t p1 = std::min<size_t>((offset + size - 1) >> 12, track.pages.size() - 1);
+    for (size_t p = p0; p <= p1; ++p) {
+        if (track.pages[p].pending_submit == submit_index_ || track.pages[p].dynamic_until_frame >= frame_)
+            return false;
     }
-    pool_memo_[pool_memo_next_] = {*start, *size};
-    pool_memo_next_ = (pool_memo_next_ + 1) % kPoolMemo;
     return true;
+}
+
+bool Executor::find_uma_buffer(uint64_t address, uint64_t size, VkDeviceSize align, VkBuffer* out_buffer,
+                               VkDeviceSize* out_offset) {
+    if (!address || !size || NVN_FLAG("no_uma")) return false;
+    const PoolEntry* e = find_pool_entry(address);
+    if (!e || !e->uma_buffer || !e->uma_track) return false;
+    const uint64_t offset = address - e->start;
+    if (size > e->size - offset || offset > UINT32_MAX || (align > 1 && (offset % align) != 0)) return false;
+    UmaPoolTrack& track = *e->uma_track;
+    const uint64_t gpu_submit = submitted_.load(std::memory_order_relaxed) + 1;
+    if (!track.has_page_table) {
+        track.pool_last_read_submit = gpu_submit;
+        *out_buffer = e->uma_buffer;
+        *out_offset = offset;
+        return true;
+    }
+    const size_t p0 = static_cast<size_t>(offset >> 12);
+    const size_t p1 = std::min<size_t>((offset + size - 1) >> 12, track.pages.size() - 1);
+    for (size_t p = p0; p <= p1; ++p) {
+        if (track.pages[p].pending_submit == submit_index_ || track.pages[p].dynamic_until_frame >= frame_)
+            return false;
+    }
+    for (size_t p = p0; p <= p1; ++p) track.pages[p].last_read_submit = gpu_submit;
+    *out_buffer = e->uma_buffer;
+    *out_offset = offset;
+    return true;
+}
+
+void Executor::mark_uma_submit_writes(const std::vector<const CommandList*>& lists) {
+    if (NVN_FLAG("no_uma")) return;
+    refresh_pool_table();
+    if (pool_table_.empty()) return;
+    for (const CommandList* list : lists) {
+        if (!list) continue;
+        for (const BufferRange& w : list->buffer_writes) {
+            if (!w.address || !w.size) continue;
+            uint64_t cur = w.address;
+            const uint64_t end = w.address + std::min<uint64_t>(w.size, UINT64_MAX - w.address);
+            while (cur < end) {
+                const PoolEntry* e = find_pool_entry(cur);
+                if (!e) {
+                    auto next = std::upper_bound(pool_table_.begin(), pool_table_.end(), cur,
+                                                 [](uint64_t addr, const PoolEntry& pe) { return addr < pe.start; });
+                    if (next == pool_table_.end() || next->start >= end) break;
+                    cur = next->start;
+                    continue;
+                }
+                const uint64_t pool_end = e->start + e->size;
+                const uint64_t seg_end = std::min(end, pool_end);
+                if (e->uma_buffer && e->uma_track) {
+                    UmaPoolTrack& track = *e->uma_track;
+                    track.ensure_pages(e->size);
+                    const size_t p0 = static_cast<size_t>((cur - e->start) >> 12);
+                    const size_t p1 = std::min<size_t>((seg_end - 1 - e->start) >> 12, track.pages.size() - 1);
+                    for (size_t p = p0; p <= p1; ++p) {
+                        track.pages[p].pending_submit = submit_index_;
+                        track.pages[p].dynamic_until_frame = frame_ + 300;
+                    }
+                }
+                cur = seg_end;
+            }
+        }
+    }
+}
+
+void Executor::before_uma_cpu_write(uint64_t address, uint64_t size) {
+    if (!address || !size) return;
+    refresh_pool_table();
+    if (pool_table_.empty()) return;
+    uint64_t max_read = 0;
+    uint64_t cur = address;
+    const uint64_t end = address + std::min<uint64_t>(size, UINT64_MAX - address);
+    while (cur < end) {
+        const PoolEntry* e = find_pool_entry(cur);
+        if (!e) {
+            auto next = std::upper_bound(pool_table_.begin(), pool_table_.end(), cur,
+                                         [](uint64_t addr, const PoolEntry& pe) { return addr < pe.start; });
+            if (next == pool_table_.end() || next->start >= end) break;
+            cur = next->start;
+            continue;
+        }
+        const uint64_t pool_end = e->start + e->size;
+        const uint64_t seg_end = std::min(end, pool_end);
+        if (e->uma_buffer && e->uma_track) {
+            UmaPoolTrack& track = *e->uma_track;
+            track.ensure_pages(e->size);
+            const size_t p0 = static_cast<size_t>((cur - e->start) >> 12);
+            const size_t p1 = std::min<size_t>((seg_end - 1 - e->start) >> 12, track.pages.size() - 1);
+            for (size_t p = p0; p <= p1; ++p) {
+                max_read = std::max(max_read, track.pages[p].last_read_submit);
+                track.pages[p].pending_submit = submit_index_;
+                track.pages[p].dynamic_until_frame = frame_ + 300;
+            }
+        }
+        cur = seg_end;
+    }
+    if (max_read > completed_.load(std::memory_order_acquire)) {
+        if (max_read > submitted_.load(std::memory_order_relaxed) && recording_) {
+            splitting_ = true;
+            finish();
+            splitting_ = false;
+            begin();
+        }
+        if (max_read > completed_.load(std::memory_order_acquire)) {
+            g_drop_stats.uma_cmd_waits.fetch_add(1, std::memory_order_relaxed);
+            wait_submit_fence(max_read, UINT64_MAX);
+        }
+    }
 }
 
 BufferRange Executor::indirect_index_window(const cmd::Draw& draw, uint64_t args_size) {
@@ -10367,8 +10605,13 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
     if (index_window && size >= kMirrorMin) {
         // Keep the guest mirror pristine. Fill the scratch from disjoint sources so a later
         // draw can use different overlays over the same guest bytes, in command order.
+        VkBuffer guest_buf = VK_NULL_HANDLE;
         VkDeviceSize guest_offset = 0;
-        if (const Mirror* guest = mirror(index_window->address, index_window->size, &guest_offset, true, true)) {
+        if (!find_uma_buffer(index_window->address, index_window->size, 2, &guest_buf, &guest_offset)) {
+            if (const Mirror* guest = mirror(index_window->address, index_window->size, &guest_offset, true, true))
+                guest_buf = guest->buffer;
+        }
+        if (guest_buf) {
             if (size > mixed_indices_capacity_) {
                 const uint64_t capacity = std::min(kIndexWindow, std::bit_ceil(size));
                 auto next = staging_->alloc_contiguous(capacity, 16);
@@ -10392,11 +10635,11 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
             note_gpu_work();
             for (auto [o, start] : parts) {
                 const uint64_t from = std::max(address, start), to = std::min(end, start + o->size);
-                copy(guest->buffer, guest_offset + (at - address), at, from);
+                copy(guest_buf, guest_offset + (at - address), at, from);
                 copy(o->buffer, o->offset + (from - start), from, to);
                 at = to;
             }
-            copy(guest->buffer, guest_offset + (at - address), at, end);
+            copy(guest_buf, guest_offset + (at - address), at, end);
             barrier();
             *buffer = mixed_indices_.buffer;
             *offset = mixed_indices_.offset;
@@ -10486,6 +10729,11 @@ bool Executor::read_vertex_stream(BufferRange range, bool allow_mirror, VkBuffer
         gpu_vertices = true;
         return true;
     }
+    if (find_uma_buffer(range.address, range.size, 1, &buffer, &offset)) {
+        uma_vb_hits_++;
+        return true;
+    }
+    uma_vb_fallbacks_++;
     if ((allow_mirror || range.size > kStagingChunk) && range.size >= kMirrorMin) {
         if (const Mirror* m = mirror(range.address, range.size, &offset)) {
             buffer = m->buffer;
@@ -11687,8 +11935,17 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             cpu_publication_ok_ = false;
             return skipped("mixed SSBO snapshot failed");
         }
-        const Mirror* mir = !ov && !snapshot_buffer && cacheable && r.kind == Resource::StorageBuffer ? mirror(range.address, range.size, &mirror_offset)
-                                                                                  : nullptr;
+        VkBuffer uma_ssbo = VK_NULL_HANDLE;
+        VkDeviceSize uma_ssbo_offset = 0;
+        if (!ov && !snapshot_buffer && cacheable && r.kind == Resource::StorageBuffer) {
+            if (find_uma_buffer(range.address, snapshot_size, ssbo_align, &uma_ssbo, &uma_ssbo_offset))
+                uma_ssbo_hits_++;
+            else
+                uma_ssbo_fallbacks_++;
+        }
+        const Mirror* mir = !ov && !snapshot_buffer && !uma_ssbo && cacheable && r.kind == Resource::StorageBuffer
+                                ? mirror(range.address, range.size, &mirror_offset)
+                                : nullptr;
         if (vigilar_nan_ && !ov && !snapshot_buffer && r.kind == Resource::StorageBuffer && range.address && range.size)
             note_partial_read(r.is_written ? "un compute (SSBO escrito)" : "un compute", range.address, size);
         const char* from = "staging";  // DEPURACIÓN (read_after_dispatch)
@@ -11698,6 +11955,9 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         } else if (snapshot_buffer) {
             from = "snapshot";
             buffers.push_back({snapshot_buffer, snapshot_offset, snapshot_size});
+        } else if (uma_ssbo) {
+            from = "uma";
+            buffers.push_back({uma_ssbo, uma_ssbo_offset, snapshot_size});
         } else if (mir) {
             from = "espejo";
             buffers.push_back({mir->buffer, mirror_offset, range.size});
@@ -14144,6 +14404,9 @@ bool sync_texture_storage(Texture& t, const Texture::TexelWrite& region) {
     return g_executor.sync_texture_storage(t, region);
 }
 void retire_sampler(VkSampler sampler) { g_executor.retire_sampler(sampler); }
+void retire_uma_pool(VkBuffer buffer, VkDeviceMemory memory, size_t bytes) {
+    g_executor.retire_uma(buffer, memory, bytes);
+}
 bool wait_submit(uint64_t submit, uint64_t timeout_ns) { return g_submit_queue.wait(submit, timeout_ns); }
 void wait_idle() {
     g_submit_queue.before_mapping_change();

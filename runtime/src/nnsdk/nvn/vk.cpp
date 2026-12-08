@@ -1,5 +1,6 @@
 #include "nnsdk/nvn/vk.h"
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -428,6 +429,12 @@ bool create(VkContext& c, bool system_driver) {
         device_ext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
         c.filter_minmax = true;
     }
+    bool ext_mem_fd = false, ext_dma_buf = false;
+    if (has_ext(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) && has_ext(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+        device_ext.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        device_ext.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        ext_mem_fd = ext_dma_buf = true;
+    }
     NVN_LOG("shaderFloat16: %s\n", float16.shaderFloat16 ? "sí" : "no");
     dci.enabledExtensionCount = static_cast<uint32_t>(device_ext.size());
     dci.ppEnabledExtensionNames = device_ext.data();
@@ -437,6 +444,7 @@ bool create(VkContext& c, bool system_driver) {
         c.store_op_none = c.load_op_none = c.display_timing = c.push_descriptor = c.present_fences = false;
         c.vertex_input_dynamic_state = c.extended_dynamic_state = false;
         c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = false;
+        ext_mem_fd = ext_dma_buf = false;
         float16.shaderFloat16 = VK_FALSE;
         draw_indirect_count = false;
         dci.pNext = nullptr;
@@ -454,6 +462,74 @@ bool create(VkContext& c, bool system_driver) {
         c.draw_indexed_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
             vkGetDeviceProcAddr(c.device, "vkCmdDrawIndexedIndirectCountKHR"));
         c.draw_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(c.device, "vkCmdDrawIndirectCountKHR"));
+    }
+    if (ext_mem_fd && ext_dma_buf && !nnsdk::ini::on("no_uma")) {
+        c.get_memory_fd = reinterpret_cast<PFN_vkGetMemoryFdKHR>(vkGetDeviceProcAddr(c.device, "vkGetMemoryFdKHR"));
+        constexpr VkBufferUsageFlags kUmaUsage =
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VkPhysicalDeviceExternalBufferInfo ebi{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+        ebi.usage = kUmaUsage;
+        ebi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        VkExternalBufferProperties ebp{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+        vkGetPhysicalDeviceExternalBufferProperties(c.gpu, &ebi, &ebp);
+        if (c.get_memory_fd &&
+            (ebp.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
+            VkExternalMemoryBufferCreateInfo embi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+            embi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &embi};
+            bci.size = 4096;
+            bci.usage = kUmaUsage;
+            VkBuffer test_buf = VK_NULL_HANDLE;
+            if (vkCreateBuffer(c.device, &bci, nullptr, &test_buf) == VK_SUCCESS) {
+                VkMemoryRequirements req{};
+                vkGetBufferMemoryRequirements(c.device, test_buf, &req);
+                constexpr VkMemoryPropertyFlags kMust =
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                uint32_t chosen = UINT32_MAX;
+                for (uint32_t i = 0; i < c.memory.memoryTypeCount; ++i) {
+                    if (!(req.memoryTypeBits & (1u << i))) continue;
+                    const VkMemoryPropertyFlags f = c.memory.memoryTypes[i].propertyFlags;
+                    if ((f & (kMust | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (kMust | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                        chosen = i;
+                        break;
+                    }
+                    if (chosen == UINT32_MAX && (f & kMust) == kMust) chosen = i;
+                }
+                if (chosen != UINT32_MAX) {
+                    VkExportMemoryAllocateInfo emai{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
+                    emai.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &emai};
+                    mai.allocationSize = req.size;
+                    mai.memoryTypeIndex = chosen;
+                    VkDeviceMemory test_mem = VK_NULL_HANDLE;
+                    if (vkAllocateMemory(c.device, &mai, nullptr, &test_mem) == VK_SUCCESS) {
+                        VkMemoryGetFdInfoKHR fdi{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR};
+                        fdi.memory = test_mem;
+                        fdi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                        int fd = -1;
+                        if (vkBindBufferMemory(c.device, test_buf, test_mem, 0) == VK_SUCCESS &&
+                            c.get_memory_fd(c.device, &fdi, &fd) == VK_SUCCESS && fd >= 0) {
+                            void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                            if (m != MAP_FAILED) {
+                                munmap(m, 4096);
+                                c.uma_dma_buf = true;
+                                c.uma_memory_type = chosen;
+                            }
+                            close(fd);
+                        }
+                        vkFreeMemory(c.device, test_mem, nullptr);
+                    }
+                }
+                vkDestroyBuffer(c.device, test_buf, nullptr);
+            }
+        }
+        NVN_LOG("UMA DMA-BUF: %s (tipo %u, flags 0x%x)\n", c.uma_dma_buf ? "activo" : "no disponible",
+                c.uma_memory_type,
+                c.uma_memory_type < c.memory.memoryTypeCount ? c.memory.memoryTypes[c.uma_memory_type].propertyFlags : 0u);
     }
     if (const char* probe = getenv("NIER_SONDA_MEMORIA"); probe && *probe) probe_limits(c);
     return true;

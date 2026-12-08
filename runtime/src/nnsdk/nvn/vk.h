@@ -45,6 +45,10 @@ struct VkContext {
     bool present_fences = false;
     bool load_op_none = false;
     bool image_format_list = false;
+    // Unified buffer memory via VK_EXT_external_memory_dma_buf + HOST_CACHED | HOST_COHERENT.
+    bool uma_dma_buf = false;
+    uint32_t uma_memory_type = UINT32_MAX;
+    PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
 };
 
 // Se crea en la primera llamada; nullptr si Vulkan no arranca.

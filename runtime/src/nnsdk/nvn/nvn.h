@@ -74,6 +74,15 @@ public:
             if (pred(key, *value)) return value.get();
         return nullptr;
     }
+    template <typename Fn>
+    void for_each(Fn fn) {
+        std::lock_guard lock(m_);
+        for (auto& [key, value] : map_) fn(key, *value);
+    }
+    void bump_generation() {
+        std::lock_guard lock(m_);
+        generation_.fetch_add(1, std::memory_order_release);
+    }
 
 private:
     std::mutex m_;

@@ -35,6 +35,8 @@
 
 namespace nnsdk {
 bool alias_heap_pages(void* dst, const void* src, size_t size);
+bool install_uma_pages(void* addr, size_t size, int dma_buf_fd);
+bool restore_uma_pages(void* addr, size_t size);
 }  // namespace nnsdk
 
 namespace nn::os {
@@ -146,6 +148,52 @@ bool nnsdk::alias_heap_pages(void* dst, const void* src, size_t size) {
     if (mmap(dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd, static_cast<off_t>(s - g_map)) == MAP_FAILED)
         return false;
     watch::virtual_mapped(d, size, s);
+    return true;
+}
+
+bool nnsdk::install_uma_pages(void* addr, size_t size, int dma_buf_fd) {
+    static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    std::lock_guard lock(g_m);
+    if (g_fd < 0 || dma_buf_fd < 0 || !size || ((a | size) & (page - 1)) || a < g_base || a + size > g_base + g_heap_size)
+        return false;
+    void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_buf_fd, 0);
+    if (tmp == MAP_FAILED) return false;
+    // Copy only non-zero guest pages into the fresh DMA-BUF so pre-initialized pool contents are preserved.
+    for (size_t off = 0; off < size; off += page) {
+        const auto* words = reinterpret_cast<const uint64_t*>(a + off);
+        uint64_t any = 0;
+        for (size_t i = 0; i < page / sizeof(uint64_t); ++i) any |= words[i];
+        if (any) memcpy(static_cast<uint8_t*>(tmp) + off, words, page);
+    }
+    munmap(tmp, size);
+    nnsdk::watch::BlockWrite inflight(a, size);
+    if (mmap(addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dma_buf_fd, 0) == MAP_FAILED) return false;
+    fallocate(g_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(a - g_map), static_cast<off_t>(size));
+    nnsdk::watch::heap_opened(a, size);
+    return true;
+}
+
+bool nnsdk::restore_uma_pages(void* addr, size_t size) {
+    static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
+    std::lock_guard lock(g_m);
+    if (g_fd < 0 || !size || ((a | size) & (page - 1)) || a < g_base || a + size > g_base + kTotalMemory) return false;
+    void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, static_cast<off_t>(a - g_map));
+    if (tmp != MAP_FAILED) {
+        // Copy only non-zero 4 KB pages so untouched memfd holes remain sparse.
+        for (size_t off = 0; off < size; off += page) {
+            const auto* words = reinterpret_cast<const uint64_t*>(a + off);
+            uint64_t any = 0;
+            for (size_t i = 0; i < page / sizeof(uint64_t); ++i) any |= words[i];
+            if (any) memcpy(static_cast<uint8_t*>(tmp) + off, words, page);
+        }
+        munmap(tmp, size);
+    }
+    nnsdk::watch::BlockWrite inflight(a, size);
+    if (mmap(addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd, static_cast<off_t>(a - g_map)) == MAP_FAILED)
+        return false;
+    nnsdk::watch::heap_opened(a, size);
     return true;
 }
 

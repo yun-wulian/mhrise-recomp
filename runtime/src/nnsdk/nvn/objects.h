@@ -25,6 +25,23 @@ namespace nvn {
 
 constexpr int kStages = static_cast<int>(nvnshader::Stage::Compute) + 1;
 
+struct UmaPoolTrack {
+    struct PageState {
+        uint64_t pending_submit = 0;
+        uint64_t last_read_submit = 0;
+        uint64_t dynamic_until_frame = 0;
+    };
+    uint64_t pool_last_read_submit = 0;
+    bool has_page_table = false;
+    std::vector<PageState> pages;
+    void ensure_pages(size_t pool_bytes) {
+        if (has_page_table) return;
+        const size_t n = (pool_bytes + 4095) / 4096;
+        pages.assign(n, PageState{0, pool_last_read_submit, 0});
+        has_page_table = true;
+    }
+};
+
 struct MemoryPool {
     uint8_t* storage = nullptr;  // memoria del juego; también es la "dirección de GPU"
     size_t size = 0;
@@ -33,6 +50,9 @@ struct MemoryPool {
     // páginas de pools físicos (lo no mapeado se lee como ceros).
     bool reserved = false;
     bool mapped_by_cpu = false; // atomically set by an explicit CPU mapping request
+    VkBuffer uma_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory uma_memory = VK_NULL_HANDLE;
+    std::shared_ptr<UmaPoolTrack> uma_track;
     mutable std::mutex mapping_mutex;
     std::vector<bool> backed_pages;
     std::vector<bool> cpu_readable_pages;
@@ -47,6 +67,7 @@ struct MemoryPool {
     bool has_cpu_backing(size_t offset, size_t bytes) const;
 };
 // NVNmemoryPoolFlags que cambian lo que hacemos (el resto son de caché y acceso).
+constexpr int kPoolFlagShaderCode = 0x40, kPoolFlagCompressible = 0x80;
 constexpr int kPoolFlagPhysical = 0x100, kPoolFlagVirtual = 0x200;
 constexpr int kPoolFlagCpuNoAccess = 0x1;
 
@@ -407,6 +428,11 @@ struct DropStats {
     uint64_t slow_ns = 0;
     std::string slow_summary;
     std::atomic<uint64_t> pipeline_wait_ns{0};  // time spent joining worker or warm-up results at first use
+    std::atomic<uint64_t> uma_pools{0}, uma_bytes{0};
+    std::atomic<uint64_t> uma_vb_hits{0}, uma_vb_fallbacks{0};
+    std::atomic<uint64_t> uma_ib_hits{0}, uma_ib_fallbacks{0};
+    std::atomic<uint64_t> uma_ssbo_hits{0}, uma_ssbo_fallbacks{0};
+    std::atomic<uint64_t> uma_cmd_waits{0};
 };
 extern DropStats g_drop_stats;
 inline void note_max(std::atomic<uint64_t>& a, uint64_t v) {
