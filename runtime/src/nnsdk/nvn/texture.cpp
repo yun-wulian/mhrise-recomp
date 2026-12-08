@@ -104,6 +104,14 @@ uint8_t* level_storage(const nvn::Texture& t, const TexelRegion& r, uint32_t lay
     return t.storage + size_t{layer} * t.layout.layer_size + r.level->offset;
 }
 
+std::vector<nvn::ResourceRef<nvn::Texture>> g_texel_write_textures;
+
+void queue_texel_write_texture_locked(nvn::Texture& t) {
+    if (t.texel_writes_queued) return;
+    t.texel_writes_queued = true;
+    g_texel_write_textures.push_back(t.ref.assigned() ? t.ref : nvn::ResourceRef<nvn::Texture>(&t));
+}
+
 // Lineal con stride: filas tal cual. Block-linear: la caja (ver layout.h).
 void mark_texel_write(nvn::Texture& t, const TexelRegion& r) {
     std::lock_guard lock(nvn::texel_writes_mutex());
@@ -112,7 +120,9 @@ void mark_texel_write(nvn::Texture& t, const TexelRegion& r) {
         if (last.level == r.level_index && last.layer == r.layer && last.layers == r.layers && last.box == r.box) return;
     }
     t.texel_writes.push_back({r.level_index, r.layer, r.layers, r.box});
-    nvn::g_texel_writes++;
+    __atomic_store_n(&t.pending_texel_writes, static_cast<uint32_t>(t.texel_writes.size()), __ATOMIC_RELEASE);
+    queue_texel_write_texture_locked(t);
+    nvn::g_texel_writes.fetch_add(1, std::memory_order_release);
 }
 
 void write_texels(nvn::Texture& t, const TextureViewDesc* view, const nvn::CopyRegion* region, const void* data,
@@ -147,8 +157,15 @@ void write_texels(nvn::Texture& t, const TextureViewDesc* view, const nvn::CopyR
 // ejecutor ni toma el mutex).
 void drop_texel_writes(nvn::Texture& t) {
     std::lock_guard lock(nvn::texel_writes_mutex());
-    nvn::g_texel_writes -= static_cast<uint32_t>(t.texel_writes.size());
-    t.texel_writes.clear();
+    if (!t.texel_writes.empty()) {
+        nvn::g_texel_writes.fetch_sub(static_cast<uint32_t>(t.texel_writes.size()), std::memory_order_release);
+        t.texel_writes.clear();
+    }
+    __atomic_store_n(&t.pending_texel_writes, 0u, __ATOMIC_RELEASE);
+    if (t.texel_writes_queued) {
+        t.texel_writes_queued = false;
+        std::erase_if(g_texel_write_textures, [&](const auto& ref) { return ref.get() == &t; });
+    }
 }
 
 void read_texels(nvn::Texture& t, const TextureViewDesc* view, const nvn::CopyRegion* region, void* data,
@@ -341,6 +358,42 @@ std::atomic<uint64_t> nvn::g_mapping_serial{0};
 std::mutex& nvn::texel_writes_mutex() {
     static std::mutex m;
     return m;
+}
+
+bool nvn::pop_texel_writes(Texture& t, std::vector<Texture::TexelWrite>& out) {
+    if (!__atomic_load_n(&t.pending_texel_writes, __ATOMIC_ACQUIRE)) return false;
+    std::lock_guard lock(texel_writes_mutex());
+    if (t.texel_writes.empty()) {
+        __atomic_store_n(&t.pending_texel_writes, 0u, __ATOMIC_RELEASE);
+        return false;
+    }
+    out.swap(t.texel_writes);
+    __atomic_store_n(&t.pending_texel_writes, 0u, __ATOMIC_RELEASE);
+    g_texel_writes.fetch_sub(static_cast<uint32_t>(out.size()), std::memory_order_release);
+    return true;
+}
+
+void nvn::restore_texel_writes(Texture& t, const std::vector<Texture::TexelWrite>& writes) {
+    if (writes.empty()) return;
+    std::lock_guard lock(texel_writes_mutex());
+    t.texel_writes.insert(t.texel_writes.begin(), writes.begin(), writes.end());
+    __atomic_store_n(&t.pending_texel_writes, static_cast<uint32_t>(t.texel_writes.size()), __ATOMIC_RELEASE);
+    queue_texel_write_texture_locked(t);
+    g_texel_writes.fetch_add(static_cast<uint32_t>(writes.size()), std::memory_order_release);
+}
+
+std::vector<nvn::ResourceRef<nvn::Texture>> nvn::take_texel_write_textures() {
+    std::lock_guard lock(texel_writes_mutex());
+    std::vector<ResourceRef<Texture>> out;
+    out.swap(g_texel_write_textures);
+    for (const auto& ref : out)
+        if (Texture* t = ref.get()) t->texel_writes_queued = false;
+    return out;
+}
+
+void nvn::requeue_texel_write_texture(Texture& t) {
+    std::lock_guard lock(texel_writes_mutex());
+    if (!t.texel_writes.empty()) queue_texel_write_texture_locked(t);
 }
 std::atomic<uint64_t> nvn::g_texture_gpu_bytes{0}, nvn::g_texture_gpu_images{0};
 

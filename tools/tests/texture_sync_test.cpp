@@ -335,6 +335,18 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     });
     int sync_handle;
     uint32_t unrelated = 0, copied_pixel = 0;
+    Texture idle_tex{};
+    idle_tex.serial = next_texture_serial();
+    idle_tex.desc.target = kTarget2D;
+    idle_tex.desc.format = 0x25;
+    idle_tex.desc.width = idle_tex.desc.height = 4;
+    idle_tex.desc.depth = idle_tex.desc.levels = 1;
+    idle_tex.layout = compute_layout(4, 4, 1, 1, 1, 4, 1, 1, true, 16, false);
+    std::array<uint8_t, 64> idle_bytes{};
+    idle_tex.storage = idle_bytes.data();
+    const CopyRegion idle_box{0, 0, 0, 1, 1, 1};
+    const uint32_t idle_pixel = 0xff112233u;
+    write_texels_to(idle_tex, nullptr, &idle_box, &idle_pixel, 0, 0);
     CommandList independent, raw_read;
     independent.commands = {cmd::ReportValue{135, reinterpret_cast<uintptr_t>(&unrelated)}};
     raw_read.commands = {cmd::CopyBuffer{heap + tile, reinterpret_cast<uintptr_t>(&copied_pixel), 4}};
@@ -342,7 +354,7 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     const auto ticket = g_submit_queue.submit({}, &sync_handle);
     g_submit_queue.drain();
     queued = queued && executor.deferred_submit_.load() && !wait_submit(ticket, 0) &&
-             executor.run({&independent}, {}) && unrelated == 135 && bytes[tile] == 255;
+             executor.run({&independent}, {}) && unrelated == 135 && bytes[tile] == 255 && !g_texel_writes.load();
     {
         std::lock_guard lock(gate_mutex);
         release = true;
@@ -455,6 +467,24 @@ static bool test_watched_handle_table(auto& e, nvn::Texture& source) {
     const auto hits = e.prof_bindless_memo_;
     if (both != e.bindless_set(stages) ||
         e.prof_bindless_memo_ - hits != (NVN_FLAG("no_bindless_memo") ? 0u : 1u)) return false;
+    {
+        Texture idle{};
+        idle.serial = next_texture_serial();
+        idle.desc.target = kTarget2D;
+        idle.desc.format = 0x25;
+        idle.desc.width = idle.desc.height = 4;
+        idle.desc.depth = idle.desc.levels = 1;
+        idle.layout = compute_layout(4, 4, 1, 1, 1, 4, 1, 1, true, 16, false);
+        std::array<uint8_t, 64> idle_bytes{};
+        idle.storage = idle_bytes.data();
+        const CopyRegion idle_box{0, 0, 0, 1, 1, 1};
+        const uint32_t idle_pixel = 0xff445566u;
+        write_texels_to(idle, nullptr, &idle_box, &idle_pixel, 0, 0);
+        if (both != e.bindless_set(stages) || g_texel_writes.load() != 0) return false;
+        const auto after_drain = e.prof_bindless_memo_;
+        if (both != e.bindless_set(stages) ||
+            e.prof_bindless_memo_ - after_drain != (NVN_FLAG("no_bindless_memo") ? 0u : 1u)) return false;
+    }
     sampler_slots.erase(sampler_ref);
     if (checked_set() != with_image) return false;
     pool.register_sampler(1, &sample);

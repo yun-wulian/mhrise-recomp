@@ -1151,6 +1151,7 @@ private:
     void clear_texture(const cmd::ClearTexture& c);
     void copy_texture(const cmd::CopyTexture& c);
     bool apply_texel_writes(Texture& t);
+    void drain_texel_writes();
     bool patch_image(Texture& t, const std::vector<Texture::TexelWrite>& writes);
     bool copy_texel_box(Texture& t, const Texture::TexelWrite& w);
     bool apply_mapping_changes(Texture& t);
@@ -3853,6 +3854,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
         for (const Program* program : list->first_binds) prewarm_graphics(*program);
     begin();
     for (const auto& [start, end] : flushed) flush_mapped(start, end - start);
+    drain_texel_writes();
     apply_astc_results();
     if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
     const auto commands_start_cpu = hunt_.probe ? HuntCpu::now() : 0;
@@ -6351,14 +6353,8 @@ void Executor::copy_texture(const cmd::CopyTexture& c) {
 // entera otra vez (uploaded = false: quien llama la sube enseguida). Si sí (render target, copia, borrado, imagen), se
 // suben solo esas cajas, para no pisar lo demás con la memoria del juego, que no tiene lo de la GPU.
 bool Executor::apply_texel_writes(Texture& t) {
-    if (!g_texel_writes.load(std::memory_order_acquire)) return true;
     std::vector<Texture::TexelWrite> writes;
-    {
-        std::lock_guard lock(texel_writes_mutex());
-        if (t.texel_writes.empty()) return true;
-        writes.swap(t.texel_writes);
-        g_texel_writes -= static_cast<uint32_t>(writes.size());
-    }
+    if (!pop_texel_writes(t, writes)) return true;
     ++texture_events_;
     // Sus cajas ya dicen qué cambia: sin vigilancia (cada WriteTexels saltaría en cada página; un frame de vídeo, en todas).
     if (hunt_.probe) {
@@ -6372,10 +6368,26 @@ bool Executor::apply_texel_writes(Texture& t) {
         return true;
     }
     if (patch_image(t, writes)) return true;
-    std::lock_guard lock(texel_writes_mutex());
-    t.texel_writes.insert(t.texel_writes.begin(), writes.begin(), writes.end());
-    g_texel_writes += static_cast<uint32_t>(writes.size());
+    restore_texel_writes(t, writes);
     return false;
+}
+
+void Executor::drain_texel_writes() {
+    if (!g_texel_writes.load(std::memory_order_acquire)) return;
+    for (const auto& ref : take_texel_write_textures()) {
+        Texture* t = ref.get();
+        if (!t || !__atomic_load_n(&t->pending_texel_writes, __ATOMIC_ACQUIRE)) continue;
+        if (in_render_pass_ && t->image && t->storage && t->gpu_levels) {
+            requeue_texel_write_texture(*t);
+            continue;
+        }
+        if (t->image && t->storage && t->gpu_levels &&
+            __atomic_load_n(&t->mapping_changed, __ATOMIC_ACQUIRE) && !apply_mapping_changes(*t)) {
+            requeue_texel_write_texture(*t);
+            continue;
+        }
+        if (!apply_texel_writes(*t)) requeue_texel_write_texture(*t);
+    }
 }
 
 bool Executor::patch_image(Texture& t, const std::vector<Texture::TexelWrite>& writes) {
@@ -7105,6 +7117,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         ++handle_pool_epoch_;
     }
     // The memo (bindless_memo_): its key, from what the resolution below reads
+    if (g_texel_writes.load(std::memory_order_acquire)) drain_texel_writes();
     const auto pending_writes = g_texel_writes.load(std::memory_order_acquire);
     const bool clears = !pending_clears_.empty();
     const bool memo_ok = !trace && !loading_armed_ && !clears && !pending_writes && !NVN_FLAG("no_bindless_memo");
@@ -13244,7 +13257,8 @@ bool Executor::stage_fence_copy() {
     for (int i = 0; i < st_.rt.count; ++i)
         if (st_.rt.colors[i] == &t) return false;
     hint.written = false;
-    if (!t.image || __atomic_load_n(&t.mapping_changed, __ATOMIC_ACQUIRE) || g_texel_writes.load()) return false;
+    if (!t.image || __atomic_load_n(&t.mapping_changed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&t.pending_texel_writes, __ATOMIC_ACQUIRE)) return false;
     const auto pool = virtual_writes_.find(t.desc.pool);
     if (pool == virtual_writes_.end()) return false;
     const auto dirty = pool->second.find(&t);
@@ -13464,7 +13478,8 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
                     (backing && !backing->has_cpu_backing(t->desc.offset, t->layout.total_size())))) continue;
             }
             published.emplace_back(pool->first, t);
-            if (!standalone_fence || !pending_clears_.empty() || g_texel_writes.load() ||
+            if (!standalone_fence || !pending_clears_.empty() ||
+                __atomic_load_n(&t->pending_texel_writes, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&t->mapping_changed, __ATOMIC_ACQUIRE)) {
                 if (!prepare_texel_readback(*t)) { finish(); return false; }
             }
@@ -13505,17 +13520,13 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
     if (!copies.empty() && deferred_submit_.load(std::memory_order_acquire) &&
         !wait_submit_fence(deferred_submit_.load(), UINT64_MAX)) return false;
     if (predictable && !publish_fence_copy(copies.front(), used)) return false;
-    const bool defer_batch = standalone_fence && visibility == Visibility::QueueFence && all_levels_owned && copies.size() > 1 &&
-                             can_defer_batch(copies);
+    const auto next_hint = predictable ? decltype(fence_hint_){copies.front().texture, copies.front().region.level,
+                                                               copies.front().region.layer, frame_}
+                                       : decltype(fence_hint_){};
+    const bool defer_batch = !used && standalone_fence && visibility == Visibility::QueueFence && all_levels_owned &&
+                             !copies.empty() && can_defer_batch(copies);
     if (!used && !readback_texels(copies, defer_batch)) return false;
-    if (standalone_fence) {
-        if (predictable) {
-            const auto& copy = copies.front();
-            fence_hint_ = {copy.texture, copy.region.level, copy.region.layer, frame_};
-        } else {
-            fence_hint_ = {};
-        }
-    }
+    if (standalone_fence) fence_hint_ = next_hint;
     if (defer_batch && !deferred_copies_.empty()) return true;
     finish(); // preparation can release the last image-owned mip
     for (const auto& [pool_key, texture] : published) {

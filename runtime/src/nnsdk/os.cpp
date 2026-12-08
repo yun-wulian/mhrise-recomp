@@ -653,7 +653,9 @@ void release_inherited_masks(const CpuMasks& m) {
     closedir(dir);
 }
 
-bool critical_name(const char* name) { return strcmp(name, "MainDraw") == 0; }
+bool critical_name(const char* name) {
+    return strcmp(name, "MainDraw") == 0 || strcmp(name, "GameThread") == 0;
+}
 
 void set_pthread_name(pthread_t thread, const char* name) {
     char buf[16];  // Linux admite 15 caracteres: con más, el nombre no se pone (ManaSwitchDecoderWatchThread)

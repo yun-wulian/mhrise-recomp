@@ -187,6 +187,8 @@ struct Texture {
         BlockBox box;
     };
     std::vector<TexelWrite> texel_writes;
+    uint32_t pending_texel_writes = 0;  // atomic length of texel_writes
+    bool texel_writes_queued = false;   // registered in pending texel-write queue (under texel_writes_mutex)
     using MappingRange = std::pair<size_t, size_t>;  // texture-relative [begin, end)
     std::vector<MappingRange> remapped_ranges;       // under the registry lock
     void note_mapping_change(size_t first, size_t last);
@@ -199,6 +201,10 @@ struct Texture {
 
 std::mutex& texel_writes_mutex();
 extern std::atomic<uint32_t> g_texel_writes;
+bool pop_texel_writes(Texture& t, std::vector<Texture::TexelWrite>& out);
+void restore_texel_writes(Texture& t, const std::vector<Texture::TexelWrite>& writes);
+std::vector<ResourceRef<Texture>> take_texel_write_textures();
+void requeue_texel_write_texture(Texture& t);
 // Bumped whenever a texture's guest mapping changes (MapVirtual, any thread): the executor's bindless memo checks it
 extern std::atomic<uint64_t> g_mapping_serial;
 
