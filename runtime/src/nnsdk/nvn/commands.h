@@ -94,15 +94,15 @@ struct BindProgram {
     Program* program;
     int stages;
 };
-// Capacidades dentro del comando: cada struct de estos queda en ≤ 128 bytes (lo que ocupa CopyTexture), para
-// que no sean ellos los que fijen el tamaño de Command si SetRenderTargets deja algún día de hacerlo.
+// Capacidades dentro del comando: ajustadas para que todo Command quepa en una sola línea de caché de 64 bytes
+// (los 4 comandos grandes y poco frecuentes van por puntero a CommandList::inline_data).
 struct BindVertexBuffers {
     int first;
-    SmallVector<BufferRange, 6> ranges;
+    SmallVector<BufferRange, 2> ranges;
 };
 struct BindUniformBuffers {
     int stage, first;
-    SmallVector<BufferRange, 6> ranges;
+    SmallVector<BufferRange, 2> ranges;
 };
 struct BindStorageBuffer {
     int stage, index;
@@ -118,10 +118,10 @@ struct BindSampler {
     uint64_t handle;
 };
 struct BindVertexAttribs {
-    SmallVector<VertexAttribState, 16> attribs;
+    SmallVector<VertexAttribState, 12> attribs;
 };
 struct BindVertexStreams {
-    SmallVector<VertexStreamState, 8> streams;
+    SmallVector<VertexStreamState, 6> streams;
 };
 struct SetPools {
     ResourceRef<DescriptorPool> textures;
@@ -136,16 +136,24 @@ struct PolygonOffset {
     float factor, units, clamp;
 };
 struct Draw {
-    int primitive;
-    int index_type;  // -1: sin índices
-    int count, first;
-    uint64_t index_address;
-    int base_vertex, base_instance, instances;
+    uint64_t index_address = 0;
     uint64_t indirect = 0;  // si no es 0, los parámetros están en esta dirección (se leen al ejecutar)
     // Multi-draw (si no es 0): el número de draws está en esta dirección (hasta max_draws), con los parámetros de
     // cada uno a stride bytes del anterior desde indirect.
     uint64_t draw_count = 0;
-    int max_draws = 0, stride = 0;
+    int count = 0, first = 0;
+    int base_vertex = 0, base_instance = 0;
+    int instances = 0, max_draws = 0;
+    int stride = 0;
+    int16_t primitive = 0;
+    int16_t index_type = -1;  // -1: sin índices
+
+    constexpr Draw() = default;
+    constexpr Draw(int prim, int idx_type, int cnt, int fst, uint64_t idx_addr,
+                   int base_vtx, int base_inst, int inst, uint64_t ind = 0)
+        : index_address(idx_addr), indirect(ind), count(cnt), first(fst),
+          base_vertex(base_vtx), base_instance(base_inst), instances(inst),
+          primitive(static_cast<int16_t>(prim)), index_type(static_cast<int16_t>(idx_type)) {}
 };
 struct Dispatch {
     int x, y, z;
@@ -223,25 +231,41 @@ struct PatchSize {
     uint32_t size;  // control points per patch
 };
 
+template <typename T>
+struct Indirect {
+    static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>);
+    const T* ptr = nullptr;
+    const T& operator*() const { return *ptr; }
+    const T* operator->() const { return ptr; }
+};
+
+template <typename T>
+inline constexpr bool kIsIndirectCommand =
+    std::is_same_v<T, SetRenderTargets> || std::is_same_v<T, CopyTexture> ||
+    std::is_same_v<T, CopyBufferToTexture> || std::is_same_v<T, ClearTexture>;
+
+template <typename T>
+inline const T& unwrap(const Indirect<T>& box) { return *box.ptr; }
+template <typename T>
+inline const T& unwrap(const T& v) { return v; }
+
 }  // namespace cmd
 
-using Command = std::variant<cmd::SetRenderTargets, cmd::ClearColor, cmd::ClearDepthStencil, cmd::Viewport,
+using Command = std::variant<cmd::Indirect<cmd::SetRenderTargets>, cmd::ClearColor, cmd::ClearDepthStencil, cmd::Viewport,
                              cmd::Scissor, cmd::DepthRange, cmd::BindProgram, cmd::BindVertexBuffers,
                              cmd::BindUniformBuffers, cmd::BindStorageBuffer, cmd::BindTexture, cmd::BindSampler,
                              BlendState, ColorState, ChannelMaskState, DepthStencilState, PolygonState,
                              MultisampleState, cmd::BindVertexAttribs, cmd::BindVertexStreams, cmd::SetPools,
-                             cmd::Stencil, cmd::Draw, cmd::Dispatch, cmd::CopyBuffer, cmd::CopyTexture,
-                             cmd::CopyBufferToTexture, cmd::Barrier, cmd::ReportCounter, cmd::BlendColor,
-                             cmd::RenderEnable, cmd::ReportValue, cmd::ClearBuffer, cmd::BindImage, cmd::ClearTexture,
-                             cmd::UpdateBuffer, cmd::PrimitiveRestart, cmd::FenceSync, cmd::PolygonOffset, cmd::PatchSize>;
+                             cmd::Stencil, cmd::Draw, cmd::Dispatch, cmd::CopyBuffer, cmd::Indirect<cmd::CopyTexture>,
+                             cmd::Indirect<cmd::CopyBufferToTexture>, cmd::Barrier, cmd::ReportCounter, cmd::BlendColor,
+                             cmd::RenderEnable, cmd::ReportValue, cmd::ClearBuffer, cmd::BindImage,
+                             cmd::Indirect<cmd::ClearTexture>, cmd::UpdateBuffer, cmd::PrimitiveRestart, cmd::FenceSync,
+                             cmd::PolygonOffset, cmd::PatchSize>;
 
 // Las listas se reciclan (cmdbuf.cpp) y vaciarlas no recorre sus ~35k comandos: que siga siendo así.
+// Cada comando cabe exactamente en una línea de caché de 64 bytes (antes 344 bytes = 5.4 líneas).
 static_assert(std::is_trivially_destructible_v<Command> && std::is_trivially_copyable_v<Command>);
-// Las listas cortas no hacen crecer Command (lo fija SetRenderTargets).
-static_assert(sizeof(cmd::BindVertexBuffers) <= sizeof(cmd::SetRenderTargets) &&
-              sizeof(cmd::BindUniformBuffers) <= sizeof(cmd::SetRenderTargets) &&
-              sizeof(cmd::BindVertexAttribs) <= sizeof(cmd::SetRenderTargets) &&
-              sizeof(cmd::BindVertexStreams) <= sizeof(cmd::SetRenderTargets));
+static_assert(sizeof(Command) == 64);
 
 struct CommandList {
     std::vector<Command> commands;

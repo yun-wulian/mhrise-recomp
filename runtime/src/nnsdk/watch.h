@@ -23,6 +23,8 @@ void virtual_mapped(uintptr_t address, size_t size, uintptr_t heap_address);
 
 // Antes de que el kernel escriba en [p, p + size): las páginas vigiladas se abren (y cuentan como escritas).
 void before_kernel_write(void* p, size_t size);
+// Antes de que el propio executor escriba con la CPU en [address, address + size): abre tramos cerrados sin provocar SIGSEGV.
+void before_cpu_write(uintptr_t address, size_t size);
 
 // ¿Se puede vigilar todo [address, address + size)? (heap o pools virtuales conocidos, y la vigilancia encendida)
 bool watchable(uintptr_t address, size_t size);
@@ -31,8 +33,10 @@ bool watchable(uintptr_t address, size_t size);
 bool alias_ranges(uintptr_t address, size_t size, std::vector<std::pair<uintptr_t, size_t>>& ranges);
 // Las páginas de 4 KB de [address, address + size) que cambiaron desde la última llamada con estas claves (keys: una
 // por página, del que llama; vacío la primera vez): quedan cerradas y se devuelven en tramos (offset, bytes) desde
-// address, para copiarlas justo después.
-void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs);
+// address, para copiarlas justo después. Con allow_hot_open, las páginas que cambian repetidamente se mantienen
+// abiertas (PROT_READ|PROT_WRITE) y se revisan por huella de 4 KB hasta enfriarse, evitando tormentas de SIGSEGV/mprotect.
+void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs,
+             bool allow_hot_open = false);
 
 // Perfil: escrituras vigiladas que saltaron, tramos cerrados (llamadas a mprotect) y el tiempo en ellas.
 uint64_t faults();

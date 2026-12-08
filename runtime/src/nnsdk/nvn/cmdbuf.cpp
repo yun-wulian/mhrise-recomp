@@ -176,7 +176,13 @@ void add(CommandList& list, T&& c) {
     }
     if (list.commands.size() == list.commands.capacity()) [[unlikely]]
         grow(list);
-    list.commands.emplace_back(std::in_place_type<CmdT>, std::forward<T>(c));
+    if constexpr (cmd::kIsIndirectCommand<CmdT>) {
+        auto* slot = static_cast<CmdT*>(list.inline_data(sizeof(CmdT)));
+        std::memcpy(slot, &c, sizeof(CmdT));
+        list.commands.emplace_back(std::in_place_type<cmd::Indirect<CmdT>>, cmd::Indirect<CmdT>{slot});
+    } else {
+        list.commands.emplace_back(std::in_place_type<CmdT>, std::forward<T>(c));
+    }
 }
 template <typename T>
 void record(void* cmd, T&& c) {
@@ -191,13 +197,7 @@ using StreamList = decltype(cmd::BindVertexStreams::streams);
 template <typename V, typename T>
 V items(CommandList& list, const T* p, int count) {
     const size_t n = count > 0 && p ? static_cast<size_t>(count) : 0;
-    static int logged = 0;  // DEPURACIÓN: si salen a menudo, la capacidad de dentro se queda corta
-    if (n > V::inline_capacity() && logged < 5) {
-        logged++;
-        NVN_LOG("lista de %zu elementos de %zu bytes fuera del comando (caben %zu)\n", n, sizeof(T),
-                V::inline_capacity());
-    }
-    return V(p, n, [&](size_t bytes) { return list.spill(bytes); });
+    return V(p, n, [&](size_t bytes) { return list.inline_data(bytes); });
 }
 
 TextureViewDesc view_of(const void* view) {

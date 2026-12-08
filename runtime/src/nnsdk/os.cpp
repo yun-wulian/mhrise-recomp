@@ -8,6 +8,8 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -62,11 +64,49 @@ int64_t deadline_of(TimeSpan t) {
     return t.ns >= kForever - now ? kForever : now + std::max<int64_t>(t.ns, 0);
 }
 
-// Objeto del juego (por dirección) -> objeto nuestro. 64 trozos para no serializar todo.
+// Objeto del juego (por dirección) -> objeto nuestro. 64 trozos + caché TLS por hilo invalidada solo al borrar/recrear.
 template <typename T>
 class Registry {
 public:
     T& get(const void* key) {
+        if (key) {
+            static constexpr size_t kCacheSlots = 256;
+            struct CacheEntry {
+                const void* key;
+                T* ptr;
+            };
+            struct TlsCache {
+                const Registry<T>* owner = nullptr;
+                uint64_t gen = 0;
+                CacheEntry entries[kCacheSlots] = {};
+            };
+            static thread_local TlsCache tls;
+            const uint64_t gen = erase_gen_.load(std::memory_order_acquire);
+            if (tls.owner != this || tls.gen != gen) {
+                std::memset(tls.entries, 0, sizeof tls.entries);
+                tls.owner = this;
+                tls.gen = gen;
+            }
+            const uintptr_t h = reinterpret_cast<uintptr_t>(key);
+            CacheEntry& ce = tls.entries[((h >> 3) ^ (h >> 11)) & (kCacheSlots - 1)];
+            if (ce.key == key) return *ce.ptr;
+
+            Shard& s = shard(key);
+            T* ptr = nullptr;
+            uint64_t gen_locked = 0;
+            {
+                std::lock_guard lock(s.m);
+                auto& slot = s.map[key];
+                if (!slot) slot = std::make_unique<T>();
+                ptr = slot.get();
+                gen_locked = erase_gen_.load(std::memory_order_relaxed);
+            }
+            if (gen_locked == tls.gen) {
+                ce.key = key;
+                ce.ptr = ptr;
+            }
+            return *ptr;
+        }
         Shard& s = shard(key);
         std::lock_guard lock(s.m);
         auto& slot = s.map[key];
@@ -78,13 +118,15 @@ public:
         Shard& s = shard(key);
         std::lock_guard lock(s.m);
         auto& slot = s.map[key];
+        const bool replaced = slot != nullptr;
         slot = std::make_unique<T>(std::forward<Args>(args)...);
+        if (replaced) erase_gen_.fetch_add(1, std::memory_order_release);
         return *slot;
     }
     void erase(const void* key) {
         Shard& s = shard(key);
         std::lock_guard lock(s.m);
-        s.map.erase(key);
+        if (s.map.erase(key)) erase_gen_.fetch_add(1, std::memory_order_release);
     }
     template <typename Fn>
     void for_each(Fn fn) {
@@ -101,6 +143,7 @@ private:
     };
     Shard& shard(const void* key) { return shards_[(reinterpret_cast<uintptr_t>(key) >> 4) % 64]; }
     Shard shards_[64];
+    std::atomic<uint64_t> erase_gen_{1};
 };
 
 struct HostMutex {
@@ -290,26 +333,29 @@ struct HostSemaphore {
 
 // Lector-escritor con preferencia al escritor, como el del SDK: el dueño de la escritura puede volver a
 // entrar y además leer; los lectores nuevos esperan si hay un escritor esperando.
+// Camino rápido sin mutex: mientras no haya escritor activo ni esperando (bit kSlowMode == 0), AcquireReadLock y
+// ReleaseReadLock operan con una sola instrucción atómica sobre fast_state.
 struct HostRwLock {
+    static constexpr uint64_t kSlowMode = 1ull << 30;
+    static constexpr uint64_t kFastMask = kSlowMode - 1;
+
+    std::atomic<uint64_t> fast_state{0};
     HostMutex lock{false};
     HostCond readers_cv, writers_cv;
-    int readers = 0;          // lecturas en curso (también las del dueño de la escritura)
+    int slow_readers = 0;     // lecturas recursivas del propio dueño de la escritura
     int writes = 0;           // anidamiento de la escritura del dueño
     pid_t owner = 0;          // tid del que tiene la escritura
     int waiting_writers = 0;
 
-    bool can_read(pid_t me) const { return owner == me || (writes == 0 && owner == 0 && waiting_writers == 0); }
-    bool can_write(pid_t me) const { return owner == me || (owner == 0 && readers == 0); }
-    void take_write(pid_t me) {
-        owner = me;
-        writes++;
-    }
-    // Con lock: nadie escribe ni lee; primero un escritor, si no todos los lectores.
-    void wake_next() {
-        if (waiting_writers > 0)
+    // Con lock: cuando el último escritor/lector recursivo termina, despierta al siguiente escritor o abre el camino rápido.
+    void finish_owner_locked() {
+        owner = 0;
+        if (waiting_writers > 0) {
             pthread_cond_signal(&writers_cv.c);
-        else
+        } else {
+            fast_state.fetch_and(~kSlowMode, std::memory_order_release);
             pthread_cond_broadcast(&readers_cv.c);
+        }
     }
 };
 
@@ -908,28 +954,57 @@ void FinalizeReaderWriterLock(ReaderWriterLockType* l) { g_rwlocks.erase(l); }
 
 void AcquireReadLock(ReaderWriterLockType* l) {
     HostRwLock& rw = g_rwlocks.get(l);
+    uint64_t s = rw.fast_state.load(std::memory_order_relaxed);
+    while (!(s & HostRwLock::kSlowMode)) {
+        if (rw.fast_state.compare_exchange_weak(s, s + 1, std::memory_order_acquire, std::memory_order_relaxed))
+            return;
+    }
     const pid_t me = gettid();
     pthread_mutex_lock(&rw.lock.m);
-    while (!rw.can_read(me)) rw.readers_cv.wait(&rw.lock.m);
-    rw.readers++;
+    if (rw.owner == me) {
+        rw.slow_readers++;
+        pthread_mutex_unlock(&rw.lock.m);
+        return;
+    }
+    while (rw.owner != 0 || rw.waiting_writers > 0) rw.readers_cv.wait(&rw.lock.m);
+    rw.fast_state.fetch_add(1, std::memory_order_acquire);
     pthread_mutex_unlock(&rw.lock.m);
 }
 bool TryAcquireReadLock(ReaderWriterLockType* l) {
     HostRwLock& rw = g_rwlocks.get(l);
+    uint64_t s = rw.fast_state.load(std::memory_order_relaxed);
+    while (!(s & HostRwLock::kSlowMode)) {
+        if (rw.fast_state.compare_exchange_weak(s, s + 1, std::memory_order_acquire, std::memory_order_relaxed))
+            return true;
+    }
+    const pid_t me = gettid();
     pthread_mutex_lock(&rw.lock.m);
-    const bool got = rw.can_read(gettid());
-    if (got) rw.readers++;
+    bool got = false;
+    if (rw.owner == me) {
+        rw.slow_readers++;
+        got = true;
+    } else if (rw.owner == 0 && rw.waiting_writers == 0) {
+        rw.fast_state.fetch_add(1, std::memory_order_acquire);
+        got = true;
+    }
     pthread_mutex_unlock(&rw.lock.m);
     return got;
 }
 void ReleaseReadLock(ReaderWriterLockType* l) {
     HostRwLock& rw = g_rwlocks.get(l);
+    if ((rw.fast_state.load(std::memory_order_relaxed) & HostRwLock::kFastMask) != 0) {
+        const uint64_t prev = rw.fast_state.fetch_sub(1, std::memory_order_release);
+        if (prev == (HostRwLock::kSlowMode | 1)) {
+            pthread_mutex_lock(&rw.lock.m);
+            pthread_cond_signal(&rw.writers_cv.c);
+            pthread_mutex_unlock(&rw.lock.m);
+        }
+        return;
+    }
     pthread_mutex_lock(&rw.lock.m);
-    if (rw.readers > 0) rw.readers--;
-    if (rw.readers == 0) {
-        // El dueño que ya soltó la escritura pero seguía leyendo la suelta del todo.
-        if (rw.owner && rw.writes == 0) rw.owner = 0;
-        if (!rw.owner) rw.wake_next();
+    if (rw.slow_readers > 0) rw.slow_readers--;
+    if (rw.slow_readers == 0 && rw.writes == 0 && rw.owner != 0) {
+        rw.finish_owner_locked();
     }
     pthread_mutex_unlock(&rw.lock.m);
 }
@@ -938,20 +1013,41 @@ void AcquireWriteLock(ReaderWriterLockType* l) {
     HostRwLock& rw = g_rwlocks.get(l);
     const pid_t me = gettid();
     pthread_mutex_lock(&rw.lock.m);
-    if (!rw.can_write(me)) {
-        rw.waiting_writers++;
-        while (!rw.can_write(me)) rw.writers_cv.wait(&rw.lock.m);
-        rw.waiting_writers--;
+    if (rw.owner == me) {
+        rw.writes++;
+        pthread_mutex_unlock(&rw.lock.m);
+        return;
     }
-    rw.take_write(me);
+    rw.waiting_writers++;
+    rw.fast_state.fetch_or(HostRwLock::kSlowMode, std::memory_order_acq_rel);
+    while (rw.owner != 0 || rw.slow_readers != 0 ||
+           (rw.fast_state.load(std::memory_order_acquire) & HostRwLock::kFastMask) != 0) {
+        rw.writers_cv.wait(&rw.lock.m);
+    }
+    rw.waiting_writers--;
+    rw.owner = me;
+    rw.writes = 1;
     pthread_mutex_unlock(&rw.lock.m);
 }
 bool TryAcquireWriteLock(ReaderWriterLockType* l) {
     HostRwLock& rw = g_rwlocks.get(l);
     const pid_t me = gettid();
     pthread_mutex_lock(&rw.lock.m);
-    const bool got = rw.can_write(me);
-    if (got) rw.take_write(me);
+    if (rw.owner == me) {
+        rw.writes++;
+        pthread_mutex_unlock(&rw.lock.m);
+        return true;
+    }
+    bool got = false;
+    if (rw.owner == 0 && rw.slow_readers == 0) {
+        uint64_t expected = rw.fast_state.load(std::memory_order_relaxed) & HostRwLock::kSlowMode;
+        if (rw.fast_state.compare_exchange_strong(expected, HostRwLock::kSlowMode,
+                                                  std::memory_order_acquire, std::memory_order_relaxed)) {
+            rw.owner = me;
+            rw.writes = 1;
+            got = true;
+        }
+    }
     pthread_mutex_unlock(&rw.lock.m);
     return got;
 }
@@ -960,9 +1056,8 @@ void ReleaseWriteLock(ReaderWriterLockType* l) {
     pthread_mutex_lock(&rw.lock.m);
     if (rw.writes > 0) rw.writes--;
     // Si el dueño aún lee, sigue siéndolo hasta su último ReleaseReadLock.
-    if (rw.writes == 0 && rw.readers == 0) {
-        rw.owner = 0;
-        rw.wake_next();
+    if (rw.writes == 0 && rw.slow_readers == 0 && rw.owner != 0) {
+        rw.finish_owner_locked();
     }
     pthread_mutex_unlock(&rw.lock.m);
 }
@@ -1373,16 +1468,26 @@ void SetTlsValue(TlsSlot slot, uintptr_t value) {
 
 // --- Tiempo: el contador virtual de ARM, igual que en la Switch (19.2 MHz en ambas) ---
 
-Tick GetSystemTick() {
+namespace {
+inline uint64_t read_cntvct_ordered() {
+    static const bool has_ecv = (getauxval(AT_HWCAP2) & HWCAP2_ECV) != 0;
     uint64_t v;
-    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
-    return Tick{static_cast<int64_t>(v)};
+    if (has_ecv) {
+        // ARMv8.6+ (FEAT_ECV): CNTVCTSS_EL0 es auto-sincronizado en hardware, sin vaciar la tubería con ISB ni DSB.
+        asm volatile("mrs %0, S3_3_C14_C0_6" : "=r"(v));
+    } else {
+        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    }
+    return v;
+}
+}  // namespace
+
+Tick GetSystemTick() {
+    return Tick{static_cast<int64_t>(read_cntvct_ordered())};
 }
 // El SDK lee CNTPCT_EL0 entre barreras; en Android EL0 solo puede leer el virtual (mismo ritmo).
 Tick GetSystemTickOrdered() {
-    uint64_t v;
-    asm volatile("dsb ish; isb; mrs %0, cntvct_el0; isb" : "=r"(v)::"memory");
-    return Tick{static_cast<int64_t>(v)};
+    return Tick{static_cast<int64_t>(read_cntvct_ordered())};
 }
 int64_t GetSystemTickFrequency() {
     uint64_t f;

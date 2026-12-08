@@ -179,7 +179,7 @@ struct VariantIndex;
 template <typename T, typename... Ts>
 struct VariantIndex<T, std::variant<Ts...>> {
     static constexpr size_t value = [] {
-        constexpr bool same[] = {std::is_same_v<T, Ts>...};
+        constexpr bool same[] = {(std::is_same_v<T, Ts> || std::is_same_v<cmd::Indirect<T>, Ts>)...};
         size_t i = 0;
         while (i < sizeof...(Ts) && !same[i]) i++;
         return i;
@@ -2269,7 +2269,8 @@ private:
     const Mirror* mirror(uint64_t address, uint64_t size, VkDeviceSize* offset, bool may_upload = true,
                          bool recheck = false);
     // Los espejos del último frame, revisados al empezar cada envío (ver preload_mirrors); <datos>/no_mirrors_at_start: no.
-    void preload_mirrors();
+    void preload_mirrors(const std::vector<const CommandList*>* upcoming = nullptr);
+    bool mirrors_dirty_by_cmd_ = false;
     // La CPU escribe [address, address + size) al reproducir (ClearBuffer, UpdateBuffer, CopyBuffer): un espejo que
     // preload_mirrors revisó y que nadie ha leído aún en este envío se vuelve a revisar al leerse, como si no se hubiera
     // adelantado (el primer draw que lo lee ve lo que había entonces, igual que antes).
@@ -2278,7 +2279,11 @@ private:
         auto it = mirrors_.upper_bound(address);
         if (it != mirrors_.begin()) --it;
         for (; it != mirrors_.end() && it->first < address + size; ++it)
-            if (it->second.unread && it->first + it->second.size > address) it->second.checked = 0, it->second.unread = false;
+            if (it->second.unread && it->first + it->second.size > address) {
+                it->second.checked = 0;
+                it->second.unread = false;
+                mirrors_dirty_by_cmd_ = true;
+            }
     }
     bool mirror_batch_ = false, mirror_batch_barrier_ = false;  // dentro de preload_mirrors: una barrera para todos
     uint64_t prof_mirror_preloads_ = 0;  // perfil: espejos con páginas subidas al empezar el envío
@@ -3888,7 +3893,8 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     for (const auto& [start, end] : flushed) flush_mapped(start, end - start);
     drain_texel_writes();
     apply_astc_results();
-    if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
+    mirrors_dirty_by_cmd_ = false;
+    if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors(&lists);
     const auto commands_start_cpu = hunt_.probe ? HuntCpu::now() : 0;
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
@@ -4036,7 +4042,8 @@ void Executor::read_flags() {
 // --- Estado ---
 
 bool Executor::prepare_command_access(const Command& c) {
-    const bool hit = std::visit([&](const auto& v) {
+    const bool hit = std::visit([&](const auto& raw_v) {
+        const auto& v = cmd::unwrap(raw_v);
         using T = std::decay_t<decltype(v)>;
         if constexpr (std::is_same_v<T, cmd::BindUniformBuffers> || std::is_same_v<T, cmd::BindVertexBuffers>) {
             for (const auto& r : v.ranges) if (touches_deferred(r.address, r.size)) return true;
@@ -4070,7 +4077,8 @@ void Executor::apply(const Command& c) {
     cur_command_ = &c;
     if (frame_ == trace_frame_) trace_counts_[c.index()]++;
     std::visit(
-        [&](const auto& v) {
+        [&](const auto& raw_v) {
+            const auto& v = cmd::unwrap(raw_v);
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, cmd::SetRenderTargets>) {
                 if (v.count == 2) observe_hdr_targets(v);
@@ -4246,6 +4254,7 @@ void Executor::apply(const Command& c) {
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.address, v.size) : std::vector<uint64_t>{};
                 before_uma_cpu_write(v.address, v.size);
+                nnsdk::watch::before_cpu_write(v.address, v.size);
                 for (uint64_t k = 0; k < v.size / 4; k++) p[k] = v.value;
                 cpu_wrote_mirrors(v.address, v.size);
                 if (keep != overlays_.end()) {
@@ -4268,6 +4277,7 @@ void Executor::apply(const Command& c) {
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.address, v.size) : std::vector<uint64_t>{};
                 before_uma_cpu_write(v.address, v.size);
+                nnsdk::watch::before_cpu_write(v.address, v.size);
                 memcpy(reinterpret_cast<void*>(v.address), v.data, v.size);
                 cpu_wrote_mirrors(v.address, v.size);
                 if (keep != overlays_.end()) {
@@ -4301,6 +4311,7 @@ void Executor::apply(const Command& c) {
                             *reinterpret_cast<const uint32_t*>(v.address));
                 if (v.address) {
                     before_uma_cpu_write(v.address, 4);
+                    nnsdk::watch::before_cpu_write(v.address, 4);
                     *reinterpret_cast<volatile uint32_t*>(v.address) = v.value;
                 }
             } else if constexpr (std::is_same_v<T, cmd::CopyBuffer>) {
@@ -4336,6 +4347,7 @@ void Executor::apply(const Command& c) {
                     keep == overlays_.end() ? overlays_before_cpu_write(v.dst, v.size) : std::vector<uint64_t>{};
                 const void* bytes = source == BufferCopySource::Snapshot ? snapshot.data() : reinterpret_cast<const void*>(v.src);
                 before_uma_cpu_write(v.dst, v.size);
+                nnsdk::watch::before_cpu_write(v.dst, v.size);
                 memmove(reinterpret_cast<void*>(v.dst), bytes, v.size);
                 cpu_wrote_mirrors(v.dst, v.size);
                 if (keep != overlays_.end()) {
@@ -5179,9 +5191,10 @@ void Executor::upload(Texture& t) {
             static thread_local std::vector<uint8_t> bc_scratch;
             const bool bc_gpu = linear_size <= kStagingChunk && t.bcn && !t.astc && bc_on_gpu(t);
             const bool count_zeros = native_astc;
-            // Unswizzled by the GPU: only what's copied to the image as it is
+            // Unswizzled by the GPU: niveles medianos/grandes (>= 16 KB, >96% del volumen); las colas de mips pequeñas
+            // van más rápido en L1 de la CPU sin consumir miles de descriptor sets ni dispatches de 1 grupo.
             const bool gpu_rows = !L.linear && !t.bcn && !count_zeros && !upload_v1 && (lv.width_blocks * bpb) % 16 == 0 &&
-                                  lv.size <= kStagingChunk && linear_size >= 16 && unswizzle_on_gpu();
+                                  lv.size <= kStagingChunk && linear_size >= (16u << 10) && unswizzle_on_gpu();
             if (bc_gpu || gpu_rows) {
                 a = staging_->alloc(linear_size, std::max<VkDeviceSize>(vk()->props.limits.minStorageBufferOffsetAlignment, 16));
                 if (!a.data) return;
@@ -5228,7 +5241,8 @@ void Executor::upload(Texture& t) {
                         deswizzle_rows(lv, bpb, src, a.data, r0, r1, count_zeros ? &z : nullptr);
                         if (z) zero_total.fetch_add(z, std::memory_order_relaxed);
                     };
-                    row_pool().run(rows, std::max<size_t>(1, (64 << 10) / row_bytes), fn);
+                    const size_t grain = (std::max<size_t>(8, (64 << 10) / row_bytes) + 7) & ~size_t{7};
+                    row_pool().run(rows, grain, fn);
                     zeros += zero_total.load(std::memory_order_relaxed);
                 } else {
                     deswizzle_level(lv, bpb, src, a.data, count_zeros ? &zeros : nullptr);
@@ -5684,7 +5698,7 @@ const Executor::PassScan& Executor::scan_pass(const cmd::SetRenderTargets& pass)
         bool stop = false;
         switch (c.index()) {
             case kCommandIndex<cmd::SetRenderTargets>: {
-                const cmd::SetRenderTargets& v = *std::get_if<cmd::SetRenderTargets>(&c);
+                const cmd::SetRenderTargets& v = **std::get_if<cmd::Indirect<cmd::SetRenderTargets>>(&c);
                 if (same_targets(v, cur)) break;
                 if (merge_passes_ && targets_within(v, s.pass)) {  // sigue en el mismo pase (ver apply)
                     cur = v;
@@ -5823,7 +5837,7 @@ bool Executor::merge_targets(cmd::SetRenderTargets* u) {
         const size_t i = c.index();
         if (i == kCommandIndex<cmd::Dispatch> || i == kCommandIndex<cmd::CopyTexture> || i == kCommandIndex<cmd::ClearTexture>) break;
         if (i != kCommandIndex<cmd::SetRenderTargets>) continue;
-        const cmd::SetRenderTargets& v = *std::get_if<cmd::SetRenderTargets>(&c);
+        const cmd::SetRenderTargets& v = **std::get_if<cmd::Indirect<cmd::SetRenderTargets>>(&c);
         if (same_targets(v, cur)) continue;
         if (!targets_fit(v, *u)) break;
         bool ok = true, adds = false;
@@ -5848,6 +5862,7 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
     if (in_render_pass_ && !targets_changed_) return true;
     if (!split_why_) split_why_ = "targets nuevos";
     end_render_pass();
+    if (mirrors_dirty_by_cmd_ && !NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
     targets_changed_ = false;
     // merged_passes: con los adjuntos de los targets que vienen y caben con estos (merge_targets).
     cmd::SetRenderTargets merged;
@@ -10038,7 +10053,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
     std::optional<LoadTimer> check_timer;
     check_timer.emplace(*this, kLdMirrorCheck);
     if (m->watched) {
-        nnsdk::watch::collect(base, m->size, m->pages, &byte_runs);
+        nnsdk::watch::collect(base, m->size, m->pages, &byte_runs, true);
     } else {
         if (recheck && !m->hash_all_bytes) {
             m->hash_all_bytes = true;
@@ -10150,12 +10165,27 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
 // escribió antes de enviar ya está en su memoria; uno que este envío no lea se revisa de más (memcpy de lo cambiado).
 // Tras una misión (Adreno 825, 2026-11-19) el juego reescribía unos diez de 4 MB por frame y el pre-pase de profundidad
 // salía partido en cinco por sus subidas: 10 ms de GPU en vez de 2,5.
-void Executor::preload_mirrors() {
+void Executor::preload_mirrors(const std::vector<const CommandList*>* upcoming) {
+    mirrors_dirty_by_cmd_ = false;
     if (in_render_pass_ || mirrors_.empty()) return;  // al empezar el envío no hay pase abierto
+    auto touched_by_upcoming = [&](uint64_t base, uint64_t size) {
+        if (!upcoming) return false;
+        const uint64_t end = base + size;
+        for (const CommandList* list : *upcoming) {
+            if (!list) continue;
+            for (const BufferRange& w : list->buffer_writes)
+                if (w.size && w.address < end && base < w.address + w.size) return true;
+        }
+        return false;
+    };
     mirror_batch_ = true;
     mirror_batch_barrier_ = false;
     for (auto& [base, m] : mirrors_) {
         if (m.used_frame + 1 < frame_ || m.checked == submit_index_) continue;
+        if (touched_by_upcoming(base, m.size)) {
+            mirrors_dirty_by_cmd_ = true;
+            continue;
+        }
         const uint64_t used_frame = m.used_frame;
         VkDeviceSize offset = 0;
         mirror(base, m.size, &offset);

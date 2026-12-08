@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -29,9 +30,41 @@ template <typename T>
 class Objects {
 public:
     T* get(const void* key) {
-        std::lock_guard lock(m_);
-        auto it = map_.find(key);
-        return it == map_.end() ? nullptr : it->second.get();
+        if (!key) return nullptr;
+        static constexpr size_t kCacheSlots = 1024;
+        struct CacheEntry {
+            const void* key;
+            T* ptr;
+        };
+        struct TlsCache {
+            const Objects<T>* owner = nullptr;
+            uint64_t gen = 0;
+            CacheEntry entries[kCacheSlots] = {};
+        };
+        static thread_local TlsCache tls;
+        const uint64_t gen = erase_gen_.load(std::memory_order_acquire);
+        if (tls.owner != this || tls.gen != gen) {
+            std::memset(tls.entries, 0, sizeof tls.entries);
+            tls.owner = this;
+            tls.gen = gen;
+        }
+        const uintptr_t h = reinterpret_cast<uintptr_t>(key);
+        CacheEntry& ce = tls.entries[((h >> 4) ^ (h >> 14)) & (kCacheSlots - 1)];
+        if (ce.key == key) return ce.ptr;
+
+        T* found = nullptr;
+        uint64_t gen_locked = 0;
+        {
+            std::lock_guard lock(m_);
+            auto it = map_.find(key);
+            if (it != map_.end()) found = it->second.get();
+            gen_locked = erase_gen_.load(std::memory_order_relaxed);
+        }
+        if (found && gen_locked == tls.gen) {
+            ce.key = key;
+            ce.ptr = found;
+        }
+        return found;
     }
     template <typename Fn>
     bool visit(const void* key, Fn fn) {
@@ -44,13 +77,15 @@ public:
     T& create(const void* key) {
         std::lock_guard lock(m_);
         auto& slot = map_[key];
+        const bool replaced = slot != nullptr;
         slot = std::make_unique<T>();
+        if (replaced) erase_gen_.fetch_add(1, std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_release);
         return *slot;
     }
     void destroy(const void* key) {
         std::lock_guard lock(m_);
-        map_.erase(key);
+        if (map_.erase(key)) erase_gen_.fetch_add(1, std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_release);
     }
     // Lo quita del registro y devuelve la propiedad (para quien deba mantenerlo vivo).
@@ -60,6 +95,7 @@ public:
         if (it == map_.end()) return nullptr;
         std::unique_ptr<T> out = std::move(it->second);
         map_.erase(it);
+        erase_gen_.fetch_add(1, std::memory_order_release);
         generation_.fetch_add(1, std::memory_order_release);
         return out;
     }
@@ -88,6 +124,7 @@ private:
     std::mutex m_;
     std::unordered_map<const void*, std::unique_ptr<T>> map_;
     std::atomic<uint64_t> generation_{0};
+    std::atomic<uint64_t> erase_gen_{1};
 };
 
 // Modos globales del dispositivo (device.cpp). NVNwindowOriginMode: 0 LOWER_LEFT, 1 UPPER_LEFT.

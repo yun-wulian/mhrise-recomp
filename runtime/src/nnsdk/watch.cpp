@@ -31,12 +31,17 @@ namespace {
 
 constexpr uintptr_t kPage = 4096;
 constexpr uint8_t kWatched = 1, kOpen = 2, kAliased = 4;  // kAliased: algún pool virtual la ve en otra dirección
-constexpr uint64_t kZeroKey = 0xFFFFFFFF00000000ull;     // página de un pool virtual sin nada mapeado
+constexpr uint8_t kHot = 16;                              // página caliente mantenida abierta (revisada por huella de 4 KB)
+constexpr uint8_t kHotPromoteStreak = 3;
+constexpr uint8_t kHotActiveTtl = 64;                     // ~10 frames (a ~6 envíos/frame) sin cambios antes de volver a PROT_READ
+constexpr uint64_t kZeroKey = 0xFFFFFFFF00000000ull;      // página de un pool virtual sin nada mapeado
 
 uintptr_t g_map = 0;
 size_t g_size = 0;
 std::atomic<uint32_t>* g_version = nullptr;
 std::atomic<uint8_t>* g_state = nullptr;
+uint8_t* g_hot_ttl = nullptr;
+uint64_t* g_hot_digest = nullptr;
 
 struct VirtualRange {
     uintptr_t base = 0;
@@ -203,6 +208,26 @@ void protect_runs(const std::vector<std::pair<uintptr_t, size_t>>& runs) {
     g_protects.fetch_add(runs.size(), std::memory_order_relaxed);
 }
 
+void unprotect_runs(const std::vector<std::pair<uintptr_t, size_t>>& runs) {
+    for (auto [a, len] : runs) mprotect(reinterpret_cast<void*>(a), len, PROT_READ | PROT_WRITE);
+}
+
+uint64_t hash_page_4k(uintptr_t page_addr) {
+    const auto* p = reinterpret_cast<const uint64_t*>(page_addr);
+    uint64_t h0 = 0x9e3779b97f4a7c15ull, h1 = 0xc2b2ae3d27d4eb4full;
+    uint64_t h2 = 0x165667b19e3779f9ull, h3 = 0x85ebca77c2b2ae63ull;
+    for (size_t i = 0; i < kPage / sizeof(uint64_t); i += 4) {
+        h0 = (h0 ^ p[i + 0]) * 0x9e3779b97f4a7c15ull;
+        h1 = (h1 ^ p[i + 1]) * 0xc2b2ae3d27d4eb4full;
+        h2 = (h2 ^ p[i + 2]) * 0x165667b19e3779f9ull;
+        h3 = (h3 ^ p[i + 3]) * 0x85ebca77c2b2ae63ull;
+    }
+    uint64_t h = (h0 ^ (h0 >> 31)) + (h1 ^ (h1 >> 29)) + (h2 ^ (h2 >> 33)) + (h3 ^ (h3 >> 27));
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    return h ^ (h >> 31);
+}
+
 }  // namespace
 
 void init_heap(uintptr_t map, size_t size) {
@@ -217,6 +242,8 @@ void init_heap(uintptr_t map, size_t size) {
     }
     g_map = map;
     g_size = size;
+    g_hot_ttl = table<uint8_t>(size / kPage);
+    g_hot_digest = table<uint64_t>(size / kPage);
     block_pending=table<uint32_t>((size/kPage+63)/64);
     g_aliases = new std::unordered_map<int64_t, std::vector<uintptr_t>>;  // (never freed: lives as long as the heap)
 }
@@ -225,7 +252,12 @@ void heap_changed(uintptr_t address, size_t size) {
     if (!g_enabled) return;
     Lock lock;
     for (uintptr_t a = address & ~(kPage - 1); a < address + size; a += kPage)
-        if (const int64_t h = heap_page(a); h >= 0) advance_page(h);
+        if (const int64_t h = heap_page(a); h >= 0) {
+            if (g_hot_ttl) g_hot_ttl[h] = 0;
+            const uint8_t s = g_state[h].load(std::memory_order_relaxed);
+            if (s & kHot) g_state[h].store((s | kOpen) & ~kHot, std::memory_order_relaxed);
+            advance_page(h);
+        }
 }
 
 void heap_forget(uintptr_t address, size_t size) {
@@ -235,6 +267,7 @@ void heap_forget(uintptr_t address, size_t size) {
         if (const int64_t h = heap_page(a); h >= 0) {
             const auto state=g_state[h].load(std::memory_order_relaxed);
             // The canonical address becomes PROT_NONE, but previously protected aliases can still fault.
+            if (g_hot_ttl) g_hot_ttl[h] = 0;
             g_state[h].store(kRetired|(state&kAliased)|((state&kAliased)?(state&kWatched):0),std::memory_order_relaxed);
             advance_page(h);
         }
@@ -326,16 +359,49 @@ void before_kernel_write(void* p, size_t size) {
     if (!g_enabled || !g_handler || !size) return;
     const uintptr_t start = reinterpret_cast<uintptr_t>(p) & ~(kPage - 1), end = reinterpret_cast<uintptr_t>(p) + size;
     Lock lock;
+    std::vector<std::pair<uintptr_t, size_t>> open_runs;
     for (uintptr_t a = start; a < end; a += kPage) {
         bool through_alias=false;
         const int64_t h = heap_page(a,&through_alias);
         if (h < 0) continue;
         const uint8_t s = g_state[h].load(std::memory_order_relaxed);
         if (!(s & kWatched) || ((s & kRetired) && !through_alias)) continue;
-        mprotect(reinterpret_cast<void*>(a), kPage, PROT_READ | PROT_WRITE);
+        if (!(s & kOpen)) add_run(open_runs, a);
         advance_page(h);
         g_state[h].store(s | kOpen, std::memory_order_relaxed);
     }
+    unprotect_runs(open_runs);
+}
+
+void before_cpu_write(uintptr_t address, size_t size) {
+    if (!g_enabled || !g_handler.load(std::memory_order_relaxed) || !size || size > UINTPTR_MAX - address) return;
+    const uintptr_t start = address & ~(kPage - 1), end = address + size;
+    // Fast lock-free pre-scan when writing inside canonical heap: skip taking g_lock if no page is watched & closed.
+    if (address >= g_map && end <= g_map + g_size) {
+        bool need_lock = false;
+        for (uintptr_t a = start; a < end; a += kPage) {
+            const uint8_t s = g_state[(a - g_map) / kPage].load(std::memory_order_relaxed);
+            if ((s & kWatched) && !(s & kHot)) {
+                need_lock = true;
+                break;
+            }
+        }
+        if (!need_lock) return;
+    }
+    Lock lock;
+    std::vector<std::pair<uintptr_t, size_t>> open_runs;
+    for (uintptr_t a = start; a < end; a += kPage) {
+        bool through_alias = false;
+        const int64_t h = heap_page(a, &through_alias);
+        if (h < 0) continue;
+        const uint8_t s = g_state[h].load(std::memory_order_relaxed);
+        if (!(s & kWatched) || ((s & kRetired) && !through_alias)) continue;
+        if (s & kHot) continue;  // Ya está abierta (PROT_RW) y collect() detectará el cambio por su huella de 4 KB.
+        if (!(s & kOpen)) add_run(open_runs, a);
+        advance_page(h);
+        g_state[h].store(s | kOpen, std::memory_order_relaxed);
+    }
+    unprotect_runs(open_runs);
 }
 
 bool watchable(uintptr_t address, size_t size) {
@@ -352,22 +418,28 @@ bool watchable(uintptr_t address, size_t size) {
     }();
 }
 
-void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs) {
+void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::vector<std::pair<size_t, size_t>>* runs,
+             bool allow_hot_open) {
     install_handler();
     const size_t n = ((address & (kPage - 1)) + size + kPage - 1) / kPage;
     if (has_ticket(keys,n)) keys.resize(n);
     if (keys.size() != n) keys.assign(n, ~0ull);
-    // Direcciones que cerrar: las del rango y, aparte, las del heap que un pool virtual ve en él. Antes iban en una sola
-    // lista, alternadas (página del pool, su página del heap, la siguiente del pool…), y add_run nunca juntaba nada: un
-    // espejo nuevo de 24 MB en un pool virtual eran 12288 mprotect de 4 KB, con el cerrojo tomado (el manejador de la
-    // señal de cualquier hilo que escribiera en memoria vigilada esperaba detrás). Perfil del 4-11: 21700 en el envío que
-    // carga el selector de personaje ("724.1 tramos cerrados por frame"), 10800 en la aldea y 60600 al entrar en la
-    // misión. Ahora el rango va seguido (un tramo si no tiene huecos) y lo del heap se ordena y se junta (16 páginas
-    // seguidas por tile de 64 KB como poco). <datos>/watch_per_page: como antes.
     const bool per_page = NVN_FLAG("watch_per_page");
-    std::vector<std::pair<uintptr_t, size_t>> close, close_heap;
+    const bool hot_enabled = allow_hot_open && g_hot_ttl && g_hot_digest && !NVN_FLAG("no_hot_watch");
+    std::vector<std::pair<uintptr_t, size_t>> close, close_heap, open_all;
     {
         Lock lock;
+        auto add_all_mappings = [&](int64_t h, uint8_t s, uintptr_t a, bool is_virtual,
+                                    std::vector<std::pair<uintptr_t, size_t>>& primary,
+                                    std::vector<std::pair<uintptr_t, size_t>>& extra) {
+            add_run(primary, a);
+            if (is_virtual) add_run(per_page ? primary : extra, heap_address(h));
+            if (s & kAliased)
+                if (auto it = g_aliases->find(h); it != g_aliases->end())
+                    for (uintptr_t alias : it->second)
+                        if (alias != a && heap_page(alias) == h) add_run(per_page ? primary : extra, alias);
+        };
+
         for (size_t p = 0; p < n; p++) {
             const uintptr_t a = (address & ~(kPage - 1)) + p * kPage;
             bool is_virtual = false;
@@ -378,19 +450,45 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
                 if ((s & kRetired) || block_busy(h)) {
                     // A kernel target must stay writable throughout the syscall. Report it dirty
                     // to ordinary page consumers as well; the first collection after return closes it.
-                    g_state[h].fetch_or(kOpen,std::memory_order_relaxed);
+                    if (g_hot_ttl) g_hot_ttl[h] = 0;
+                    g_state[h].store((s | kOpen) & ~kHot, std::memory_order_relaxed);
                     advance_page(h);
+                } else if ((s & (kWatched | kOpen | kHot)) == (kWatched | kOpen | kHot)) {
+                    if (!hot_enabled) {
+                        g_hot_ttl[h] = 0;
+                        const uint64_t digest = hash_page_4k(heap_address(h));
+                        if (digest != g_hot_digest[h]) advance_page(h);
+                        g_state[h].store((s | kWatched) & ~(kOpen | kHot), std::memory_order_relaxed);
+                        add_all_mappings(h, s, a, is_virtual, close, close_heap);
+                    } else {
+                        const uint64_t digest = hash_page_4k(heap_address(h));
+                        if (digest != g_hot_digest[h]) {
+                            g_hot_digest[h] = digest;
+                            g_hot_ttl[h] = kHotActiveTtl;
+                            advance_page(h);
+                        } else if (g_hot_ttl[h] > kHotPromoteStreak) {
+                            --g_hot_ttl[h];
+                        } else {
+                            // La página lleva ~10 frames sin cambiar: vuelve a cerrarse (PROT_READ) sin marcar cambio falso.
+                            g_hot_ttl[h] = 0;
+                            g_state[h].store((s | kWatched) & ~(kOpen | kHot), std::memory_order_relaxed);
+                            add_all_mappings(h, s, a, is_virtual, close, close_heap);
+                        }
+                    }
                 } else if (!(s & kWatched) || (s & kOpen)) {
-                    g_state[h].store((s | kWatched) & ~kOpen, std::memory_order_relaxed);
-                    advance_page(h);
-                    add_run(close, a);
-                    if (is_virtual) add_run(per_page ? close : close_heap, heap_address(h));
-                    // Every pool address that sees it too (still mapped to this page: a pool that was let go keeps its
-                    // table, so the address is checked first), so a write there is caught as well
-                    if (s & kAliased)
-                        if (auto it = g_aliases->find(h); it != g_aliases->end())
-                            for (uintptr_t alias : it->second)
-                                if (alias != a && heap_page(alias) == h) add_run(per_page ? close : close_heap, alias);
+                    uint8_t streak = (hot_enabled && (s & kWatched)) ? static_cast<uint8_t>(g_hot_ttl[h] + 1) : 0;
+                    if (hot_enabled && streak >= kHotPromoteStreak) {
+                        g_hot_ttl[h] = kHotActiveTtl;
+                        g_state[h].store(s | kWatched | kOpen | kHot, std::memory_order_relaxed);
+                        add_all_mappings(h, s, a, is_virtual, open_all, open_all);
+                        g_hot_digest[h] = hash_page_4k(heap_address(h));
+                        advance_page(h);
+                    } else {
+                        if (g_hot_ttl) g_hot_ttl[h] = streak;
+                        g_state[h].store((s | kWatched) & ~(kOpen | kHot), std::memory_order_relaxed);
+                        advance_page(h);
+                        add_all_mappings(h, s, a, is_virtual, close, close_heap);
+                    }
                 }
                 key = static_cast<uint64_t>(h) << 32 | g_version[h].load(std::memory_order_relaxed);
             }
@@ -404,6 +502,12 @@ void collect(uintptr_t address, size_t size, std::vector<uint64_t>& keys, std::v
                 else
                     runs->push_back({begin, len});
             }
+        }
+        if (!open_all.empty()) {
+            std::sort(open_all.begin(), open_all.end());
+            std::vector<std::pair<uintptr_t, size_t>> merged_open;
+            for (auto [a, len] : open_all) add_run(merged_open, a, len);
+            unprotect_runs(merged_open);
         }
         if (!close_heap.empty()) {
             std::sort(close_heap.begin(), close_heap.end());
@@ -425,7 +529,8 @@ void heap_opened(uintptr_t address,size_t size) {
         if(h<0)continue;
         const auto state=g_state[h].load(std::memory_order_relaxed);
         if(!(state&(kWatched|kRetired)))continue;
-        g_state[h].store((state&~kRetired)|((state&kWatched)?kOpen:0),std::memory_order_relaxed);
+        if(g_hot_ttl)g_hot_ttl[h]=0;
+        g_state[h].store((state&~(kRetired|kHot))|((state&kWatched)?kOpen:0),std::memory_order_relaxed);
         advance_page(h);
     }
 }
