@@ -4,6 +4,8 @@
 
 #include <android/native_window.h>
 #include <pthread.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -723,13 +725,20 @@ std::atomic<int64_t> g_frame_period_ns{33'333'333};
 int64_t nvn::frame_period_ns() { return g_frame_period_ns.load(std::memory_order_relaxed); }
 
 namespace {
-// The picture on screen: frame generation's pictures, then the real one (blit to a swapchain image and present). On
-// NvnSubmit after the pacing, or with asynchronous presentation on the Presenter thread (see nvn::present).
-void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
+struct SubmittedPresent {
+    uint32_t image = 0;
+    VkPresentTimeGOOGLE when{};
+    bool has_when = false;
+};
+
+// Blit the game's window texture + HUD to a swapchain image and submit it to the Vulkan queue.
+// Runs before finish_present() so under MAILBOX without LSFG, NvnSubmit can submit the tiny blit
+// synchronously in strict GPU queue order and hand only vkQueuePresentKHR to Presenter.
+bool submit_present(nvn::Window& w, const nvn::ResourceRef<nvn::Texture>& source, SubmittedPresent& out) {
     using namespace nvn;
     VkContext* c = vk();
     std::lock_guard present_lock(g_present_mutex);
-    if (!w.swapchain) return;
+    if (!w.swapchain) return false;
     if (source) {
         const auto crop = picture_crop({uint32_t(source->desc.width), uint32_t(source->desc.height)}, w.crop);
         fsr::release_if_resized(picture_rect(w.extent, crop.extent).extent);
@@ -739,16 +748,16 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     // LSFG 2x encendido: antes del real, el frame intermedio (lsfg/framegen.cpp).
     uint32_t generated_id = 0;
     const int64_t generated_ns = lsfg::present_generated(w, source, &generated_id);
-    if (w.rebuild) return;
+    if (w.rebuild) return false;
     if (generated_ns) g_lsfg_pacer.queued_generated(generated_id, generated_ns);
     PresentSlot& slot = g_presenter.slots[g_presenter.next];
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
-    if (!slot.usable) return;
+    if (!slot.usable) return false;
     VkResult r = vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);
     if (r != VK_SUCCESS) {
         NVN_LOG("present slot fence: %s\n", vk_result_name(r));
-        return;
+        return false;
     }
     // Las muestras de cualquier juego de present ya terminado, no solo las de este (el de hace kPresentSlots frames): el
     // del frame anterior suele estarlo ya, y así la traza cae 2 frames después del destello y no 4 (el 5-11 llegó tarde:
@@ -761,7 +770,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) w.rebuild = true;
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
-        return;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
+        return false;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
     }
     // On a failed recording or submit, drain the acquisition before using this slot again.
     auto abandon = [&](VkResult error) {
@@ -776,6 +785,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         std::lock_guard lock(vk_queue_mutex());
         slot.usable = vkResetFences(c->device, 1, &slot.done) == VK_SUCCESS &&
                       vkQueueSubmit(c->queue, 1, &wait, slot.done) == VK_SUCCESS;
+        return false;
     };
 
     // El blit lee la imagen de la textura: desde grabarlo hasta enviarlo, con el lock del ejecutor. Así, si el
@@ -823,21 +833,37 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
     // Con un generado delante, el real no antes de un refresco después: con los dos listos en el mismo refresco,
     // el compositor de Android se queda con el más nuevo y tira el otro (en pantalla seguían saliendo 30).
     // <datos>/lsfg_margen (ms) añade margen en vivo por si el generado aún no está en pantalla a esa hora.
-    VkPresentTimeGOOGLE when{};
+    out = {};
+    out.image = image;
     if (generated_ns && c->display_timing) {
-        when.presentID = generated_id + 1;  // par: el real detrás del generado generated_id
-        when.desiredPresentTime =
+        out.has_when = true;
+        out.when.presentID = generated_id + 1;  // par: el real detrás del generado generated_id
+        out.when.desiredPresentTime =
             static_cast<uint64_t>(generated_ns + lsfg::spacing_ns() + g_lsfg_pacer.margin_ns(c->device, w.swapchain));
     }
+    return true;
+}
+
+void finish_present(nvn::Window& w, const SubmittedPresent& sub) {
+    using namespace nvn;
+    std::lock_guard present_lock(g_present_mutex);
+    if (!w.swapchain || sub.image >= w.images.size()) return;
     // Without the queue lock: queue_image waits for this swapchain image's release fence and locks only the present.
     // Held across that wait, the lock kept NvnSubmit's submits waiting ~12 ms a frame (the game stayed near 21 fps).
-    r = w.queue_image(image, generated_ns ? &when : nullptr);
+    const VkResult r = w.queue_image(sub.image, sub.has_when ? &sub.when : nullptr);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         NVN_LOG("vkQueuePresentKHR: %s\n", vk_result_name(r));
         return;
     }
     w.presented++;
     if (w.presented == 60) nvn::driver::works();  // (un driver del usuario que ya ha dibujado: se queda elegido)
+}
+
+// The picture on screen: frame generation's pictures, then the real one (blit to a swapchain image and present). On
+// NvnSubmit after the pacing, or with asynchronous presentation on the Presenter thread (see nvn::present).
+void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
+    SubmittedPresent sub;
+    if (submit_present(w, source, sub)) finish_present(w, sub);
 }
 
 // Asynchronous presentation (Settings → Performance, async_present; Eden's option of the same name): NvnSubmit hands the
@@ -849,33 +875,52 @@ struct AsyncPresenter {
     std::condition_variable cv;
     nvn::Window* window = nullptr;
     nvn::ResourceRef<nvn::Texture> texture;
+    SubmittedPresent submitted{};
+    bool present_only = false;
     bool busy = false, started = false;
 
     void wait_idle() {
         std::unique_lock lock(m);
         cv.wait(lock, [&] { return !busy; });
     }
+    void ensure_started_locked() {
+        if (started) return;
+        started = true;
+        std::thread([this] { loop(); }).detach();  // (lives as long as the process)
+    }
     void post(nvn::Window& w, nvn::ResourceRef<nvn::Texture> t) {
         std::lock_guard lock(m);
-        if (!started) {
-            started = true;
-            std::thread([this] { loop(); }).detach();  // (lives as long as the process)
-        }
+        ensure_started_locked();
         window = &w;
-        texture = t;
+        texture = std::move(t);
+        present_only = false;
+        busy = true;
+        cv.notify_all();
+    }
+    void post_present(nvn::Window& w, const SubmittedPresent& sub) {
+        std::lock_guard lock(m);
+        ensure_started_locked();
+        window = &w;
+        texture = {};
+        submitted = sub;
+        present_only = true;
         busy = true;
         cv.notify_all();
     }
     void loop() {
         pthread_setname_np(pthread_self(), "Presenter");
         nvn::pin_critical_thread();
+        if (!NVN_FLAG("no_submit_priority")) setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -10);
         std::unique_lock lock(m);
         for (;;) {
             cv.wait(lock, [&] { return window != nullptr; });
             nvn::Window* w = std::exchange(window, nullptr);
-            const auto t = texture;
+            const auto t = std::move(texture);
+            const SubmittedPresent sub = submitted;
+            const bool only_present = present_only;
             lock.unlock();
-            show(*w, t);
+            if (only_present) finish_present(*w, sub);
+            else show(*w, t);
             lock.lock();
             busy = false;
             cv.notify_all();
@@ -948,7 +993,15 @@ void nvn::present(Window& w, int index) {
     }
     if (hunt) started = HuntClock::now();
     if (NVN_FLAG("async_present")) {
-        g_presenter_thread.post(w, t);
+        // Under MAILBOX without LSFG, acquire + blit submit is non-blocking (<0.3 ms): submit it on NvnSubmit
+        // in strict GPU queue order before handing only vkQueuePresentKHR to Presenter, avoiding executor_mutex
+        // lock inversion against the next frame's 10-12 ms Executor::run().
+        if (w.present_mode == VK_PRESENT_MODE_MAILBOX_KHR && !nnsdk::ini::on("lsfg")) {
+            SubmittedPresent sub;
+            if (submit_present(w, t, sub)) g_presenter_thread.post_present(w, sub);
+        } else {
+            g_presenter_thread.post(w, t);
+        }
     } else {
         show(w, t);
     }

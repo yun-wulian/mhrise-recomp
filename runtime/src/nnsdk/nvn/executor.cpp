@@ -2671,9 +2671,7 @@ private:
     // NvnSubmit now, up to kKnownBudgetUs a frame (past that, to the threads as before). One that takes as long as a
     // real compile means the driver's cache didn't have it; after three of those, this session goes back to the threads.
     static constexpr uint64_t kKnownBudgetUs = 8000, kKnownSlowUs = 20000;
-    static constexpr uint64_t kSyncColdBudgetUs = 8000;
-    uint64_t known_frame_ = UINT64_MAX, known_us_ = 0;        // (executor thread only)
-    uint64_t sync_cold_frame_ = UINT64_MAX, sync_cold_us_ = 0;  // (executor thread only)
+    uint64_t known_frame_ = UINT64_MAX, known_us_ = 0;  // (executor thread only)
     std::unordered_map<uint64_t, PipelineFuture> async_inflight_;  // (executor thread only)
     int known_slow_ = 0;
     bool known_off_ = false;
@@ -8118,10 +8116,6 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             return pipelines_[h] = warm->pipeline;
         }
     }
-    if (sync_cold_frame_ != frame_) {
-        sync_cold_frame_ = frame_;
-        sync_cold_us_ = 0;
-    }
     bool async = async_pipelines_ && !serial_pipelines_ && rp_recurring_ && can_skip_draw && !per_stage_keys_ &&
                  !key.skip_gs && !async_failed;
     bool known = false;
@@ -8134,12 +8128,6 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             known = true;
             async = false;
         }
-    }
-    // Build isolated cold pipelines synchronously within a per-frame budget (8 ms) so first-use draws don't blink,
-    // while spilling large cold bursts (cutscenes/new scenes/heavy multi-pipeline VFX) to non-blocking workers.
-    if (async && !NVN_FLAG("always_async_pipelines") && !NVN_FLAG("no_sync_pipeline_budget") &&
-        sync_cold_us_ < kSyncColdBudgetUs) {
-        async = false;
     }
     // Un atributo que no cabe en la zancada de su stream (offset + tamaño > stride) lee parte del vértice siguiente. En
     // t6 (05:46, antes de 3d8197d) las cabezas con skinning en compute (la del cazador) se dibujaban en el pase de
@@ -8313,7 +8301,6 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     prof_pipeline_us_ += created_us;
     if (known) {
         known_us_ += created_us;
-        if (created_us > kKnownSlowUs) sync_cold_us_ += created_us;
         g_drop_stats.pipelines_known.fetch_add(1, std::memory_order_relaxed);
         g_drop_stats.pipelines_known_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
         if (created_us > kKnownSlowUs && ++known_slow_ >= 3) {
@@ -8322,7 +8309,6 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
                     "back to the background threads for this session\n", static_cast<unsigned long long>(created_us / 1000));
         }
     } else if (!worker) {
-        sync_cold_us_ += created_us;
         g_drop_stats.pipelines_live.fetch_add(1, std::memory_order_relaxed);
         g_drop_stats.pipelines_live_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
     }

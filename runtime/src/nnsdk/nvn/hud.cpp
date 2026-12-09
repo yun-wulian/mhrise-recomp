@@ -127,15 +127,41 @@ bool read_touch(Touch* t) {
 
 class Hud {
 public:
+    static bool stats_enabled() {
+        return !NVN_FLAG("no_hud_frametime") || !NVN_FLAG("no_hud_cpu") || !NVN_FLAG("no_hud_gpu") || !NVN_FLAG("no_hud_ram") ||
+               !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
+    }
+    void sync_hidden_flag() {
+        if (const bool file = NVN_FLAG("no_fps"); !flag_seen_ || file != flag_) flag_seen_ = true, flag_ = hidden_ = file;
+    }
     void real_frame(int64_t now) {
+        double wall_ms = 0.0;
         if (last_real_ && now > last_real_) {
-            intervals_.push_back((now - last_real_) / 1e6);
+            wall_ms = (now - last_real_) / 1e6;
+            intervals_.push_back(wall_ms);
             if (intervals_.size() > 300) intervals_.pop_front();
+        }
+        int64_t gpu_ns = 0;
+        if (nvn::game_gpu_frame(gpu_serial_, gpu_ns) && gpu_ns > 0) {
+            last_gpu_ns_ = gpu_ns;
+            last_gpu_at_ = now;
+        }
+        const bool gpu_fresh = last_gpu_at_ && (now - last_gpu_at_) < 500'000'000;
+        const int64_t cpu_ns = static_cast<int64_t>(nvn::last_frame_run_ns());
+        const int64_t active_ns = std::max(gpu_fresh ? last_gpu_ns_ : int64_t{0}, cpu_ns);
+        if (active_ns > 0) {
+            work_ms_.push_back(active_ns / 1e6);
+            if (work_ms_.size() > 15) work_ms_.pop_front();
+        } else if (wall_ms > 0.0) {
+            work_ms_.push_back(wall_ms);
+            if (work_ms_.size() > 15) work_ms_.pop_front();
         }
         last_real_ = now;
         reals_.push_back(now);
         trim(reals_, now);
         trim(generated_, now);  // (with frame generation off none are added: the old ones go here)
+        sync_hidden_flag();
+        if (!hidden_ && stats_enabled()) sample(now);
     }
     void generated_frame() {
         generated_.push_back(last_real_);
@@ -146,7 +172,7 @@ public:
         uploads.panel.reset();
         // The counter goes off with no_fps in mhr.ini (live, as always) or from the panel, which writes that same line:
         // the choice also holds the next time the game opens.
-        if (const bool file = NVN_FLAG("no_fps"); !flag_seen_ || file != flag_) flag_seen_ = true, flag_ = hidden_ = file;
+        sync_hidden_flag();
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         gestures(extent, now);
@@ -156,8 +182,7 @@ public:
         const bool compact = (display_extent.height > 0 && display_extent.height >= (extent.height * 3) / 2) ||
                              extent.height < 960;
         const int32_t ox = compact ? 4 : kX, oy = compact ? 4 : kY;
-        const bool stats = !NVN_FLAG("no_hud_frametime") || !NVN_FLAG("no_hud_cpu") || !NVN_FLAG("no_hud_gpu") || !NVN_FLAG("no_hud_ram") ||
-                           !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
+        const bool stats = stats_enabled();
         if (!hidden_ && stats) {
             const int stats_scale = compact ? 1 : 2;
             const uint32_t min_w = compact ? 180 : kStatsW, min_h = compact ? 85 : kStatsH;
@@ -522,41 +547,50 @@ private:
     void sample(int64_t now) {
         if (sampled_at_ && now - sampled_at_ < 500'000'000) return;
         char buf[512];
-        uint64_t ticks = 0;
-        if (read_file("/proc/self/stat", buf, sizeof buf)) {
-            // (after the name in brackets: state, then 10 fields, then utime and stime)
-            if (const char* p = strrchr(buf, ')')) {
-                unsigned long ut = 0, st = 0;
-                if (sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) == 2) ticks = ut + st;
+        if (!NVN_FLAG("no_hud_cpu")) {
+            uint64_t ticks = 0;
+            if (read_file("/proc/self/stat", buf, sizeof buf)) {
+                // (after the name in brackets: state, then 10 fields, then utime and stime)
+                if (const char* p = strrchr(buf, ')')) {
+                    unsigned long ut = 0, st = 0;
+                    if (sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) == 2) ticks = ut + st;
+                }
             }
+            if (sampled_at_ && ticks >= cpu_ticks_) {
+                static const double hz = static_cast<double>(sysconf(_SC_CLK_TCK));
+                static const double cores = static_cast<double>(std::max(1L, sysconf(_SC_NPROCESSORS_CONF)));
+                const double busy = static_cast<double>(ticks - cpu_ticks_) / hz, wall = (now - sampled_at_) / 1e9;
+                cpu_ = static_cast<int>(std::min(100.0, 100.0 * busy / (wall * cores)) + 0.5);
+            }
+            cpu_ticks_ = ticks;
         }
-        if (sampled_at_ && ticks >= cpu_ticks_) {
-            static const double hz = static_cast<double>(sysconf(_SC_CLK_TCK));
-            static const double cores = static_cast<double>(std::max(1L, sysconf(_SC_NPROCESSORS_CONF)));
-            const double busy = static_cast<double>(ticks - cpu_ticks_) / hz, wall = (now - sampled_at_) / 1e9;
-            cpu_ = static_cast<int>(std::min(100.0, 100.0 * busy / (wall * cores)) + 0.5);
-        }
-        cpu_ticks_ = ticks;
         sampled_at_ = now;
         if (!NVN_FLAG("no_hud_gpu")) gpu_ = gpu_busy();
-        if (read_file("/proc/self/statm", buf, sizeof buf)) {
-            unsigned long size = 0, resident = 0;
-            if (sscanf(buf, "%lu %lu", &size, &resident) == 2)
-                ram_app_ = static_cast<float>(resident * static_cast<double>(getpagesize()) / 1073741824.0);
+        if (!NVN_FLAG("no_hud_ram")) {
+            if (read_file("/proc/self/statm", buf, sizeof buf)) {
+                unsigned long size = 0, resident = 0;
+                if (sscanf(buf, "%lu %lu", &size, &resident) == 2)
+                    ram_app_ = static_cast<float>(resident * static_cast<double>(getpagesize()) / 1073741824.0);
+            }
+            if (read_file("/proc/meminfo", buf, sizeof buf)) {
+                unsigned long total = 0, available = 0;
+                if (const char* t = strstr(buf, "MemTotal:")) sscanf(t + 9, "%lu", &total);
+                if (const char* a = strstr(buf, "MemAvailable:")) sscanf(a + 13, "%lu", &available);
+                if (total) ram_total_ = total / 1048576.0f, ram_used_ = (total - std::min(total, available)) / 1048576.0f;
+            }
         }
-        if (read_file("/proc/meminfo", buf, sizeof buf)) {
-            unsigned long total = 0, available = 0;
-            if (const char* t = strstr(buf, "MemTotal:")) sscanf(t + 9, "%lu", &total);
-            if (const char* a = strstr(buf, "MemAvailable:")) sscanf(a + 13, "%lu", &available);
-            if (total) ram_total_ = total / 1048576.0f, ram_used_ = (total - std::min(total, available)) / 1048576.0f;
-        }
-        // The game's frames: their average length over the last half second or so, and the 1 % low (the fps of the
-        // slowest 1 % of the last 300)
-        if (!intervals_.empty()) {
+        // Active frame time (excluding frame-cap pacing wait) over the last ~15 frames, and 1 % low from real present intervals.
+        if (!work_ms_.empty()) {
+            double sum = 0;
+            for (double v : work_ms_) sum += v;
+            frame_ms_ = static_cast<float>(sum / work_ms_.size());
+        } else if (!intervals_.empty()) {
             const size_t n = std::min<size_t>(intervals_.size(), 15);
             double sum = 0;
             for (size_t k = intervals_.size() - n; k < intervals_.size(); k++) sum += intervals_[k];
             frame_ms_ = static_cast<float>(sum / n);
+        }
+        if (!intervals_.empty()) {
             std::vector<double> sorted(intervals_.begin(), intervals_.end());
             const size_t at = sorted.size() - 1 - sorted.size() / 100;
             std::nth_element(sorted.begin(), sorted.begin() + at, sorted.end());
@@ -706,8 +740,11 @@ private:
     uint32_t touch_handled_ = 0;                  // el toque (NnsdkInput::touch_serial) ya atendido
     uint32_t opened_by_ = 0;                      // el toque que lo abrió deslizando
     uint64_t gesture_ = 0;                        // el último NnsdkInput::hud_gesture atendido
-    std::deque<double> intervals_;          // ms entre frames reales (para el 1 % más lento, si vuelve a hacer falta)
+    std::deque<double> intervals_;          // ms entre frames reales (para el 1 % más lento)
+    std::deque<double> work_ms_;            // ms de trabajo real (max GPU / ejecutor, sin esperas de límite de FPS)
     std::deque<int64_t> reals_, generated_;  // en el último segundo
+    uint64_t gpu_serial_ = 0;
+    int64_t last_gpu_ns_ = 0, last_gpu_at_ = 0;
     int64_t last_real_ = 0, text_at_ = 0;
     int shown_ = 0;
 };
