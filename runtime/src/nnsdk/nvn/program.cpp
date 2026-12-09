@@ -197,7 +197,27 @@ bool detect_stage_and_brx(const uint8_t* code, size_t code_end, size_t bound, ui
     return true;
 }
 
-void await_inflight_translation(const nvn::spirv_cache::Key& key);
+void finish_translation(const nvn::spirv_cache::Key& key);
+struct AsyncKeyClaim {
+    std::optional<nvn::spirv_cache::Key> key;
+    AsyncKeyClaim() = default;
+    explicit AsyncKeyClaim(const nvn::spirv_cache::Key& k) : key(k) {}
+    AsyncKeyClaim(AsyncKeyClaim&& other) noexcept : key(other.key) { other.key.reset(); }
+    AsyncKeyClaim& operator=(AsyncKeyClaim&& other) noexcept {
+        if (this != &other) {
+            if (key) finish_translation(*key);
+            key = other.key;
+            other.key.reset();
+        }
+        return *this;
+    }
+    AsyncKeyClaim(const AsyncKeyClaim&) = delete;
+    AsyncKeyClaim& operator=(const AsyncKeyClaim&) = delete;
+    ~AsyncKeyClaim() {
+        if (key) finish_translation(*key);
+    }
+};
+AsyncKeyClaim await_inflight_translation(const nvn::spirv_cache::Key& key);
 
 // Etapas cuyo SPIR-V pasa por el optimizador de SPIRV-Tools (nvnshader::Options::optimize_stages; recompiler/spirv_opt.cpp:
 // el -O de spirv-opt sin tocar la interfaz ni los bindings). El driver de Qualcomm compila mal el flujo con banderas que
@@ -528,8 +548,9 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         out.cache_key = key;
         return true;
     }
+    AsyncKeyClaim inflight_claim;
     if (cacheable && !t_prefetch && !t_cache_only && work == TranslationWork::Module)
-        await_inflight_translation(key);
+        inflight_claim = await_inflight_translation(key);
     // La clave de la traducción sin barreras: la que se guarda de las de la lista y la que queda si con ellas no se puede.
     const bool stripped_cacheable = cacheable && keep && translation_key(out, bound, options, false, stripped_key);
     const bool cached = cacheable && nvn::spirv_cache::global().find(key, out.shader);
@@ -910,11 +931,11 @@ std::mutex g_async_mutex;
 std::condition_variable g_async_cv;
 std::condition_variable g_async_done;
 std::deque<AsyncShader> g_async_queue;
-std::unordered_set<nvn::spirv_cache::Key, nvn::spirv_cache::KeyHash> g_async_pending;
+std::unordered_map<nvn::spirv_cache::Key, pid_t, nvn::spirv_cache::KeyHash> g_async_pending;
 
 bool try_claim_async_key(const nvn::spirv_cache::Key& key) {
     std::lock_guard lock(g_async_mutex);
-    return g_async_pending.insert(key).second;
+    return g_async_pending.try_emplace(key, gettid()).second;
 }
 
 void finish_translation(const nvn::spirv_cache::Key& key) {
@@ -925,22 +946,23 @@ void finish_translation(const nvn::spirv_cache::Key& key) {
     g_async_done.notify_all();
 }
 
-void await_inflight_translation(const nvn::spirv_cache::Key& key) {
-    bool notify = false;
-    {
-        std::unique_lock lock(g_async_mutex);
-        if (!g_async_pending.contains(key)) return;
-        const auto it = std::find_if(g_async_queue.begin(), g_async_queue.end(),
-                                     [&](const AsyncShader& job) { return job.key == key; });
-        if (it != g_async_queue.end()) {
-            g_async_queue.erase(it);
-            g_async_pending.erase(key);
-            notify = true;
-        } else {
-            g_async_done.wait(lock, [&] { return !g_async_pending.contains(key); });
-        }
+AsyncKeyClaim await_inflight_translation(const nvn::spirv_cache::Key& key) {
+    const pid_t self = gettid();
+    std::unique_lock lock(g_async_mutex);
+    const auto pit = g_async_pending.find(key);
+    if (pit == g_async_pending.end() || pit->second == self) return {};
+    const auto it = std::find_if(g_async_queue.begin(), g_async_queue.end(),
+                                 [&](const AsyncShader& job) { return job.key == key; });
+    if (it != g_async_queue.end()) {
+        g_async_queue.erase(it);
+        pit->second = self;
+        return AsyncKeyClaim(key);
     }
-    if (notify) g_async_done.notify_all();
+    g_async_done.wait(lock, [&] {
+        const auto cur = g_async_pending.find(key);
+        return cur == g_async_pending.end() || cur->second == self;
+    });
+    return {};
 }
 
 void prefetch_loop() {
@@ -1036,6 +1058,7 @@ void async_shader_loop() {
     pthread_setname_np(pthread_self(), "ShaderAsync");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);
     t_prefetch = true;  // (its failures aren't counted or dumped: the executor translates those itself)
+    const pid_t self = gettid();
     for (;;) {
         AsyncShader job;
         {
@@ -1043,6 +1066,7 @@ void async_shader_loop() {
             g_async_cv.wait(lock, [] { return !g_async_queue.empty(); });
             job = std::move(g_async_queue.front());
             g_async_queue.pop_front();
+            if (auto it = g_async_pending.find(job.key); it != g_async_pending.end()) it->second = self;
         }
         nvn::ProgramStage stage;
         stage.code = reinterpret_cast<uint64_t>(job.snapshot.code.data());
@@ -1056,7 +1080,7 @@ void async_shader_loop() {
 void enqueue_translation(const nvn::spirv_cache::Key& key, Snapshot snapshot) {
     {
         std::lock_guard lock(g_async_mutex);
-        if (!g_async_pending.insert(key).second) return;
+        if (!g_async_pending.try_emplace(key, 0).second) return;
         static std::once_flag started;
         std::call_once(started, [] { std::thread(async_shader_loop).detach(); });
         g_async_queue.push_back({key, std::move(snapshot)});
@@ -1110,18 +1134,24 @@ int nvn::translate_or_queue(ProgramStage& stage) {
 }
 
 bool nvn::ensure_translated(ProgramStage& stage) {
-    std::optional<spirv_cache::Key> claimed;
+    AsyncKeyClaim claimed;
     if (stage.queued) {
+        const pid_t self = gettid();
         std::unique_lock lock(g_async_mutex);
         // Translate a queued dependency here while the worker finishes its current job.
         // If it already owns this dependency, join that translation.
         const auto it = std::find_if(g_async_queue.begin(), g_async_queue.end(),
             [&](const AsyncShader& job) { return job.key == stage.cache_key; });
         if (it != g_async_queue.end()) {
-            claimed = it->key;
+            const spirv_cache::Key key = it->key;
             g_async_queue.erase(it);
+            g_async_pending[key] = self;
+            claimed = AsyncKeyClaim(key);
         } else {
-            g_async_done.wait(lock, [&] { return !g_async_pending.contains(stage.cache_key); });
+            g_async_done.wait(lock, [&] {
+                const auto pit = g_async_pending.find(stage.cache_key);
+                return pit == g_async_pending.end() || pit->second == self;
+            });
         }
         stage.queued = false;
     }
@@ -1130,7 +1160,6 @@ bool nvn::ensure_translated(ProgramStage& stage) {
         set_stage_constants(stage);
         translate_stage(stage);
     }
-    if (claimed) finish_translation(*claimed);
     return stage.module != VK_NULL_HANDLE;
 }
 

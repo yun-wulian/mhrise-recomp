@@ -308,7 +308,7 @@ bool Cache::known_missing(const Key& key) {
 bool Cache::find(const Key& key, nvnshader::Translated& out) {
     std::unique_lock lock(mutex_);
     if (opened_ && !loaded_ && !gave_up_ &&
-        !cv_.wait_for(lock, std::chrono::milliseconds(500), [this] { return loaded_; }))
+        !cv_.wait_for(lock, std::chrono::milliseconds(2500), [this] { return loaded_; }))
         gave_up_ = true;
     const auto it = entries_.find(key);
     if (it == entries_.end() || !deserialize(it->second.data(), it->second.size(), out)) return false;
