@@ -155,8 +155,10 @@ void install_class_providers(Module &m, Tdb &db, const std::vector<fs::path> &ro
     throw std::runtime_error("ClassInjector requires the original Switch 16.0.1 startup profile");
   std::vector<Library> libraries;
   std::vector<const provider::Class *> declarations;
+  const char *priv = getenv("NIER_INTERNO");
+  const fs::path stage_dir = (priv && *priv) ? fs::path(priv) : roots.front().parent_path();
   for (const auto &path : paths) {
-    auto lib = load_provider(path, roots.front().parent_path());
+    auto lib = load_provider(path, stage_dir);
     auto open = reinterpret_cast<provider::Open>(dlsym(lib.get(), "rise_class_provider_v1"));
     auto package = open ? open() : nullptr;
     if (!package || !package->count || !package->classes)

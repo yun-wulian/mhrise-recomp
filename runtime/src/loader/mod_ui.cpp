@@ -955,7 +955,8 @@ bool decode_image(const std::filesystem::path &path, D2dImage &out) {
 // d2d.Image.new(file): reframework/images/<file> of the first root that has it (as the plugin: nil when there's none)
 int d2d_image_new(lua_State *L) {
   const char *file = luaL_checkstring(L, lua_istable(L, 1) ? 2 : 1);  // (Image.new or Image:new)
-  const char *home = getenv("NIER_INTERNO");
+  const char *home = getenv("NIER_DATA");
+  if (!home || !*home) home = getenv("NIER_INTERNO");
   std::filesystem::path found;
   for (auto &root : mod_lua::framework_roots(std::filesystem::path(home ? home : ".") / "reframework")) {
     std::error_code ec;

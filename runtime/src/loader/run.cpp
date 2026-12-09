@@ -161,8 +161,10 @@ int nier_run(const RunConfig& cfg) {
     if (!load_nso(cfg.exefs + "/main", g_main, err)) die(err);
     [[maybe_unused]] const double adaptive_aspect = configure_game_window(g_main, cfg.window_width, cfg.window_height);
 #ifdef MHRISE_LUA_DEBUG
-    if (const char* priv = getenv("NIER_INTERNO")) {
-        const auto scripts = std::filesystem::path(priv) / "reframework" / "autorun";
+    const char* rf_base = getenv("NIER_DATA");
+    if (!rf_base || !*rf_base) rf_base = getenv("NIER_INTERNO");
+    if (rf_base && *rf_base) {
+        const auto scripts = std::filesystem::path(rf_base) / "reframework" / "autorun";
         run_tdb_autorun(g_main, scripts, adaptive_aspect);
     }
 #endif
@@ -175,8 +177,8 @@ int nier_run(const RunConfig& cfg) {
     auto resolve = [&](const ElfSym& s) { return resolve_import(s, have_sdk ? &g_sdk : nullptr); };
     size_t player_update = 0;
 #ifdef MHRISE_LUA_DEBUG
-    if (const char* priv = getenv("NIER_INTERNO"))
-        player_update = prepare_player_probe(g_main, std::filesystem::path(priv) / "reframework");
+    if (rf_base && *rf_base)
+        player_update = prepare_player_probe(g_main, std::filesystem::path(rf_base) / "reframework");
 #endif
     if (!relocate(g_main, resolve, err) || !probe::install(g_main, err, player_update) || !tls::patch(g_main, err) ||
         !protect(g_main, err))

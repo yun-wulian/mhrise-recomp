@@ -67,7 +67,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     boolean reloadScripts() {
         if (!luaBuild(this) || ModUi.runtime() == 0) return false;  // (no runtime: only a start loads them)
-        File dir = new File(getFilesDir(), "reframework");
+        File base = SettingsMenu.gameFolder(this);
+        File dir = new File(base != null ? base : getFilesDir(), "reframework");
         try {
             if (!dir.isDirectory() && !dir.mkdirs()) return false;
             File request = new File(dir, "reload.request");
@@ -501,6 +502,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         File folder = SettingsMenu.gameFolder(this);
         if (folder == null) return false;
         if (new Ini(folder).on("object_explorer")) return true;
+        if (new File(folder, "reframework/autorun").isDirectory()) return true;
         try {
             for (ModFiles.Mod m : ModFiles.list(folder))
                 if (m.on && new File(m.dir, "reframework/autorun").isDirectory()) return true;
