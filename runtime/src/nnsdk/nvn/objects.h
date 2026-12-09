@@ -172,6 +172,8 @@ struct Texture {
     bool rt_recurring = false;
     bool storage_image = false;  // la imagen se creó con STORAGE: se puede enlazar como imagen (ejecutor)
     bool uploaded = false;
+    uint32_t pending_clears = 0;  // active deferred clears in Executor::pending_clears_
+    bool ever_bindless = false;   // ever resolved through Executor::bindless_set()
     bool mapping_changed = false;  // Atomic access after registration: MapVirtual can run on the streaming thread.
     uint64_t content_hash = 0;   // de su memoria al subirla: si cambia, el juego la ha reescrito
     uint64_t checked_frame = ~uint64_t{0};

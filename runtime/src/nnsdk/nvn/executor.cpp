@@ -146,6 +146,45 @@ constexpr int kLoggedDraws = 12;
 std::recursive_mutex g_mutex;  // el estado del ejecutor (y lo que lee de las texturas y samplers del juego)
 // Perfil de cargas: lo que los hilos del juego esperan a g_mutex en texture.cpp (el ejecutor lo tiene durante todo un envío).
 std::atomic<uint64_t> g_executor_lock_waits{0}, g_executor_lock_wait_ns{0};
+// Lightweight hunt_probe diagnostics for QueueFence / SubmitQueue sync waits (zero work when hunt_probe is off).
+std::atomic<bool> g_hunt_probe_active{false};
+struct HuntSyncStats {
+    std::atomic<uint64_t> host_submits{0};
+    std::atomic<uint64_t> wait_poll_calls{0}, wait_poll_miss{0};
+    std::atomic<uint64_t> wait_queue_calls{0}, wait_queue_ns{0};
+    std::atomic<uint64_t> wait_gpu_calls{0}, wait_gpu_ns{0};
+    std::atomic<uint64_t> wait_host_gpu_calls{0}, wait_host_gpu_ns{0};
+    std::atomic<uint64_t> wait_gpu_gap0{0}, wait_gpu_gap_sum{0};
+    std::atomic<uint64_t> present_wait_calls{0}, present_wait_ns{0};
+    std::atomic<uint64_t> wait_idle_calls{0}, wait_idle_ns{0};
+    std::atomic<uint64_t> note_comp_pub_calls{0}, note_comp_pub_ns{0};
+    std::atomic<uint64_t> gmutex_waits0{0}, gmutex_wait_ns0{0};
+    std::atomic<bool> has_wait_thread{false};
+    char wait_thread[24]{};
+    void reset() {
+        host_submits.store(0, std::memory_order_relaxed);
+        wait_poll_calls.store(0, std::memory_order_relaxed);
+        wait_poll_miss.store(0, std::memory_order_relaxed);
+        wait_queue_calls.store(0, std::memory_order_relaxed);
+        wait_queue_ns.store(0, std::memory_order_relaxed);
+        wait_gpu_calls.store(0, std::memory_order_relaxed);
+        wait_gpu_ns.store(0, std::memory_order_relaxed);
+        wait_host_gpu_calls.store(0, std::memory_order_relaxed);
+        wait_host_gpu_ns.store(0, std::memory_order_relaxed);
+        wait_gpu_gap0.store(0, std::memory_order_relaxed);
+        wait_gpu_gap_sum.store(0, std::memory_order_relaxed);
+        present_wait_calls.store(0, std::memory_order_relaxed);
+        present_wait_ns.store(0, std::memory_order_relaxed);
+        wait_idle_calls.store(0, std::memory_order_relaxed);
+        wait_idle_ns.store(0, std::memory_order_relaxed);
+        note_comp_pub_calls.store(0, std::memory_order_relaxed);
+        note_comp_pub_ns.store(0, std::memory_order_relaxed);
+        gmutex_waits0.store(g_executor_lock_waits.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        gmutex_wait_ns0.store(g_executor_lock_wait_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        wait_thread[0] = '\0';
+        has_wait_thread.store(false, std::memory_order_relaxed);
+    }
+} g_hunt_sync;
 // La VkQueue no admite accesos concurrentes: cada vkQueueSubmit/vkQueuePresentKHR, y nada más. Aparte de g_mutex
 // para que presentar (y sus esperas al fence y al swapchain) no espere a que acabe una reproducción.
 std::mutex g_queue_mutex;
@@ -1162,11 +1201,19 @@ public:
         return before_guest_access(address, size);
     }
     void wait_idle() {
+        const bool probe = g_hunt_probe_active.load(std::memory_order_relaxed);
+        const auto t0 = probe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::lock_guard lock(g_mutex);
         publish_virtual_pool(nullptr);
         wait_all();
         reap_retired();
         deliver_write_backs(~0ull);  // todo terminado (nvnQueueFinish): todo lo escrito, en la memoria del juego
+        if (probe) {
+            g_hunt_sync.wait_idle_calls.fetch_add(1, std::memory_order_relaxed);
+            g_hunt_sync.wait_idle_ns.fetch_add(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                std::memory_order_relaxed);
+        }
     }
     void retire_texture(Texture& t);
     void require_wide_hdr_views(Texture& t);
@@ -1565,7 +1612,7 @@ private:
     VkQueryPool prof_pool_ = VK_NULL_HANDLE;
     std::vector<ProfMark> prof_marks_;
     uint64_t prof_frame_ = ~0ull, prof_done_submit_ = 0, prof_mark_draws_ = 0;
-    bool prof_closed_ = false;
+    bool prof_closed_ = false, prof_close_pending_ = false;
     void prof_gpu_mark(const char* kind, const char* custom = nullptr);
     void prof_gpu_report();
     // DEPURACIÓN (<datos>/breadcrumbs al arrancar): migas de pan para un cuelgue de la GPU. Antes y después de cada render
@@ -1715,8 +1762,16 @@ private:
     std::atomic<uint64_t> submitted_{0}, completed_{0};
     void note_completed(uint64_t submit) {  // con fence_mutex_
         if (const auto producer = deferred_submit_.load(std::memory_order_relaxed); producer && producer <= submit) {
+            const bool probe = g_hunt_probe_active.load(std::memory_order_relaxed);
+            const auto t0 = probe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             for (const auto& copy : deferred_copies_) copy.publish();
             deferred_submit_.store(0, std::memory_order_release);
+            if (probe) {
+                g_hunt_sync.note_comp_pub_calls.fetch_add(1, std::memory_order_relaxed);
+                g_hunt_sync.note_comp_pub_ns.fetch_add(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                    std::memory_order_relaxed);
+            }
         }
         InFlight* done[kInFlight];
         int n = 0;
@@ -1797,6 +1852,22 @@ private:
         VkClearValue value;
     };
     std::vector<PendingClear> pending_clears_;
+    uint32_t pending_bindless_clears_ = 0;
+    void add_pending_clear(Texture* t, const VkImageSubresourceRange& range, const VkClearValue& value) {
+        pending_clears_.push_back({t, range, value});
+        ++t->pending_clears;
+        if (t->ever_bindless) ++pending_bindless_clears_;
+    }
+    void note_pending_clear_removed(Texture* t) {
+        if (!t || !t->pending_clears) return;
+        --t->pending_clears;
+        if (t->ever_bindless && pending_bindless_clears_) --pending_bindless_clears_;
+    }
+    void mark_texture_bindless(Texture& t) {
+        if (t.ever_bindless) return;
+        t.ever_bindless = true;
+        pending_bindless_clears_ += t.pending_clears;
+    }
     bool defer_clear(Texture* t, const TextureViewDesc& v, VkImageAspectFlags aspects, const VkClearValue& value);
     void flush_clears(const Texture* only, const VkImageSubresourceRange* range = nullptr);
     void touch_targets();
@@ -2404,6 +2475,22 @@ private:
     // GPU-only destination, shared by bounded mixed index reads in this command buffer.
     Staging::Alloc mixed_indices_{};
     uint64_t mixed_indices_capacity_ = 0;
+    struct MixedIndexCache {
+        struct Part {
+            uint64_t start = 0, size = 0, revision = 0;
+        };
+        bool valid = false;
+        uint64_t address = 0, size = 0;
+        uint64_t window_address = 0, window_size = 0, mapping_serial = 0;
+        std::vector<uint64_t> pages;
+        std::vector<Part> overlays;
+        void reset() {
+            valid = false;
+            address = size = window_address = window_size = mapping_serial = 0;
+            pages.clear();
+            overlays.clear();
+        }
+    } mixed_indices_cache_;
     uint64_t overlay_revision_ = 0;
     struct MixedRead {
         Staging::Alloc allocation{};
@@ -2851,6 +2938,31 @@ private:
             uint64_t missing_shader = 0, first_clear = 0, drained = 0, last_drained_texture = 0;
             uint32_t missing_word = 0;
         } memo;
+        struct {
+            unsigned stage_attempts = 0, stage_ok = 0;
+            unsigned pub_calls[5]{}, pub_nonempty[5]{};
+            unsigned q_pub_sum = 0, q_copy_sum = 0;
+            unsigned defer_hit = 0, defer_skip_pub_gt1 = 0, defer_fail_can = 0;
+            unsigned defer_fail_match = 0, defer_fail_ver = 0, defer_fail_ord = 0, defer_fail_none = 0, defer_fail_completed = 0;
+            unsigned pub_copy_hit = 0, defer_batch_hit = 0, readback_sync_calls = 0;
+            unsigned retire_wait_calls = 0, prev_defer_wait_calls = 0, guest_wait_calls = 0, cmd_wait_calls = 0;
+            uint64_t pub_copy_wait_ns = 0, pub_copy_cpu_ns = 0;
+            uint64_t readback_wait_ns = 0, readback_cpu_ns = 0, readback_bytes = 0;
+            uint64_t retire_wait_ns = 0, prev_defer_wait_ns = 0, guest_wait_ns = 0, cmd_wait_ns = 0;
+            // 0:busy 1:not_gpu_virt 2:buf_ov 3:raw 4:trace 5:mapped 6:ar_dis 7:ar_inc 8:ar_unmap 9:ar_noent
+            // 10:ov 11:mir 12:vb 13:ubossbo 14:const 15:wb 16:tex_alias 17:stamp
+            unsigned can_fail[18]{};
+            bool has_sample = false;
+            uint64_t sample_serial = 0, sample_total_size = 0;
+            int sample_w = 0, sample_h = 0, sample_fmt = 0, sample_pool_flags = 0;
+            uint32_t sample_mip = 0, sample_layer = 0, sample_layers = 0, sample_pub_cnt = 0, sample_copy_cnt = 0;
+            bool sample_gpu_only = false, sample_buf_ov = false, sample_raw = false, sample_mapped = false, sample_all_owned = false;
+            int sample_vis = -1;
+            bool has_alias = false;
+            uint64_t alias_serial = 0;
+            int alias_w = 0, alias_h = 0, alias_fmt = 0;
+            bool alias_same_pool = false;
+        } fence;
         struct ParticleBinding {
             const char* source = nullptr;
             uint64_t frame = 0, vs = 0, fs = 0, address = 0, bytes = 0, producer = 0, producer_frame = 0;
@@ -3084,6 +3196,7 @@ void Executor::begin() {
     const size_t used_chunks = f.staging.used_chunks();
     mixed_indices_ = {};
     mixed_indices_capacity_ = 0;
+    mixed_indices_cache_.reset();
     mixed_reads_.clear();  // its immutable slices belong to the previous command buffer's staging
     f.staging.reset();
     f.staging.trim(std::max<size_t>(used_chunks, 1), kStagingChunk);
@@ -3410,6 +3523,7 @@ void Executor::prof_gpu_mark(const char* kind, const char* custom) {
         prof_frame_ = frame_;
         prof_marks_.clear();
         prof_closed_ = false;
+        prof_close_pending_ = false;
         vkCmdResetQueryPool(cmd_, prof_pool_, 0, kProfMarks);
     }
     if (prof_closed_) return;
@@ -3687,7 +3801,11 @@ void Executor::retire_texture(Texture& t) {
     std::erase_if(loading_matches_, [&](const auto& b) { return b.texture == &t; });
     // Fuera de run() no queda ninguno (finish los hace); por si acaso, ninguno con una imagen que ya no está.
     pending_clears_.erase(std::remove_if(pending_clears_.begin(), pending_clears_.end(),
-                                         [&](const PendingClear& p) { return p.texture == &t; }),
+                                         [&](const PendingClear& p) {
+                                             if (p.texture != &t) return false;
+                                             note_pending_clear_removed(p.texture);
+                                             return true;
+                                         }),
                           pending_clears_.end());
     if (t.image || t.memory.memory) {
         Retired r;
@@ -4227,7 +4345,14 @@ bool Executor::prepare_command_access(const Command& c) {
         }
         return false;
     }, c);
-    return !hit || wait_submit_fence(deferred_submit_.load(std::memory_order_acquire), UINT64_MAX);
+    if (!hit) return true;
+    const auto t0 = hunt_.probe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool ok = wait_submit_fence(deferred_submit_.load(std::memory_order_acquire), UINT64_MAX);
+    if (hunt_.probe) {
+        ++hunt_.fence.cmd_wait_calls;
+        hunt_.fence.cmd_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return ok;
 }
 
 void Executor::apply(const Command& c) {
@@ -4585,7 +4710,10 @@ void Executor::apply(const Command& c) {
                     vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.queries, q);
                     const bool end = last_stamp_addr_ && v.address == last_stamp_addr_ + 16;
                     if (!end) last_stamp_addr_ = v.address;
-                    if (end && frame_ == prof_frame_ && !prof_closed_ && !in_render_pass_) prof_gpu_mark("fin");
+                    if (end && frame_ == prof_frame_ && !prof_closed_) {
+                        if (!in_render_pass_) prof_gpu_mark("fin");
+                        else prof_close_pending_ = true;
+                    }
                     run_stamps_++;
                     slot.stamps.push_back({q, v.address, end ? stamp_extra_ : 0, end});
                 } else {
@@ -6154,6 +6282,7 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
         }
         clears[i] = it->value;
         clear_aspects[i] = it->range.aspectMask;
+        note_pending_clear_removed(it->texture);
         pending_clears_.erase(it);
         load_clear = true;
         prof_clear_loads_++;
@@ -6302,7 +6431,14 @@ void Executor::end_render_pass() {
     vkCmdEndRenderPass(cmd_);
     // The next pass may be in another submit. Attribute transfers and queue gaps
     // after this boundary separately from work on the attachments.
-    if (prof_frame_ == frame_ && !prof_closed_) prof_gpu_mark("outside", "fuera de pase");
+    if (prof_frame_ == frame_ && !prof_closed_) {
+        if (prof_close_pending_) {
+            prof_close_pending_ = false;
+            prof_gpu_mark("fin");
+        } else {
+            prof_gpu_mark("outside", "fuera de pase");
+        }
+    }
     in_render_pass_ = false;
     work_after_pass_ = false;  // lo grabado hasta aquí, ordenado con lo que venga por la dependencia externa del pase
     if (crumbs_passes_) crumb_end();
@@ -6450,7 +6586,7 @@ bool Executor::defer_clear(Texture* t, const TextureViewDesc& v, VkImageAspectFl
     }
     auto range = spec.range;
     range.aspectMask = aspects;
-    pending_clears_.push_back({t, range, value});
+    add_pending_clear(t, range, value);
     record_texture_write(*t, range, "deferred clear");
     return true;
 }
@@ -6466,6 +6602,7 @@ void Executor::flush_clears(const Texture* only, const VkImageSubresourceRange* 
             pending_clears_[keep++] = p;
             continue;
         }
+        note_pending_clear_removed(p.texture);
         if (!p.texture->image) continue;
         if (in_render_pass_) {
             split_why_ = "borrado diferido hecho aparte";
@@ -7145,7 +7282,7 @@ bool Executor::prepare_contents(Texture& t, PriorContents prior, bool inspect_gu
 
 bool Executor::prepare_shader_view(Texture& t, const TextureViewDesc& v, ViewUse use) {
     if (!ensure_image(t, cmd_)) return true; // the descriptor uses its typed default
-    if (!pending_clears_.empty()) {
+    if (t.pending_clears) {
         const auto range = view_range(t, v, use);
         flush_clears(&t, &range);
     }
@@ -7166,6 +7303,7 @@ bool Executor::prepare_shader_image(const ProgramStage& ps, BoundImage& b) {
             if (m.epoch == sampled_memo_epoch_ && m.key == mkey && m.tex == b.tex && m.smp == b.smp &&
                 (!m.tex || (m.tex->image && m.tex->serial == m.tex_serial &&
                             m.tex->residency.revision == m.tex_revision &&
+                            !m.tex->pending_clears &&
                             !__atomic_load_n(&m.tex->mapping_changed, __ATOMIC_ACQUIRE) &&
                             !__atomic_load_n(&m.tex->pending_texel_writes, __ATOMIC_ACQUIRE)))) {
                 b.view = m.view;
@@ -7416,7 +7554,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
     // The memo (bindless_memo_): its key, from what the resolution below reads
     if (g_texel_writes.load(std::memory_order_acquire)) drain_texel_writes();
     const auto pending_writes = g_texel_writes.load(std::memory_order_acquire);
-    const bool clears = !pending_clears_.empty();
+    const bool clears = pending_bindless_clears_ != 0;
     const bool memo_ok = !trace && !loading_armed_ && !clears && !pending_writes && !NVN_FLAG("no_bindless_memo");
     const bool sampled = hunt_.probe && frame_ % kProfileEvery == 0;
     auto& stats = hunt_.memo;
@@ -7425,7 +7563,10 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         stats.trace += trace;
         stats.loading += loading_armed_;
         stats.clears += clears;
-        if (clears && !stats.first_clear) stats.first_clear = pending_clears_.front().texture->serial;
+        if (clears && !stats.first_clear) {
+            for (const PendingClear& p : pending_clears_)
+                if (p.texture->ever_bindless) { stats.first_clear = p.texture->serial; break; }
+        }
         stats.writes += pending_writes != 0;
         stats.pending_max = std::max(stats.pending_max, pending_writes);
         stats.disabled += !trace && !loading_armed_ && !clears && !pending_writes;
@@ -7449,7 +7590,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
     }
     bool any_bindless_ov = false;
     auto save_fast_repeat = [&](VkDescriptorSet set) {
-        if (!fast_repeat_eligible || any_bindless_ov || !set || !pending_clears_.empty()) return;
+        if (!fast_repeat_eligible || any_bindless_ov || !set || pending_bindless_clears_ != 0) return;
         last_bindless_ = {layout, set, bindless_inputs_gen_, copied_rev_now, handle_pool_epoch_, descriptor_epoch_,
                           texture_events_, tex_retire, smp_retire, memo_mapping, pass_rt_gen_};
     };
@@ -7531,8 +7672,8 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
     }
     bool reusable = true;
     auto remember = [&](VkDescriptorSet set) {
-        if (sampled && memo_ok && (!reusable || !pending_clears_.empty())) ++stats.transient;
-        if (!memo_ok || !reusable || !set || !pending_clears_.empty()) return;
+        if (sampled && memo_ok && (!reusable || pending_bindless_clears_ != 0)) ++stats.transient;
+        if (!memo_ok || !reusable || !set || pending_bindless_clears_ != 0) return;
         bindless_memo_[(memo_hash >> 7) % bindless_memo_.size()] = {memo_hash, descriptor_epoch_, texture_events_, memo_mapping, set};
         save_fast_repeat(set);
     };
@@ -7601,6 +7742,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
                     continue;
                 }
                 if (resolve_handle(word, r, t, v, smp, textures.get(), samplers.get())) {
+                    mark_texture_bindless(*t);
                     if (!prepare_shader_view(*t, v, ViewUse::Sampled)) return VK_NULL_HANDLE;
                     if (attachments && t->image) {
                         Texture* source = t;
@@ -9232,7 +9374,7 @@ void Executor::draw(const cmd::Draw& in) {
     const bool writes_storage = plan.writes_storage;
     const bool wants_bindless = plan.wants_bindless;
     const auto& storage = plan.storage;
-    sampled_memo_ok_ = !log_state_ && frame_ != trace_frame_ && !loading_armed_ && pending_clears_.empty() &&
+    sampled_memo_ok_ = !log_state_ && frame_ != trace_frame_ && !loading_armed_ &&
                        g_texel_writes.load(std::memory_order_acquire) == 0 && !NVN_FLAG("check_astc") &&
                        !NVN_FLAG("no_sampled_tex_memo");
     sampled_memo_epoch_ = sampled_memo_ok_ ? compute_sampled_memo_epoch() : 0;
@@ -9754,8 +9896,8 @@ void Executor::draw(const cmd::Draw& in) {
         if (!iv) iv = dummy_view(b.r->texture_type);
         if (!iv) { skip_draw(8); return; }
         const VkSampler sample = memo_hit ? b.vk_sampler : sampler(b.smp);
-        if (!memo_hit && sampled_memo_ok_ && b.memo_slot >= 0 && t == b.memo_tex && (!t || t->image) &&
-            pending_clears_.empty() && g_texel_writes.load(std::memory_order_relaxed) == 0) {
+        if (!memo_hit && sampled_memo_ok_ && b.memo_slot >= 0 && t == b.memo_tex && (!t || (t->image && !t->pending_clears)) &&
+            g_texel_writes.load(std::memory_order_relaxed) == 0) {
             const uint64_t ep = compute_sampled_memo_epoch();
             sampled_memo_epoch_ = ep;
             sampled_tex_memo_[static_cast<size_t>(b.memo_slot)] = {
@@ -11037,6 +11179,37 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
     if (index_window && size >= kMirrorMin) {
         // Keep the guest mirror pristine. Fill the scratch from disjoint sources so a later
         // draw can use different overlays over the same guest bytes, in command order.
+        const bool cacheable = reuse_snapshot && !host && nnsdk::watch::watchable(address, size);
+        const uint64_t mapping_now = cacheable ? g_mapping_serial.load(std::memory_order_acquire) : 0;
+        auto& cache = mixed_indices_cache_;
+        bool pages_collected = false;
+        if (cacheable && cache.valid && mixed_indices_.buffer && cache.address == address && cache.size == size &&
+            cache.window_address == index_window->address && cache.window_size == index_window->size &&
+            cache.mapping_serial == mapping_now && cache.overlays.size() == parts.size() &&
+            std::equal(parts.begin(), parts.end(), cache.overlays.begin(),
+                       [](const auto& part, const MixedIndexCache::Part& saved) {
+                           return part.second == saved.start && part.first->size == saved.size &&
+                                  part.first->revision == saved.revision;
+                       })) {
+            std::vector<std::pair<size_t, size_t>> changed;
+            {
+                std::lock_guard guest_lock(wb_mutex_);
+                nnsdk::watch::collect(address, size, cache.pages, &changed);
+            }
+            pages_collected = true;
+            if (changed.empty()) {
+                *buffer = mixed_indices_.buffer;
+                *offset = mixed_indices_.offset;
+                if (hunt_.detailed()) { ++hunt_.mixed_hits; hunt_.mixed_saved_bytes += size; }
+                return true;
+            }
+        }
+        cache.valid = false;
+        if (cacheable && !pages_collected) {
+            if (cache.address != address || cache.size != size) cache.pages.clear();
+            std::lock_guard guest_lock(wb_mutex_);
+            nnsdk::watch::collect(address, size, cache.pages, nullptr);
+        }
         VkBuffer guest_buf = VK_NULL_HANDLE;
         VkDeviceSize guest_offset = 0;
         if (!find_uma_buffer(index_window->address, index_window->size, 2, &guest_buf, &guest_offset)) {
@@ -11073,6 +11246,17 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
             }
             copy(guest_buf, guest_offset + (at - address), at, end);
             barrier();
+            if (cacheable) {
+                cache.address = address;
+                cache.size = size;
+                cache.window_address = index_window->address;
+                cache.window_size = index_window->size;
+                cache.mapping_serial = mapping_now;
+                cache.overlays.clear();
+                cache.overlays.reserve(parts.size());
+                for (auto [o, start] : parts) cache.overlays.push_back({start, o->size, o->revision});
+                cache.valid = true;
+            }
             *buffer = mixed_indices_.buffer;
             *offset = mixed_indices_.offset;
             if (hunt_.detailed()) ++hunt_.merged_indices;
@@ -13953,6 +14137,7 @@ bool Executor::stage_fence_copy() {
     if (st_.rt.depth == &t) return false;
     for (int i = 0; i < st_.rt.count; ++i)
         if (st_.rt.colors[i] == &t) return false;
+    if (hunt_.probe) ++hunt_.fence.stage_attempts;
     hint.written = false;
     if (!t.image || __atomic_load_n(&t.mapping_changed, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&t.pending_texel_writes, __ATOMIC_ACQUIRE)) return false;
@@ -13982,6 +14167,7 @@ bool Executor::stage_fence_copy() {
     sync_memory(cmd_, transfer_read, later_access); // later writes must not overtake this read
     sync_memory(cmd_, transfer_write, {VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT});
     slot.fence_copy = {t.serial, t.content_version, entry->second, hint.mip, hint.layer, a.data};
+    if (hunt_.probe) ++hunt_.fence.stage_ok;
     return true;
 }
 
@@ -13991,9 +14177,20 @@ bool Executor::publish_fence_copy(TexelReadback& copy, bool& used) {
         if (!staged.data || staged.image != copy.texture->serial || staged.version != copy.texture->content_version ||
             staged.order != copy.order || staged.mip != copy.region.level || staged.layer != copy.region.layer) continue;
         used = true;
+        const auto t0 = std::chrono::steady_clock::now();
         if (vkWaitForFences(vk()->device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t waited_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        prof_gpu_wait_us_ += waited_ns / 1000;
+        g_drop_stats.wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
         copy.data = staged.data;
         copy.publish();
+        if (hunt_.probe) {
+            const auto t2 = std::chrono::steady_clock::now();
+            ++hunt_.fence.pub_copy_hit;
+            hunt_.fence.pub_copy_wait_ns += waited_ns;
+            hunt_.fence.pub_copy_cpu_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
+        }
         slot.fence_copy = {};
         slot.texel_readback.reset();
         slot.texel_readback.trim(0);
@@ -14013,41 +14210,67 @@ bool Executor::touches_deferred(uint64_t address, uint64_t size) const {
 bool Executor::before_guest_access(uint64_t address, uint64_t size) {
     const auto producer = deferred_submit_.load(std::memory_order_acquire);
     if (deferred_failed_.load(std::memory_order_acquire)) return false;
-    return !producer || !touches_deferred(address, size) || wait_submit_fence(producer, UINT64_MAX);
+    if (!producer || !touches_deferred(address, size)) return true;
+    const auto t0 = hunt_.probe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool ok = wait_submit_fence(producer, UINT64_MAX);
+    if (hunt_.probe) {
+        ++hunt_.fence.guest_wait_calls;
+        hunt_.fence.guest_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return ok;
 }
 
 bool Executor::can_defer_texture(Texture& t) {
-    if (!deferred_copies_.empty() || !t.gpu_only_virtual || t.buffer_overlap || __atomic_load_n(&t.raw_alias, __ATOMIC_ACQUIRE) ||
-        frame_ == trace_frame_ || loading_armed_ || vigilar_nan_) return false;
+    auto fail = [&](int code) {
+        if (hunt_.probe && code >= 0 && code < 18) ++hunt_.fence.can_fail[code];
+        return false;
+    };
+    if (!deferred_copies_.empty()) return fail(0);
+    if (!t.gpu_only_virtual) return fail(1);
+    if (t.buffer_overlap) return fail(2);
+    if (__atomic_load_n(&t.raw_alias, __ATOMIC_ACQUIRE)) return fail(3);
+    if (frame_ == trace_frame_ || loading_armed_ || vigilar_nan_) return fail(4);
     auto* pool = g_memory_pools.get(t.desc.pool);
-    if (!pool || __atomic_load_n(&pool->mapped_by_cpu, __ATOMIC_ACQUIRE)) return false;
+    if (!pool || __atomic_load_n(&pool->mapped_by_cpu, __ATOMIC_ACQUIRE)) return fail(5);
     const auto address = reinterpret_cast<uintptr_t>(t.storage);
-    if (!nnsdk::watch::alias_ranges(address, t.layout.total_size(), deferred_ranges_)) return false;
+    int ar_reason = 0;
+    if (!nnsdk::watch::alias_ranges(address, t.layout.total_size(), deferred_ranges_, hunt_.probe ? &ar_reason : nullptr))
+        return fail(ar_reason >= 1 && ar_reason <= 4 ? 5 + ar_reason : 6);
     // These may be read implicitly (including page-sized mirror refreshes) before any
     // new binding is replayed. Retain the synchronous path when ownership overlaps.
-    for (const auto& [base, o] : overlays_) if (touches_deferred(base, o.size)) return false;
-    for (const auto& [base, m] : mirrors_) if (touches_deferred(base, m.size)) return false;
-    for (const auto& r : st_.vertex_buffers) if (touches_deferred(r.address, r.size)) return false;
+    for (const auto& [base, o] : overlays_) if (touches_deferred(base, o.size)) return fail(10);
+    for (const auto& [base, m] : mirrors_) if (touches_deferred(base, m.size)) return fail(11);
+    for (const auto& r : st_.vertex_buffers) if (touches_deferred(r.address, r.size)) return fail(12);
     for (const auto& b : st_.bindings) {
-        for (const auto& r : b.uniforms) if (touches_deferred(r.address, r.size)) return false;
-        for (const auto& r : b.storage) if (touches_deferred(r.address, r.size)) return false;
+        for (const auto& r : b.uniforms) if (touches_deferred(r.address, r.size)) return fail(13);
+        for (const auto& r : b.storage) if (touches_deferred(r.address, r.size)) return fail(13);
     }
     for (const auto* stage : st_.stages)
-        if (stage && touches_deferred(stage->constants, stage->constants_size)) return false;
-    if (st_.compute && touches_deferred(st_.compute->constants, st_.compute->constants_size)) return false;
+        if (stage && touches_deferred(stage->constants, stage->constants_size)) return fail(14);
+    if (st_.compute && touches_deferred(st_.compute->constants, st_.compute->constants_size)) return fail(14);
     {
         std::lock_guard wb(wb_mutex_);
-        for (const auto& w : pending_wb_) if (touches_deferred(w.address, w.size)) return false;
+        for (const auto& w : pending_wb_) if (touches_deferred(w.address, w.size)) return fail(15);
     }
     bool alias = false;
     g_textures.for_each([&](Texture& other) {
-        if (&other != &t && touches_deferred(reinterpret_cast<uintptr_t>(other.storage), other.layout.total_size())) alias = true;
+        if (&other != &t && touches_deferred(reinterpret_cast<uintptr_t>(other.storage), other.layout.total_size())) {
+            alias = true;
+            if (hunt_.probe && !hunt_.fence.has_alias) {
+                hunt_.fence.has_alias = true;
+                hunt_.fence.alias_serial = other.serial;
+                hunt_.fence.alias_w = other.desc.width;
+                hunt_.fence.alias_h = other.desc.height;
+                hunt_.fence.alias_fmt = other.desc.format;
+                hunt_.fence.alias_same_pool = other.desc.pool == t.desc.pool;
+            }
+        }
     });
-    if (alias) return false;
+    if (alias) return fail(16);
     std::lock_guard lock(fence_mutex_);
     for (const auto& f : inflight_)
         if (f.pending)
-            for (const auto& stamp : f.stamps) if (touches_deferred(stamp.address, 16)) return false;
+            for (const auto& stamp : f.stamps) if (touches_deferred(stamp.address, 16)) return fail(17);
     return true;
 }
 
@@ -14077,17 +14300,33 @@ bool Executor::can_defer_batch(const std::vector<TexelReadback>& copies) {
 
 bool Executor::defer_fence_copy(TexelReadback copy) {
     auto& t = *copy.texture;
-    if (!can_defer_texture(t)) return false;
+    if (!can_defer_texture(t)) {
+        if (hunt_.probe) ++hunt_.fence.defer_fail_can;
+        return false;
+    }
     std::lock_guard lock(fence_mutex_);
+    bool saw_image = false, saw_ver_mismatch = false, saw_ord_mismatch = false;
     for (auto& f : inflight_) {
         const auto& s = f.fence_copy;
-        if (!s.data || s.image != t.serial || s.version != t.content_version || s.order != copy.order ||
-            s.mip != copy.region.level || s.layer != copy.region.layer) continue;
-        if (f.submit <= completed_.load(std::memory_order_relaxed)) return false;
+        if (!s.data || s.image != t.serial || s.mip != copy.region.level || s.layer != copy.region.layer) continue;
+        saw_image = true;
+        if (s.version != t.content_version) { saw_ver_mismatch = true; continue; }
+        if (s.order != copy.order) { saw_ord_mismatch = true; continue; }
+        if (f.submit <= completed_.load(std::memory_order_relaxed)) {
+            if (hunt_.probe) ++hunt_.fence.defer_fail_completed;
+            return false;
+        }
         copy.data = s.data;
         deferred_copies_.push_back(copy);
         deferred_submit_.store(f.submit, std::memory_order_release);
+        if (hunt_.probe) ++hunt_.fence.defer_hit;
         return true;
+    }
+    if (hunt_.probe) {
+        ++hunt_.fence.defer_fail_match;
+        if (saw_ver_mismatch) ++hunt_.fence.defer_fail_ver;
+        else if (saw_ord_mismatch) ++hunt_.fence.defer_fail_ord;
+        else if (!saw_image) ++hunt_.fence.defer_fail_none;
     }
     return false;
 }
@@ -14105,7 +14344,13 @@ bool Executor::retire_fence_copy(bool wait) {
     if (deferred_copies_.empty()) return true;
     if (const auto submit = deferred_submit_.load(std::memory_order_acquire)) {
         if (!wait) return true;
-        if (!wait_submit_fence(submit, UINT64_MAX)) return false;
+        const auto t0 = hunt_.probe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool ok = wait_submit_fence(submit, UINT64_MAX);
+        if (hunt_.probe) {
+            ++hunt_.fence.retire_wait_calls;
+            hunt_.fence.retire_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        }
+        if (!ok) return false;
     }
     if (deferred_failed_) {
         // Keep the level and its physical mappings dirty for a subsequent retry.
@@ -14141,6 +14386,7 @@ bool Executor::retire_fence_copy(bool wait) {
 bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibility, void* sync, uint64_t ticket) {
     if (!virtual_pending_.load(std::memory_order_acquire)) return true;
     std::lock_guard lock(g_mutex);
+    if (hunt_.probe) ++hunt_.fence.pub_calls[static_cast<int>(visibility)];
     if (!retire_fence_copy(visibility != Visibility::Submission)) return false;
     const bool retry = deferred_failed_.load(std::memory_order_acquire);
     if (retry) {
@@ -14175,7 +14421,7 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
                     (backing && !backing->has_cpu_backing(t->desc.offset, t->layout.total_size())))) continue;
             }
             published.emplace_back(pool->first, t);
-            if (!standalone_fence || !pending_clears_.empty() ||
+            if (!standalone_fence || t->pending_clears != 0 ||
                 __atomic_load_n(&t->pending_texel_writes, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&t->mapping_changed, __ATOMIC_ACQUIRE)) {
                 if (!prepare_texel_readback(*t)) { finish(); return false; }
@@ -14201,6 +14447,36 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
         }
     }
     if (published.empty()) return !retry;
+    if (hunt_.probe) {
+        ++hunt_.fence.pub_nonempty[static_cast<int>(visibility)];
+        if (visibility == Visibility::QueueFence || visibility == Visibility::CpuFence) {
+            hunt_.fence.q_pub_sum += static_cast<unsigned>(published.size());
+            hunt_.fence.q_copy_sum += static_cast<unsigned>(copies.size());
+        }
+        if (!hunt_.fence.has_sample && !copies.empty()) {
+            const auto& c = copies.front();
+            const Texture& st = *c.texture;
+            const auto* bp = g_memory_pools.get(st.desc.pool);
+            hunt_.fence.has_sample = true;
+            hunt_.fence.sample_vis = static_cast<int>(visibility);
+            hunt_.fence.sample_serial = st.serial;
+            hunt_.fence.sample_total_size = st.layout.total_size();
+            hunt_.fence.sample_w = st.desc.width;
+            hunt_.fence.sample_h = st.desc.height;
+            hunt_.fence.sample_fmt = st.desc.format;
+            hunt_.fence.sample_pool_flags = bp ? bp->flags : -1;
+            hunt_.fence.sample_mip = c.region.level;
+            hunt_.fence.sample_layer = c.region.layer;
+            hunt_.fence.sample_layers = c.region.layers;
+            hunt_.fence.sample_pub_cnt = static_cast<uint32_t>(published.size());
+            hunt_.fence.sample_copy_cnt = static_cast<uint32_t>(copies.size());
+            hunt_.fence.sample_gpu_only = st.gpu_only_virtual;
+            hunt_.fence.sample_buf_ov = st.buffer_overlap;
+            hunt_.fence.sample_raw = __atomic_load_n(&st.raw_alias, __ATOMIC_ACQUIRE);
+            hunt_.fence.sample_mapped = bp && __atomic_load_n(&bp->mapped_by_cpu, __ATOMIC_ACQUIRE);
+            hunt_.fence.sample_all_owned = all_levels_owned;
+        }
+    }
     // Different virtual images can cover the same physical bytes.
     std::stable_sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
     bool used = false;
@@ -14209,13 +14485,24 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
         deferred_sync_ = sync;
         deferred_ticket_ = ticket;
     }
-    if (predictable && visibility == Visibility::QueueFence && published.size() == 1 && defer_fence_copy(copies.front())) {
-        const auto& c = copies.front();
-        fence_hint_ = {c.texture, c.region.level, c.region.layer, frame_};
-        return true;
+    if (predictable && visibility == Visibility::QueueFence) {
+        if (published.size() != 1) {
+            if (hunt_.probe) ++hunt_.fence.defer_skip_pub_gt1;
+        } else if (defer_fence_copy(copies.front())) {
+            const auto& c = copies.front();
+            fence_hint_ = {c.texture, c.region.level, c.region.layer, frame_};
+            return true;
+        }
     }
-    if (!copies.empty() && deferred_submit_.load(std::memory_order_acquire) &&
-        !wait_submit_fence(deferred_submit_.load(), UINT64_MAX)) return false;
+    if (!copies.empty() && deferred_submit_.load(std::memory_order_acquire)) {
+        const auto t0 = hunt_.probe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const bool ok = wait_submit_fence(deferred_submit_.load(), UINT64_MAX);
+        if (hunt_.probe) {
+            ++hunt_.fence.prev_defer_wait_calls;
+            hunt_.fence.prev_defer_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        }
+        if (!ok) return false;
+    }
     if (predictable && !publish_fence_copy(copies.front(), used)) return false;
     const auto next_hint = predictable ? decltype(fence_hint_){copies.front().texture, copies.front().region.level,
                                                                copies.front().region.layer, frame_}
@@ -14224,7 +14511,10 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
                              !copies.empty() && can_defer_batch(copies);
     if (!used && !readback_texels(copies, defer_batch)) return false;
     if (standalone_fence) fence_hint_ = next_hint;
-    if (defer_batch && !deferred_copies_.empty()) return true;
+    if (defer_batch && !deferred_copies_.empty()) {
+        if (hunt_.probe) ++hunt_.fence.defer_batch_hit;
+        return true;
+    }
     finish(); // preparation can release the last image-owned mip
     for (const auto& [pool_key, texture] : published) {
         auto it = virtual_writes_.find(pool_key);
@@ -14309,11 +14599,23 @@ bool Executor::readback_texels(std::vector<TexelReadback>& copies, bool defer) {
                 return true;
             }
         }
+        const auto t0 = std::chrono::steady_clock::now();
         if (submitted_.load() == previous || vkWaitForFences(vk()->device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
             NVN_LOG("GPU texture readback did not complete\n");
             return false;
         }
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t waited_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        prof_gpu_wait_us_ += waited_ns / 1000;
+        g_drop_stats.wait_ns.fetch_add(waited_ns, std::memory_order_relaxed);
         for (; first < stop; ++first) copies[first].publish();
+        if (hunt_.probe) {
+            const auto t2 = std::chrono::steady_clock::now();
+            ++hunt_.fence.readback_sync_calls;
+            hunt_.fence.readback_bytes += bytes;
+            hunt_.fence.readback_wait_ns += waited_ns;
+            hunt_.fence.readback_cpu_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
+        }
         // The fence and host copies are complete. Other slots can reuse these cached blocks.
         slot.fence_copy = {};
         slot.texel_readback.reset();
@@ -14490,7 +14792,14 @@ public:
         Executor::FlushedRanges flushed;
         flushed.swap(pending_flushes_);
         if (!flushed.empty()) last_flush_ticket_ = ticket;
-        if (host_sync) sync_signal_at(host_sync, ticket);
+        if (host_sync) {
+            sync_signal_at(host_sync, ticket);
+            if (g_hunt_probe_active.load(std::memory_order_relaxed)) {
+                g_hunt_sync.host_submits.fetch_add(1, std::memory_order_relaxed);
+                host_sync_tickets_.insert(ticket);
+                while (host_sync_tickets_.size() > 256) host_sync_tickets_.erase(host_sync_tickets_.begin());
+            }
+        }
         for (const CommandList* list : lists)  // los NVNsync de dentro de las listas: este envío
             for (const Command& c : list->commands)
                 if (const auto* f = std::get_if<cmd::FenceSync>(&c)) sync_signal_at(f->sync, ticket);
@@ -14514,7 +14823,16 @@ public:
             return;
         }
         start_locked();
-        done_cv_.wait(lock, [&] { return presents_pending_ < 2; });  // dos frames por delante como mucho
+        if (presents_pending_ >= 2 && g_hunt_probe_active.load(std::memory_order_relaxed)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            done_cv_.wait(lock, [&] { return presents_pending_ < 2; });  // dos frames por delante como mucho
+            g_hunt_sync.present_wait_calls.fetch_add(1, std::memory_order_relaxed);
+            g_hunt_sync.present_wait_ns.fetch_add(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                std::memory_order_relaxed);
+        } else {
+            done_cv_.wait(lock, [&] { return presents_pending_ < 2; });  // dos frames por delante como mucho
+        }
         presents_pending_++;
         jobs_.push_back({{}, &w, index, 0});
         work_cv_.notify_one();
@@ -14564,19 +14882,69 @@ public:
     }
     // true si el envío ya se reprodujo y la GPU lo terminó (o termina antes del plazo).
     bool wait(uint64_t ticket, uint64_t timeout_ns) {
+        const bool probe = g_hunt_probe_active.load(std::memory_order_relaxed);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(std::min<uint64_t>(timeout_ns, 1ull << 62));
         uint64_t gpu = 0;
+        bool is_host = false;
         {
             std::unique_lock lock(m_);
             if (on_worker()) drain_submits_inline_locked(lock, ticket);
-            if (!done_cv_.wait_until(lock, deadline, [&] { return done_ >= ticket; })) return false;
+            if (probe) is_host = host_sync_tickets_.count(ticket) != 0;
+            const bool need_q = done_ < ticket;
+            const auto t0 = (probe && need_q && timeout_ns > 0) ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (!done_cv_.wait_until(lock, deadline, [&] { return done_ >= ticket; })) {
+                if (probe) {
+                    if (timeout_ns == 0) {
+                        g_hunt_sync.wait_poll_calls.fetch_add(1, std::memory_order_relaxed);
+                        g_hunt_sync.wait_poll_miss.fetch_add(1, std::memory_order_relaxed);
+                    } else if (need_q) {
+                        g_hunt_sync.wait_queue_calls.fetch_add(1, std::memory_order_relaxed);
+                        g_hunt_sync.wait_queue_ns.fetch_add(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                            std::memory_order_relaxed);
+                    }
+                }
+                return false;
+            }
+            if (probe && need_q && timeout_ns > 0) {
+                g_hunt_sync.wait_queue_calls.fetch_add(1, std::memory_order_relaxed);
+                g_hunt_sync.wait_queue_ns.fetch_add(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count(),
+                    std::memory_order_relaxed);
+            }
             auto it = gpu_submit_.lower_bound(ticket);  // los viejos se olvidan: uno posterior también vale
             gpu = it != gpu_submit_.end() ? it->second : gpu_submit_.empty() ? 0 : gpu_submit_.rbegin()->second;
         }
         if (!gpu) return true;
         const auto now = std::chrono::steady_clock::now();
         const uint64_t left = now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-        return g_executor.wait_submit(gpu, left);
+        if (!probe) return g_executor.wait_submit(gpu, left);
+        if (timeout_ns == 0) {
+            const bool ok = g_executor.wait_submit(gpu, 0);
+            g_hunt_sync.wait_poll_calls.fetch_add(1, std::memory_order_relaxed);
+            if (!ok) g_hunt_sync.wait_poll_miss.fetch_add(1, std::memory_order_relaxed);
+            return ok;
+        }
+        const uint64_t latest = g_executor.last_submit();
+        const auto t1 = std::chrono::steady_clock::now();
+        const bool ok = g_executor.wait_submit(gpu, left);
+        const uint64_t dt = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t1).count();
+        g_hunt_sync.wait_gpu_calls.fetch_add(1, std::memory_order_relaxed);
+        g_hunt_sync.wait_gpu_ns.fetch_add(dt, std::memory_order_relaxed);
+        if (is_host) {
+            g_hunt_sync.wait_host_gpu_calls.fetch_add(1, std::memory_order_relaxed);
+            g_hunt_sync.wait_host_gpu_ns.fetch_add(dt, std::memory_order_relaxed);
+        }
+        if (latest <= gpu) g_hunt_sync.wait_gpu_gap0.fetch_add(1, std::memory_order_relaxed);
+        else g_hunt_sync.wait_gpu_gap_sum.fetch_add(latest - gpu, std::memory_order_relaxed);
+        if (dt >= 1'000'000 && !g_hunt_sync.has_wait_thread.exchange(true, std::memory_order_relaxed)) {
+            char name[24] = {};
+#if defined(__ANDROID__) || defined(__linux__)
+            pthread_getname_np(pthread_self(), name, sizeof name);
+#endif
+            memcpy(g_hunt_sync.wait_thread, name, sizeof g_hunt_sync.wait_thread);
+        }
+        return ok;
     }
     void drain() {
         std::unique_lock lock(m_);
@@ -14691,6 +15059,7 @@ private:
     uint64_t last_flush_ticket_ = 0;
     std::deque<std::pair<uint64_t, CommandList*>> garbage_;  // (último ticket encolado al soltarla, lista)
     std::map<uint64_t, uint64_t> gpu_submit_;                 // ticket -> envío de Vulkan
+    std::set<uint64_t> host_sync_tickets_;
     uint64_t queued_ = 0, done_ = 0;
     int presents_pending_ = 0;
     bool busy_ = false, started_ = false;
@@ -14752,10 +15121,77 @@ void Executor::log_hunt_probe() const {
                 (unsigned long long)b.texture, (unsigned long long)b.version, b.width, b.height, b.mip, b.layer,
                 (unsigned long long)b.sampler, b.dummy);
     }
+    const auto& fn = h.fence;
+    static constexpr const char* kCanFailNames[18] = {
+        "busy", "not_gpu_virt", "buf_ov", "raw", "trace", "mapped", "ar_dis", "ar_inc", "ar_unmap", "ar_noent",
+        "ov", "mir", "vb", "ubossbo", "const", "wb", "tex_alias", "stamp"};
+    std::string cf;
+    for (int i = 0; i < 18; ++i)
+        if (fn.can_fail[i]) cf += " " + std::string(kCanFailNames[i]) + "=" + std::to_string(fn.can_fail[i]);
+    NVN_LOG("hunt fence frame=%llu stage=%u/%u pub=%u/%u/%u/%u/%u nonempty=%u/%u/%u/%u/%u q_pub=%u q_copy=%u "
+            "defer_hit=%u defer_batch=%u pub_copy=%u rb_sync=%u(%.1fMB) "
+            "fail_gt1=%u fail_can=%u fail_match=%u(ver=%u ord=%u none=%u) fail_done=%u\n",
+            (unsigned long long)frame_, fn.stage_ok, fn.stage_attempts,
+            fn.pub_calls[0], fn.pub_calls[1], fn.pub_calls[2], fn.pub_calls[3], fn.pub_calls[4],
+            fn.pub_nonempty[0], fn.pub_nonempty[1], fn.pub_nonempty[2], fn.pub_nonempty[3], fn.pub_nonempty[4],
+            fn.q_pub_sum, fn.q_copy_sum, fn.defer_hit, fn.defer_batch_hit, fn.pub_copy_hit,
+            fn.readback_sync_calls, fn.readback_bytes / 1048576.0,
+            fn.defer_skip_pub_gt1, fn.defer_fail_can, fn.defer_fail_match,
+            fn.defer_fail_ver, fn.defer_fail_ord, fn.defer_fail_none, fn.defer_fail_completed);
+    NVN_LOG("hunt fence time frame=%llu wait_ms/f: pub_copy=%.2f rb=%.2f retire=%.2f(%u) prev_def=%.2f(%u) guest=%.2f(%u) cmd=%.2f(%u) | "
+            "cpu_ms/f: pub_copy=%.2f rb=%.2f note_comp=%.2f(%llu) | can_fail:%s\n",
+            (unsigned long long)frame_,
+            fn.pub_copy_wait_ns * ms, fn.readback_wait_ns * ms,
+            fn.retire_wait_ns * ms, fn.retire_wait_calls,
+            fn.prev_defer_wait_ns * ms, fn.prev_defer_wait_calls,
+            fn.guest_wait_ns * ms, fn.guest_wait_calls,
+            fn.cmd_wait_ns * ms, fn.cmd_wait_calls,
+            fn.pub_copy_cpu_ns * ms, fn.readback_cpu_ns * ms,
+            g_hunt_sync.note_comp_pub_ns.load(std::memory_order_relaxed) * ms,
+            (unsigned long long)g_hunt_sync.note_comp_pub_calls.load(std::memory_order_relaxed),
+            cf.empty() ? " none" : cf.c_str());
+    if (fn.has_sample) {
+        NVN_LOG("hunt fence sample frame=%llu vis=%d serial=%llu %dx%d fmt=0x%x mip=%u layer=%u+%u total=%lluKB "
+                "pool_flags=0x%x gpu_only=%d buf_ov=%d raw=%d mapped=%d all_owned=%d pub_cnt=%u copy_cnt=%u\n",
+                (unsigned long long)frame_, fn.sample_vis, (unsigned long long)fn.sample_serial,
+                fn.sample_w, fn.sample_h, fn.sample_fmt, fn.sample_mip, fn.sample_layer, fn.sample_layers,
+                (unsigned long long)(fn.sample_total_size >> 10), fn.sample_pool_flags,
+                fn.sample_gpu_only, fn.sample_buf_ov, fn.sample_raw, fn.sample_mapped, fn.sample_all_owned,
+                fn.sample_pub_cnt, fn.sample_copy_cnt);
+    }
+    if (fn.has_alias) {
+        NVN_LOG("hunt fence alias frame=%llu other_serial=%llu %dx%d fmt=0x%x same_pool=%d\n",
+                (unsigned long long)frame_, (unsigned long long)fn.alias_serial,
+                fn.alias_w, fn.alias_h, fn.alias_fmt, fn.alias_same_pool);
+    }
+    const uint64_t gm_w = g_executor_lock_waits.load(std::memory_order_relaxed) - g_hunt_sync.gmutex_waits0.load(std::memory_order_relaxed);
+    const uint64_t gm_ns = g_executor_lock_wait_ns.load(std::memory_order_relaxed) - g_hunt_sync.gmutex_wait_ns0.load(std::memory_order_relaxed);
+    NVN_LOG("hunt sync frame=%llu host_sub=%llu poll=%llu(miss=%llu) wait_q=%llu(%.2fms/f) "
+            "wait_gpu=%llu(%.2fms/f) wait_host_gpu=%llu(%.2fms/f) gap0=%llu gap_sum=%llu "
+            "present_wait=%llu(%.2fms/f) wait_idle=%llu(%.2fms/f) gmutex=%llu(%.2fms/f) thr=%s\n",
+            (unsigned long long)frame_,
+            (unsigned long long)g_hunt_sync.host_submits.load(std::memory_order_relaxed),
+            (unsigned long long)g_hunt_sync.wait_poll_calls.load(std::memory_order_relaxed),
+            (unsigned long long)g_hunt_sync.wait_poll_miss.load(std::memory_order_relaxed),
+            (unsigned long long)g_hunt_sync.wait_queue_calls.load(std::memory_order_relaxed),
+            g_hunt_sync.wait_queue_ns.load(std::memory_order_relaxed) * ms,
+            (unsigned long long)g_hunt_sync.wait_gpu_calls.load(std::memory_order_relaxed),
+            g_hunt_sync.wait_gpu_ns.load(std::memory_order_relaxed) * ms,
+            (unsigned long long)g_hunt_sync.wait_host_gpu_calls.load(std::memory_order_relaxed),
+            g_hunt_sync.wait_host_gpu_ns.load(std::memory_order_relaxed) * ms,
+            (unsigned long long)g_hunt_sync.wait_gpu_gap0.load(std::memory_order_relaxed),
+            (unsigned long long)g_hunt_sync.wait_gpu_gap_sum.load(std::memory_order_relaxed),
+            (unsigned long long)g_hunt_sync.present_wait_calls.load(std::memory_order_relaxed),
+            g_hunt_sync.present_wait_ns.load(std::memory_order_relaxed) * ms,
+            (unsigned long long)g_hunt_sync.wait_idle_calls.load(std::memory_order_relaxed),
+            g_hunt_sync.wait_idle_ns.load(std::memory_order_relaxed) * ms,
+            (unsigned long long)gm_w, gm_ns * ms,
+            g_hunt_sync.wait_thread[0] ? g_hunt_sync.wait_thread : "-");
 }
 
 void Executor::hunt_frame(const HuntPresentTimes* times) {
     if (!times) {
+        g_hunt_probe_active.store(false, std::memory_order_relaxed);
         if (hunt_.start_ns) hunt_ = {};
         return;
     }
@@ -14810,6 +15246,8 @@ void Executor::hunt_frame(const HuntPresentTimes* times) {
     }
     h = {};
     h.probe = times->probe;
+    g_hunt_probe_active.store(h.probe, std::memory_order_relaxed);
+    if (h.probe) g_hunt_sync.reset();
     h.start_ns = h.last_ns = now;
     h.first_frame = frame_ + 1;
     h.stages.draws.random = uint32_t(h.first_frame);

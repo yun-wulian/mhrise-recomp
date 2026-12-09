@@ -332,19 +332,31 @@ void virtual_mapped(uintptr_t address, size_t size, uintptr_t heap) {
     complete_alias_map=false; // a remap without a registered destination cannot certify physical aliases
 }
 
-bool alias_ranges(uintptr_t address, size_t size, std::vector<std::pair<uintptr_t, size_t>>& ranges) {
+bool alias_ranges(uintptr_t address, size_t size, std::vector<std::pair<uintptr_t, size_t>>& ranges, int* fail_reason) {
     ranges.clear();
-    if (!g_enabled || !size || size > UINTPTR_MAX - address) return false;
+    if (!g_enabled || !size || size > UINTPTR_MAX - address) {
+        if (fail_reason) *fail_reason = 1;
+        return false;
+    }
     std::vector<uintptr_t> pages;
     {
         Lock lock;
-        if (!complete_alias_map) return false;
+        if (!complete_alias_map) {
+            if (fail_reason) *fail_reason = 2;
+            return false;
+        }
         for (uintptr_t a = address & ~(kPage - 1); a < address + size; a += kPage) {
             bool virt = false;
             const auto h = heap_page(a, &virt);
-            if (h < 0 || !virt) return false;
+            if (h < 0 || !virt) {
+                if (fail_reason) *fail_reason = 3;
+                return false;
+            }
             const auto it = g_aliases->find(h);
-            if (it == g_aliases->end()) return false;
+            if (it == g_aliases->end()) {
+                if (fail_reason) *fail_reason = 4;
+                return false;
+            }
             pages.push_back(heap_address(h));
             pages.insert(pages.end(), it->second.begin(), it->second.end());
         }

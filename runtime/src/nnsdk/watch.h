@@ -30,7 +30,8 @@ void before_cpu_write(uintptr_t address, size_t size);
 bool watchable(uintptr_t address, size_t size);
 // All CPU addresses of a fully backed virtual allocation. A missing or ambiguous
 // mapping makes the result unusable for excluding a pending memory dependency.
-bool alias_ranges(uintptr_t address, size_t size, std::vector<std::pair<uintptr_t, size_t>>& ranges);
+bool alias_ranges(uintptr_t address, size_t size, std::vector<std::pair<uintptr_t, size_t>>& ranges,
+                  int* fail_reason = nullptr);
 // Las páginas de 4 KB de [address, address + size) que cambiaron desde la última llamada con estas claves (keys: una
 // por página, del que llama; vacío la primera vez): quedan cerradas y se devuelven en tramos (offset, bytes) desde
 // address, para copiarlas justo después. Con allow_hot_open, las páginas que cambian repetidamente se mantienen
