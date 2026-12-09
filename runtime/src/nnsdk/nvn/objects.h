@@ -197,6 +197,7 @@ struct Texture {
     // y otra vez (vídeo: saltaría en cada página de cada frame; la huella muestreada ya lo ve).
     bool no_watch = false;
     uint8_t watch_rewrites = 0;  // cambios seguidos con más de media textura escrita
+    size_t watch_offset = 0, watch_size = 0;  // contiguous physical-backed subrange watched in storage
     std::vector<uint64_t> watch_keys;
     uint64_t watch_submit = ~uint64_t{0};
     uint64_t view_memo_serial = 0;
@@ -267,6 +268,8 @@ struct DescriptorPool {
     int count = 0;
     std::vector<TexturePoolEntry> textures;  // pool de texturas: id -> textura + vista
     std::vector<ResourceRef<Sampler>> samplers;
+    std::atomic<uint64_t> texture_revision{1};
+    std::atomic<uint64_t> sampler_revision{1};
     // RegisterTexture may run on the resource thread while NvnSubmit resolves a handle.
     // A binding owns a copy of both the image identity and its registered view.
     TexturePoolEntry texture_at(uint32_t id) const {
@@ -277,6 +280,7 @@ struct DescriptorPool {
         std::lock_guard lock(entries_mutex);
         textures[id] = entry;
         texture_snapshot_.reset();
+        texture_revision.fetch_add(1, std::memory_order_release);
     }
     // One descriptor table per draw. Registrations publish a fresh snapshot on
     // the next read; each entry still checks the resource's current generation.
@@ -438,6 +442,8 @@ struct DropStats {
     std::atomic<uint64_t> uma_ib_hits{0}, uma_ib_fallbacks{0};
     std::atomic<uint64_t> uma_ssbo_hits{0}, uma_ssbo_fallbacks{0};
     std::atomic<uint64_t> uma_cmd_waits{0};
+    std::atomic<uint64_t> draws{0}, dispatches{0};
+    std::atomic<bool> elgado_tweaks{false};
 };
 extern DropStats g_drop_stats;
 inline void note_max(std::atomic<uint64_t>& a, uint64_t v) {

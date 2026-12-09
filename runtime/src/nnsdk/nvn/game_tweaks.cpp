@@ -40,6 +40,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/objects.h"
 #include "nnsdk/nvn/vk.h"
 #include "nnsdk/runtime.h"
 
@@ -85,6 +86,199 @@ constexpr size_t kDynamicShadowSetter = 0x7930a18;  // void (Renderer*, bool)
 // GPU occlusion culling: UseGpuOcclusionCulling, byte +0x1d of the object behind GOT main+0x12674d08 (the loader fills
 // the entry: entry -> global variable -> object; get_ thunk main+0x72874)
 constexpr size_t kOcclusionGot = 0x12674d08;
+
+// TDB71 metadata and managed singleton anchors in MH Rise 16.0.1 main:
+constexpr size_t kTdbRva = 0xd9bdd38;
+constexpr size_t kTdbTypesRva = 0xd9be038;
+constexpr size_t kTdbMethodsRva = 0xea87958;
+constexpr size_t kAnchorUpdateMethod = 225661, kAnchorUpdateRva = 0x5b79bbc;
+constexpr size_t kAnchorInstanceMethod = 222817, kAnchorInstanceRva = 0x2629f0;  // SnowSingletonBehaviorRoot<snow.player.PlayerManager>::get_Instance
+constexpr size_t kVillageGetInstanceMethod = 774164;  // SnowSingletonBehaviorRoot<snow.VillageAreaManager>::get_Instance
+constexpr size_t kQuestGetInstanceMethod = 23944;     // SnowSingletonBehaviorRoot<snow.QuestManager>::get_Instance
+constexpr uint32_t kPlayerManagerTypeId = 65685;      // snow.player.PlayerManager
+constexpr uint32_t kMasterPlayerDataTypeId = 180088;  // snow.player.PlayerManager.MasterPlayerData
+constexpr uint32_t kVillageManagerTypeId = 45818;     // snow.VillageAreaManager
+constexpr uint32_t kQuestManagerTypeId = 164478;      // snow.QuestManager
+constexpr size_t kFieldPlayerListPrivate = 0x10;      // snow.player.PlayerBase[]
+constexpr size_t kFieldMasterData = 0x58;             // MasterPlayerData
+constexpr size_t kFieldMasterPlayerId = 0x0;          // snow.player.PlayerIndex (byte)
+constexpr size_t kFieldCurrentAreaNo = 0x14;          // snow.stage.StageDef.AreaNoType (No06 = 6 = V02_Square / Elgado)
+constexpr size_t kFieldIsLoadedAreaScene = 0x1e;      // System.Boolean
+constexpr size_t kFieldCurrentVillageNo = 0x84;       // snow.VillageDefine.VillageNo (Village01 = 1, Village02 = 2)
+constexpr size_t kFieldQuestStatus = 0xc0;            // snow.QuestManager.Status (0 = None, 1 = Ready, >= 2 = active quest)
+
+struct SingletonSlot {
+    size_t got_rva = 0;
+    size_t field_off = 0;
+    bool valid = false;
+};
+
+int32_t tdb_encoded_method(const uint8_t* base, size_t method_id) {
+    int32_t v = 0;
+    memcpy(&v, base + kTdbMethodsRva + method_id * 12 + 8, sizeof v);
+    return v;
+}
+
+bool decode_singleton_getter(const uint8_t* base, size_t method_rva, SingletonSlot& out) {
+    const size_t main_size = nnsdk::host().main_size;
+    if ((method_rva & 3u) != 0 || method_rva + 16 > main_size) return false;
+    uint32_t w[4];
+    memcpy(w, base + method_rva, sizeof w);
+    if ((w[0] & 0x9F00001Fu) != 0x90000008u || (w[1] & 0xFFC003FFu) != 0xF9400108u ||
+        (w[2] & 0xFFC003FFu) != 0xF9400100u || w[3] != 0xD65F03C0u)
+        return false;
+    const uint32_t immlo = (w[0] >> 29) & 3u;
+    const uint32_t immhi = (w[0] >> 5) & 0x7FFFFu;
+    int32_t imm21 = static_cast<int32_t>((immhi << 2) | immlo);
+    imm21 = (imm21 << 11) >> 11;
+    const int64_t page = static_cast<int64_t>(method_rva & ~size_t{0xFFFu}) + (static_cast<int64_t>(imm21) << 12);
+    if (page < 0) return false;
+    const size_t got_rva = static_cast<size_t>(page) + ((w[1] >> 10) & 0xFFFu) * 8u;
+    if (got_rva + 8 > main_size) return false;
+    out = {got_rva, ((w[2] >> 10) & 0xFFFu) * 8u, true};
+    return true;
+}
+
+uintptr_t read_singleton(const uint8_t* base, const SingletonSlot& slot) {
+    if (!slot.valid) return 0;
+    const uint64_t block = *reinterpret_cast<const volatile uint64_t*>(base + slot.got_rva);
+    if (!block || (block & 7u) != 0) return 0;
+    const uint64_t obj = *reinterpret_cast<const volatile uint64_t*>(block + slot.field_off);
+    return (obj & 7u) == 0 ? static_cast<uintptr_t>(obj) : 0;
+}
+
+template <typename T>
+bool read_managed_field(const uint8_t* base, uintptr_t obj, uint32_t expected_type_id, size_t rel_off, T* out) {
+    if (!obj || (obj & 7u) != 0) return false;
+    const uintptr_t class_info = *reinterpret_cast<const volatile uintptr_t*>(obj);
+    if (!class_info || (class_info & 7u) != 0) return false;
+    const uintptr_t type_row = reinterpret_cast<uintptr_t>(base + kTdbTypesRva + 72ull * expected_type_id);
+    if (*reinterpret_cast<const volatile uintptr_t*>(class_info) != type_row) return false;
+    const uint32_t obj_size = *reinterpret_cast<const volatile uint32_t*>(type_row + 20);
+    const uintptr_t vt = *reinterpret_cast<const volatile uintptr_t*>(type_row + 64);
+    const int32_t base_off = vt ? *reinterpret_cast<const volatile int32_t*>(vt - 8) : 0;
+    const int64_t off = int64_t{base_off} + static_cast<int64_t>(rel_off);
+    if (off < 16 || static_cast<uint64_t>(off) + sizeof(T) > obj_size) return false;
+    *out = *reinterpret_cast<const volatile T*>(obj + off);
+    return true;
+}
+
+bool has_spawned_master_player(const uint8_t* base, const SingletonSlot& player_slot) {
+    const uintptr_t pm = read_singleton(base, player_slot);
+    if (!pm) return false;
+    uintptr_t master_data = 0, player_list = 0;
+    if (!read_managed_field<uintptr_t>(base, pm, kPlayerManagerTypeId, kFieldMasterData, &master_data) ||
+        !read_managed_field<uintptr_t>(base, pm, kPlayerManagerTypeId, kFieldPlayerListPrivate, &player_list))
+        return false;
+    uint8_t player_id = 0xff;
+    if (!read_managed_field<uint8_t>(base, master_data, kMasterPlayerDataTypeId, kFieldMasterPlayerId, &player_id))
+        return false;
+    if (!player_list || (player_list & 7u) != 0 || *reinterpret_cast<const volatile uintptr_t*>(player_list) == 0)
+        return false;
+    const uint32_t rank = *reinterpret_cast<const volatile uint32_t*>(player_list + 0x18);
+    const uint32_t len = *reinterpret_cast<const volatile uint32_t*>(player_list + 0x1c);
+    if (rank >= 2 || len == 0 || len > 16 || player_id >= len) return false;
+    const uintptr_t player = *reinterpret_cast<const volatile uintptr_t*>(player_list + 0x20 + size_t{player_id} * 8u);
+    return player != 0 && (player & 7u) == 0;
+}
+
+template <typename T>
+T* object_at(const uint8_t* base, size_t pointer);
+
+struct SceneContext {
+    int32_t village_no = 0;
+    int32_t area_no = -1;
+    int32_t quest_status = 0;
+    uint8_t area_loaded = 0;
+    bool has_player = false;
+    bool loading = true;
+    bool elgado_outpost = false;
+    bool allow_shadow_setter = false;
+};
+
+SceneContext detect_scene(const uint8_t* base) {
+    SceneContext ctx{};
+    uint8_t* renderer = object_at<uint8_t>(base, kRendererPointer);
+    const float img_rate = renderer ? *reinterpret_cast<const volatile float*>(renderer + 0x1a78) : 0.0f;
+    const float cull_cur = renderer ? *reinterpret_cast<const volatile float*>(renderer + 0x1a30) : 65536.0f;
+    const bool renderer_loading = !renderer || img_rate < 0.2f || !(cull_cur > 0.5f && cull_cur < 1000.0f);
+
+    if (NVN_FLAG("force_elgado_tweaks")) {
+        ctx.loading = renderer_loading;
+        ctx.elgado_outpost = !renderer_loading;
+        ctx.allow_shadow_setter = !renderer_loading;
+        return ctx;
+    }
+    static bool checked = false, ok = false;
+    static SingletonSlot s_player{}, s_village{}, s_quest{};
+    if (!checked) {
+        const size_t main_size = nnsdk::host().main_size;
+        const uint8_t kSig[8] = {'T', 'D', 'B', 0, 71, 0, 0, 0};
+        if (main_size < kTdbMethodsRva + (kVillageGetInstanceMethod + 1) * 12 ||
+            memcmp(base + kTdbRva, kSig, sizeof kSig) != 0) {
+            checked = true;
+            ok = false;
+            NVN_LOG("game settings: TDB71 layout mismatch, scene-specific tweaks disabled\n");
+            return ctx;
+        }
+        const int32_t enc_update = tdb_encoded_method(base, kAnchorUpdateMethod);
+        if (enc_update == 0) return ctx;  // TDB method table not initialized by DT_INIT yet
+        checked = true;
+        const intptr_t anchor = static_cast<intptr_t>(kAnchorUpdateRva) - enc_update;
+        if (anchor + tdb_encoded_method(base, kAnchorInstanceMethod) == static_cast<intptr_t>(kAnchorInstanceRva)) {
+            const intptr_t v_rva = anchor + tdb_encoded_method(base, kVillageGetInstanceMethod);
+            const intptr_t q_rva = anchor + tdb_encoded_method(base, kQuestGetInstanceMethod);
+            if (v_rva > 0 && q_rva > 0) {
+                ok = decode_singleton_getter(base, kAnchorInstanceRva, s_player) &&
+                     decode_singleton_getter(base, static_cast<size_t>(v_rva), s_village) &&
+                     decode_singleton_getter(base, static_cast<size_t>(q_rva), s_quest);
+            }
+        }
+        NVN_LOG("game settings: scene detector %s (PlayerManager GOT +%#zx, VillageAreaManager GOT +%#zx, QuestManager GOT +%#zx)\n",
+                ok ? "ready" : "unavailable", s_player.got_rva, s_village.got_rva, s_quest.got_rva);
+        fflush(stdout);
+    }
+    if (!ok) {
+        ctx.loading = renderer_loading;
+        ctx.allow_shadow_setter = !renderer_loading;
+        return ctx;
+    }
+    ctx.has_player = has_spawned_master_player(base, s_player);
+    if (const uintptr_t qm = read_singleton(base, s_quest))
+        read_managed_field<int32_t>(base, qm, kQuestManagerTypeId, kFieldQuestStatus, &ctx.quest_status);
+    if (const uintptr_t vam = read_singleton(base, s_village)) {
+        read_managed_field<int32_t>(base, vam, kVillageManagerTypeId, kFieldCurrentVillageNo, &ctx.village_no);
+        read_managed_field<int32_t>(base, vam, kVillageManagerTypeId, kFieldCurrentAreaNo, &ctx.area_no);
+        read_managed_field<uint8_t>(base, vam, kVillageManagerTypeId, kFieldIsLoadedAreaScene, &ctx.area_loaded);
+    }
+    // Note: VillageAreaManager._MoveToNextArea can stay latched at 1 inside a loaded hub after interactions, and
+    // VillageAreaManager._IsLoadedAreaScene is naturally 0 during active quests (quest_status >= 2).
+    const bool village_unloaded = ctx.quest_status < 2 && !ctx.area_loaded;
+    ctx.loading = renderer_loading || village_unloaded;
+
+    static uint32_t settled_frames = 0;
+    static int32_t settled_village = -99, settled_area = -99, settled_quest_active = -1;
+    const int32_t quest_active = ctx.quest_status >= 2 ? 1 : 0;
+    if (ctx.loading || quest_active != settled_quest_active ||
+        (!quest_active && (ctx.village_no != settled_village || ctx.area_no != settled_area))) {
+        settled_frames = 0;
+        settled_village = ctx.village_no;
+        settled_area = ctx.area_no;
+        settled_quest_active = quest_active;
+    } else if (settled_frames < 1000) {
+        settled_frames++;
+    }
+
+    // Village02 (2) + Area No06 (6 = V02_Square, Elgado main plaza/port) with spawned player (excludes Title Screen 3D background),
+    // outside active quest gameplay (quest_status < 2), after 60 settled 3D frames (~1s post-load).
+    const bool candidate = !NVN_FLAG("no_elgado_tweaks") && ctx.has_player && !ctx.loading &&
+                           ctx.village_no == 2 && ctx.area_no == 6 && ctx.quest_status < 2;
+    ctx.elgado_outpost = candidate && settled_frames >= 60;
+    // Never invoke kShadowSetter (which remaps virtual shadow memory pools) while streaming/loading; wait at least 15 settled
+    // 3D frames, and avoid restoring 256 -> 512 during frames 15..59 right as we are settling into Elgado.
+    ctx.allow_shadow_setter = !ctx.loading && settled_frames >= 15 && !(candidate && settled_frames < 60);
+    return ctx;
+}
 
 const uint8_t* known_main() {
     static const uint8_t* base = [] () -> const uint8_t* {
@@ -135,8 +329,13 @@ uint32_t wanted_texture_bias() {
 struct Status {
     uint32_t shadow = 0, shadow_game = 0;
     float lod = 0, lod_game = 0, lod_scale = 1;
+    float cull_ratio = 0, cull_game = 0;
     uint32_t bias = 0, bias_game = 0;
-    bool shadow_seen = false, lod_seen = false, bias_seen = false;
+    uint32_t ao = 1, ao_game = 1;
+    uint32_t effects = 2, effects_game = 2;
+    uint8_t shadow_sway = 1;
+    bool elgado = false;
+    bool shadow_seen = false, lod_seen = false, bias_seen = false, cull_seen = false, ao_seen = false;
 };
 Status g_status;
 
@@ -149,6 +348,10 @@ void write_status() {
     if (st.lod_seen)
         n += snprintf(text + n, sizeof text - n, "model %.3f %g %g\n", st.lod_scale, st.lod, st.lod_game);
     if (st.bias_seen) n += snprintf(text + n, sizeof text - n, "texture %u %u\n", st.bias, st.bias_game);
+    if (st.ao_seen)
+        n += snprintf(text + n, sizeof text - n, "ao %u/%u effects %u/%u\n", st.ao, st.ao_game, st.effects, st.effects_game);
+    if (st.cull_seen)
+        n += snprintf(text + n, sizeof text - n, "cull %.2f %.2f elgado %d\n", st.cull_ratio, st.cull_game, st.elgado ? 1 : 0);
     static std::string last;
     if (last == text) return;
     last = text;
@@ -160,27 +363,33 @@ void write_status() {
     }
 }
 
-void shadows(const uint8_t* base) {
+void shadows(const uint8_t* base, bool elgado, bool allow_setter) {
     uint8_t* sys = object_at<uint8_t>(base, kShadowPointer);
     if (!sys) return;
     auto* size = reinterpret_cast<volatile uint32_t*>(sys + kShadowSize);
     static uint32_t game_size = 0;  // what the game had before we touched it
     static uint32_t ours = 0;       // the last size we set (0: none)
-    if (!*size) return;  // not set up yet
-    if (!ours || *size != ours) game_size = *size;  // the game changed it (a load, a cutscene): that's the new default
-    const uint32_t divisor = wanted_shadow_divisor();
+    const uint32_t cur = *size;
+    if (!cur) return;  // not set up yet
+    if (!ours || cur != ours) game_size = cur;  // the game changed it (a load, a cutscene): that's the new default
+    const uint32_t divisor = std::max(wanted_shadow_divisor(), elgado ? 2u : 1u);
     const uint32_t target = divisor > 1 ? std::max<uint32_t>(game_size / divisor, 256) : game_size;
     g_status.shadow_seen = true;
-    g_status.shadow = *size, g_status.shadow_game = game_size;
-    if (*size == target) return;
+    g_status.shadow = cur, g_status.shadow_game = game_size;
+    if (cur == target) {
+        if (divisor == 1) ours = 0;
+        return;
+    }
+    if (!allow_setter) return;
     using Setter = void (*)(void*, uint32_t);
     reinterpret_cast<Setter>(const_cast<uint8_t*>(base) + kShadowSetter)(sys, target);
-    NVN_LOG("game settings: shadow maps %u -> %u (game default %u)\n", ours ? ours : game_size, target, game_size);
+    NVN_LOG("game settings: shadow maps %u -> %u (game default %u%s)\n", cur, target, game_size,
+            elgado ? ", Elgado" : "");
     ours = divisor > 1 ? target : 0;
     g_status.shadow = *size;
 }
 
-void model_detail(const uint8_t* base) {
+void model_detail(const uint8_t* base, bool elgado) {
     uint8_t* lod = object_at<uint8_t>(base, kLodPointer);
     if (!lod) return;
     auto* rate = reinterpret_cast<volatile float*>(lod + kLodRate0);
@@ -190,7 +399,8 @@ void model_detail(const uint8_t* base) {
         volatile float* r = k ? rate1 : rate;
         if (ours[k] == 0.0f || *r != ours[k]) game[k] = *r;
     }
-    const float scale = wanted_lod_scale();
+    float scale = wanted_lod_scale();
+    if (elgado && !NVN_FLAG("model_detail_high")) scale = std::min(scale, 0.70f);
     static float logged = 1.0f;
     for (int k = 0; k < 2; k++) {
         volatile float* r = k ? rate1 : rate;
@@ -201,8 +411,8 @@ void model_detail(const uint8_t* base) {
     g_status.lod_seen = true;
     g_status.lod = *rate, g_status.lod_game = game[0], g_status.lod_scale = scale;
     if (scale != logged) {
-        NVN_LOG("game settings: model detail x%.2f (LOD rates %g / %g -> %g / %g)\n", scale, game[0], game[1],
-                game[0] * scale, game[1] * scale);
+        NVN_LOG("game settings: model detail x%.2f (LOD rates %g / %g -> %g / %g%s)\n", scale, game[0], game[1],
+                game[0] * scale, game[1] * scale, elgado ? ", Elgado" : "");
         logged = scale;
     }
 }
@@ -278,16 +488,27 @@ float wanted_draw_distance() {
     return 1.0f;
 }
 
-void draw_distance(uint8_t* renderer) {
+void draw_distance(uint8_t* renderer, bool elgado) {
     volatile float* ratio = reinterpret_cast<volatile float*>(renderer + 0x1a30);
     static float game = 0, last = 0;
     static bool seen = false, ours = false;
-    if (!seen || !ours || *ratio != last) {  // the game set it (a new area): that's the new default
-        if ((!seen || *ratio != game) && NVN_FLAG("verbose_log")) NVN_LOG("game settings: SmallObjectCullingRatio = %g\n", *ratio);
-        game = *ratio;
+    const float cur = *ratio;
+    // During loading screens RE Engine sets SmallObjectCullingRatio = 65536.0f to suppress 3D scene rendering.
+    // Leave out-of-range sentinel values untouched until the engine restores normal 3D culling (~11.2..12.0).
+    if (!(cur > 0.5f && cur < 1000.0f)) {
+        ours = false;
+        g_status.cull_seen = true;
+        g_status.cull_ratio = cur;
+        g_status.cull_game = cur;
+        return;
+    }
+    if (!seen || !ours || cur != last) {  // the game set it (a new area): that's the new default
+        if ((!seen || cur != game) && NVN_FLAG("verbose_log")) NVN_LOG("game settings: SmallObjectCullingRatio = %g\n", cur);
+        game = cur;
     }
     seen = true;
-    const float share = wanted_draw_distance();
+    float share = wanted_draw_distance();
+    if (elgado) share = std::min(share, 0.68f);
     const float target = share < 1.0f ? game / share : game;
     if (*ratio != target) {
         *ratio = target;
@@ -296,6 +517,9 @@ void draw_distance(uint8_t* renderer) {
     }
     last = target;
     ours = share < 1.0f;
+    g_status.cull_seen = true;
+    g_status.cull_ratio = *ratio;
+    g_status.cull_game = game;
 }
 
 IntSwitch g_effects{"effects buffer", 0x1a68};
@@ -304,12 +528,13 @@ IntSwitch g_ao{"ambient occlusion", 0x1a8c};
 ByteSwitch g_sway{"foliage sway", 0x1a59, 0};
 ByteSwitch g_sway_shadow{"foliage sway in shadows", 0x1a56, 0};
 
-void renderer_switches(const uint8_t* base) {
+void renderer_switches(const uint8_t* base, bool elgado) {
     uint8_t* renderer = object_at<uint8_t>(base, kRendererPointer);
     if (!renderer) return;
     const bool no_sway = NVN_FLAG("no_foliage_sway");
     byte_switch(renderer, g_sway, no_sway);
-    byte_switch(renderer, g_sway_shadow, no_sway);
+    byte_switch(renderer, g_sway_shadow, no_sway || elgado);
+    g_status.shadow_sway = *(renderer + 0x1a56);
 
     // Dynamic shadows go through the game's setter, which also tells the shadow system.
     volatile uint8_t* dynamic = renderer + 0x1a55;
@@ -327,13 +552,18 @@ void renderer_switches(const uint8_t* base) {
     }
     ours = off;
 
-    // Effects buffer: one or two steps smaller than the game's. Ambient occlusion: 0.
+    // Effects buffer: one or two steps smaller than the game's. Ambient occlusion: 0 (including Elgado hub G1 tweak).
     {
-        const uint32_t steps = NVN_FLAG("effects_lowest") ? 2 : NVN_FLAG("effects_lower") ? 1 : 0;
+        const bool elgado_fx = elgado && !NVN_FLAG("no_elgado_effects");
+        const bool elgado_no_ao = elgado && !NVN_FLAG("no_elgado_ao");
+        const uint32_t steps = NVN_FLAG("effects_lowest") ? 2 : (NVN_FLAG("effects_lower") || elgado_fx) ? 1 : 0;
         int_switch(renderer, g_effects, steps != 0, [&](uint32_t game) { return std::min<uint32_t>(game + steps, 4); });
-        int_switch(renderer, g_ao, NVN_FLAG("no_ao"), [](uint32_t) { return 0u; });
+        int_switch(renderer, g_ao, NVN_FLAG("no_ao") || elgado_no_ao, [](uint32_t) { return 0u; });
+        g_status.ao_seen = true;
+        g_status.ao = g_ao.last, g_status.ao_game = g_ao.game;
+        g_status.effects = g_effects.last, g_status.effects_game = g_effects.game;
     }
-    draw_distance(renderer);
+    draw_distance(renderer, elgado);
 
     if (!NVN_FLAG("verbose_log")) return;
     // The numbers we don't change yet: logged when the game sets them, to learn what it uses.
@@ -383,11 +613,39 @@ void culling_switches(const uint8_t* base) {
 void game_tweaks() {
     const uint8_t* base = known_main();
     if (!base) return;
-    shadows(base);
-    model_detail(base);
+    const SceneContext scene = detect_scene(base);
+    const bool elgado = scene.elgado_outpost;
+    g_status.elgado = elgado;
+    g_drop_stats.elgado_tweaks.store(elgado, std::memory_order_relaxed);
+    shadows(base, elgado, scene.allow_shadow_setter);
+    model_detail(base, elgado);
     texture_detail(base);
-    renderer_switches(base);
+    renderer_switches(base, elgado);
     culling_switches(base);
+    static int32_t last_village = -99, last_area = -99, last_quest = -99;
+    static bool last_elgado = false, last_player = false, first_settled_log = true;
+    const bool verbose = NVN_FLAG("verbose_log");
+    const bool settled_change = verbose && !scene.loading &&
+                                (first_settled_log || scene.village_no != last_village || scene.area_no != last_area ||
+                                 scene.quest_status != last_quest || scene.has_player != last_player);
+    if (elgado != last_elgado || settled_change) {
+        if (!scene.loading) {
+            first_settled_log = false;
+            last_village = scene.village_no;
+            last_area = scene.area_no;
+            last_quest = scene.quest_status;
+            last_player = scene.has_player;
+        }
+        last_elgado = elgado;
+        NVN_LOG("scene tweak: village=%d area=%d loaded=%u player=%u loading=%u quest=%d -> elgado=%s "
+                "(shadow %u/%u, lod x%.2f, cull %.2f/%.2f, ao %u/%u, fx %u/%u, shadow_sway %u)\n",
+                scene.village_no, scene.area_no, static_cast<unsigned>(scene.area_loaded),
+                static_cast<unsigned>(scene.has_player), static_cast<unsigned>(scene.loading), scene.quest_status,
+                elgado ? "ON" : "off", g_status.shadow, g_status.shadow_game, g_status.lod_scale,
+                g_status.cull_ratio, g_status.cull_game, g_status.ao, g_status.ao_game,
+                g_status.effects, g_status.effects_game, static_cast<unsigned>(g_status.shadow_sway));
+        fflush(stdout);
+    }
     write_status();
 }
 

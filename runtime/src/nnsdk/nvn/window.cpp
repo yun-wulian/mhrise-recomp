@@ -591,6 +591,8 @@ void log_pace(const nvn::Window& w) {
     const uint64_t uma_ib_h = take(d.uma_ib_hits), uma_ib_f = take(d.uma_ib_fallbacks);
     const uint64_t uma_ssbo_h = take(d.uma_ssbo_hits), uma_ssbo_f = take(d.uma_ssbo_fallbacks);
     const uint64_t uma_waits = take(d.uma_cmd_waits);
+    const uint64_t total_draws = take(d.draws), total_dispatches = take(d.dispatches);
+    const bool elgado_on = d.elgado_tweaks.load(std::memory_order_relaxed);
     const uint64_t uma_pools = d.uma_pools.load(std::memory_order_relaxed);
     const uint64_t uma_bytes = d.uma_bytes.load(std::memory_order_relaxed);
     const uint64_t now_proc_cpu_ns = proc_cpu_ns();
@@ -606,13 +608,14 @@ void log_pace(const nvn::Window& w) {
     }
     const uint64_t denom = std::max<uint64_t>(frames, 1);
     const float heat = nvn::thermal_headroom();
-    NVN_LOG("ritmo: %.1f fps, %llu frames de más de 40 ms (el peor %.0f ms), intervalo %d, resolución x%.3f (%llu cambios), calor %.2f; "
-            "GPU del juego %.1f ms (peor "
+    NVN_LOG("ritmo: %.1f fps, %llu frames de más de 40 ms (el peor %.0f ms), intervalo %d, resolución x%.3f (%llu cambios), calor %.2f%s; "
+            "draws/f %.0f, disp/f %.1f; GPU del juego %.1f ms (peor "
             "%.1f); ejecutor %.2f ms/frame (peor %.1f, %.1f esperando a la GPU); CPU proceso %.2f ms/frame; pipelines en NvnSubmit %llu (%.0f ms), "
             "en segundo plano %llu (%.1f ms esperando pipelines), %llu draws omitidos por traducción, registradas %llu (%.0f ms); traducciones en NvnSubmit %llu (%.0f ms), precargadas %llu "
             "(%.0f ms)\n",
             frames / secs, static_cast<unsigned long long>(slow), worst_ns / 1e6, w.present_interval, kRates[g_dynres.level],
-            static_cast<unsigned long long>(std::exchange(g_dynres.changes, 0)), heat,
+            static_cast<unsigned long long>(std::exchange(g_dynres.changes, 0)), heat, elgado_on ? " [elgado]" : "",
+            static_cast<double>(total_draws) / denom, static_cast<double>(total_dispatches) / denom,
             gpu_frames ? gpu_sum / 1e6 / gpu_frames : 0.0, gpu_max / 1e6, run / 1e6 / denom,
             run_max / 1e6, wait / 1e6 / denom, proc_cpu_delta_ns / 1e6 / denom,
             static_cast<unsigned long long>(live), live_ns / 1e6,
@@ -918,7 +921,6 @@ void nvn::present(Window& w, int index) {
         const int64_t period_ns = fps > 0.0f ? static_cast<int64_t>(1e9 / fps) : 16'666'667LL * std::max(w.present_interval, 1);
         g_frame_period_ns.store(period_ns, std::memory_order_relaxed);
         dynamic_resolution(period_ns);
-        game_tweaks();
         if (period_ns != logged_period) {
             if (NVN_FLAG("verbose_log"))
                 NVN_LOG("ritmo de presentación: %.1f ms por frame (%.0f fps)%s\n", period_ns / 1e6, 1e9 / period_ns,
