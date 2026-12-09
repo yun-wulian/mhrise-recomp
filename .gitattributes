@@ -1,0 +1,56 @@
+# Enforce LF across platforms so Windows/macOS/Linux checkouts stay identical
+# and never introduce CRLF noise or divergent NVN_TRADUCTOR_HUELLA hashes.
+* text=auto
+
+# C / C++ / Assembly / Shaders
+*.c text eol=lf
+*.cc text eol=lf
+*.cpp text eol=lf
+*.cxx text eol=lf
+*.h text eol=lf
+*.hh text eol=lf
+*.hpp text eol=lf
+*.hxx text eol=lf
+*.inc text eol=lf
+*.inl text eol=lf
+*.in text eol=lf
+*.s text eol=lf
+*.S text eol=lf
+*.vert text eol=lf
+*.frag text eol=lf
+*.comp text eol=lf
+*.glsl text eol=lf
+
+# CMake & Build
+CMakeLists.txt text eol=lf
+*.cmake text eol=lf
+
+# Scripts & Languages
+*.sh text eol=lf
+*.py text eol=lf
+*.lua text eol=lf
+*.java text eol=lf
+*.kt text eol=lf
+
+# Config, Data & Documentation
+*.xml text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.csv text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE* text eol=lf
+
+# Binary assets
+*.png binary
+*.bin binary
+*.apk binary
+*.jar binary
+*.so binary
+*.spv binary
+*.ttf binary
+*.otf binary

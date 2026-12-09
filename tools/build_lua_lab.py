@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
 from apk_notices import notices
@@ -13,6 +14,38 @@ from mod_archive_dependency import prepare as prepare_mod_archives
 RENDERER_ENTRY = "lib/arm64-v8a/libnnsdk.so"
 LOADER_ENTRY = "lib/arm64-v8a/libnier.so"
 SETUP_CLASSES = ("SetupActivity", "DumpScanner")
+EXPECTED_NDK_REVISION = "28.2.13676358"
+
+
+def read_ndk_revision(ndk: Path):
+    props = ndk / "source.properties"
+    if not props.is_file():
+        return None
+    for line in props.read_text(encoding="utf-8", errors="replace").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "Pkg.Revision":
+            return value.strip()
+    return None
+
+
+def verify_ndk_version(ndk: Path, allow_mismatch: bool = False):
+    revision = read_ndk_revision(ndk)
+    if revision == EXPECTED_NDK_REVISION:
+        return
+    if revision is None:
+        detail = f"Cannot read Pkg.Revision from {ndk / 'source.properties'}"
+    else:
+        detail = f"Android NDK version mismatch at {ndk}: found Pkg.Revision={revision}"
+    msg = (
+        f"{detail}; expected {EXPECTED_NDK_REVISION} (r28c) to match CI and tools/build_apk.sh. "
+        "SPIRV-Tools sources are taken from the NDK and hashed into NVN_TRADUCTOR_HUELLA, "
+        "so a different NDK breaks cross-machine shader/pipeline cache compatibility. "
+        "Pass --allow-ndk-mismatch to override."
+    )
+    if allow_mismatch:
+        print(f"WARNING: {msg}", file=sys.stderr)
+        return
+    raise SystemExit(msg)
 
 
 def run(*args):
@@ -87,6 +120,8 @@ def main():
     for opt in ("sdk", "jdk"):
         p.add_argument("--" + opt, type=Path, required=True)
     p.add_argument("--ndk", type=Path, help="Android NDK for native builds")
+    p.add_argument("--allow-ndk-mismatch", action="store_true",
+                   help=f"Allow an Android NDK other than {EXPECTED_NDK_REVISION} (breaks NVN_TRADUCTOR_HUELLA cache compatibility)")
     inputs = p.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--source-release", action="store_true", help="Build a non-debuggable release APK from source")
     inputs.add_argument("--release-apk", type=Path, help="Original release for a full Lua Lab build")
@@ -106,6 +141,8 @@ def main():
         p.error("Partial updates need --baseline-apk")
     if not java_only and not args.ndk:
         p.error("--ndk is required for native builds")
+    if not java_only:
+        verify_ndk_version(args.ndk, allow_mismatch=args.allow_ndk_mismatch)
     if args.release_apk and hashlib.sha256(args.release_apk.read_bytes()).hexdigest() != "7cd885bf01c1d2be814ec59b88020c947f959dd7087dbe1911bd32dba149956c":
         p.error("Expected the original mhriseport-v1.0.85.apk")
     build = root / "build/tdb-android"
