@@ -41,6 +41,7 @@ VkShaderStageFlagBits vk_stage(nvnshader::Stage s);
 VkResult make_graphics_pipeline(const PipelineKey& key, const VkShaderModule* modules, uint64_t vs_inputs,
                                 VkPipelineLayout layout, VkRenderPass pass, VkPipelineCache cache, VkPipeline& pipeline,
                                 PFN_vkCreateGraphicsPipelines create = vkCreateGraphicsPipelines);
-VkResult make_compute_pipeline(VkShaderModule module, VkPipelineLayout layout, VkPipelineCache cache, VkPipeline& pipeline);
+VkResult make_compute_pipeline(VkShaderModule module, VkPipelineLayout layout, VkPipelineCache cache, VkPipeline& pipeline,
+                               uint64_t guard_id = 0);
 
 }  // namespace nvn

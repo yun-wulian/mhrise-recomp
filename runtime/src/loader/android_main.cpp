@@ -659,8 +659,11 @@ int32_t on_input(android_app* app, AInputEvent* event) {
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
         (AInputEvent_getSource(event) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
         const int32_t width = app->window ? ANativeWindow_getWidth(app->window) : 1920;
-        touch_point(AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK, AMotionEvent_getX(event, 0),
-                    AMotionEvent_getY(event, 0), AMotionEvent_getEventTime(event), width);
+        const int32_t height = app->window ? ANativeWindow_getHeight(app->window) : 1080;
+        const float sx = g_cfg.window_width > 0 ? static_cast<float>(width) / static_cast<float>(g_cfg.window_width) : 1.0f;
+        const float sy = g_cfg.window_height > 0 ? static_cast<float>(height) / static_cast<float>(g_cfg.window_height) : 1.0f;
+        touch_point(AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK, AMotionEvent_getX(event, 0) * sx,
+                    AMotionEvent_getY(event, 0) * sy, AMotionEvent_getEventTime(event), width);
         return 1;
     }
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
@@ -756,6 +759,8 @@ void on_cmd(android_app* app, int32_t cmd) {
             pthread_create(&thread, nullptr, game_main, nullptr);
             pthread_detach(thread);
         } else {
+            g_cfg.window_width = ANativeWindow_getWidth(app->window);
+            g_cfg.window_height = ANativeWindow_getHeight(app->window);
             g_window_state.serial++;  // al volver de segundo plano: el presentador crea el swapchain en la nueva
         }
 #ifdef MHRISE_LUA_DEBUG

@@ -40,6 +40,7 @@ struct Buffer;
 struct Uploads {
     std::shared_ptr<Buffer> counter, panel;
 };
-void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format);
+void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format,
+            VkExtent2D display_extent = {});
 
 }  // namespace nvn::hud

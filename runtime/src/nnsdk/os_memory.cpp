@@ -158,19 +158,56 @@ bool nnsdk::install_uma_pages(void* addr, size_t size, int dma_buf_fd) {
     std::lock_guard lock(g_m);
     if (g_fd < 0 || dma_buf_fd < 0 || !size || ((a | size) & (page - 1)) || a < g_base || a + size > g_base + g_heap_size)
         return false;
-    void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_buf_fd, 0);
-    if (tmp == MAP_FAILED) return false;
-    // Copy only non-zero guest pages into the fresh DMA-BUF so pre-initialized pool contents are preserved.
-    for (size_t off = 0; off < size; off += page) {
-        const auto* words = reinterpret_cast<const uint64_t*>(a + off);
-        uint64_t any = 0;
-        for (size_t i = 0; i < page / sizeof(uint64_t); ++i) any |= words[i];
-        if (any) memcpy(static_cast<uint8_t*>(tmp) + off, words, page);
+    const off_t base_off = static_cast<off_t>(a - g_map);
+    const off_t end_off = base_off + static_cast<off_t>(size);
+    void* tmp = MAP_FAILED;
+    bool had_data = false;
+    errno = 0;
+    off_t data_off = lseek(g_fd, base_off, SEEK_DATA);
+    if (data_off < 0 && errno != ENXIO) {
+        tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_buf_fd, 0);
+        if (tmp == MAP_FAILED) return false;
+        for (size_t off = 0; off < size; off += page) {
+            const auto* words = reinterpret_cast<const uint64_t*>(a + off);
+            uint64_t any = 0;
+            for (size_t i = 0; i < page / sizeof(uint64_t); ++i) any |= words[i];
+            if (any) {
+                memcpy(static_cast<uint8_t*>(tmp) + off, words, page);
+                had_data = true;
+            }
+        }
+    } else {
+        // Use SEEK_DATA / SEEK_HOLE on the memfd to copy only allocated pages into the fresh DMA-BUF
+        // without faulting in tens of thousands of untouched sparse zero pages during scene loads.
+        while (data_off >= 0 && data_off < end_off) {
+            had_data = true;
+            const off_t seg_begin = std::max(base_off, data_off & ~static_cast<off_t>(page - 1));
+            off_t hole_off = lseek(g_fd, seg_begin, SEEK_HOLE);
+            if (hole_off <= seg_begin || hole_off > end_off)
+                hole_off = end_off;
+            else
+                hole_off = std::min(end_off, (hole_off + static_cast<off_t>(page - 1)) & ~static_cast<off_t>(page - 1));
+            if (tmp == MAP_FAILED) {
+                tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, dma_buf_fd, 0);
+                if (tmp == MAP_FAILED) return false;
+            }
+            for (size_t off = static_cast<size_t>(seg_begin - base_off), seg_end = static_cast<size_t>(hole_off - base_off);
+                 off < seg_end; off += page) {
+                const auto* words = reinterpret_cast<const uint64_t*>(a + off);
+                uint64_t any = 0;
+                for (size_t i = 0; i < page / sizeof(uint64_t); ++i) any |= words[i];
+                if (any) memcpy(static_cast<uint8_t*>(tmp) + off, words, page);
+            }
+            if (hole_off >= end_off) break;
+            errno = 0;
+            data_off = lseek(g_fd, hole_off, SEEK_DATA);
+        }
     }
-    munmap(tmp, size);
+    if (tmp != MAP_FAILED) munmap(tmp, size);
     nnsdk::watch::BlockWrite inflight(a, size);
     if (mmap(addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dma_buf_fd, 0) == MAP_FAILED) return false;
-    fallocate(g_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(a - g_map), static_cast<off_t>(size));
+    if (had_data)
+        fallocate(g_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, base_off, static_cast<off_t>(size));
     nnsdk::watch::heap_opened(a, size);
     return true;
 }
@@ -178,21 +215,53 @@ bool nnsdk::install_uma_pages(void* addr, size_t size, int dma_buf_fd) {
 bool nnsdk::restore_uma_pages(void* addr, size_t size) {
     static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t a = reinterpret_cast<uintptr_t>(addr);
-    std::lock_guard lock(g_m);
-    if (g_fd < 0 || !size || ((a | size) & (page - 1)) || a < g_base || a + size > g_base + kTotalMemory) return false;
-    void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, static_cast<off_t>(a - g_map));
-    if (tmp != MAP_FAILED) {
-        // Copy only non-zero 4 KB pages so untouched memfd holes remain sparse.
-        for (size_t off = 0; off < size; off += page) {
-            const auto* words = reinterpret_cast<const uint64_t*>(a + off);
-            uint64_t any = 0;
-            for (size_t i = 0; i < page / sizeof(uint64_t); ++i) any |= words[i];
-            if (any) memcpy(static_cast<uint8_t*>(tmp) + off, words, page);
-        }
-        munmap(tmp, size);
+    int fd = -1;
+    off_t base_off = 0;
+    {
+        std::lock_guard lock(g_m);
+        if (g_fd < 0 || !size || ((a | size) & (page - 1)) || a < g_base || a + size > g_base + kTotalMemory) return false;
+        fd = g_fd;
+        base_off = static_cast<off_t>(a - g_map);
     }
+    // Punch any residual backing first, then write contiguous non-zero page runs via pwrite() outside g_m.
+    // This avoids temporary VMA mmap/munmap page-fault storms and cross-CPU TLB shootdowns during pool teardown.
+    fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, base_off, static_cast<off_t>(size));
+    auto pwrite_all = [](int out_fd, const uint8_t* buf, size_t len, off_t off) {
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t w = ::pwrite(out_fd, buf + done, len - done, off + static_cast<off_t>(done));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (w == 0) break;
+            done += static_cast<size_t>(w);
+        }
+    };
+    constexpr size_t kMaxChunk = 1u << 20;
+    size_t run_begin = 0, run_len = 0;
+    for (size_t off = 0; off < size; off += page) {
+        const auto* words = reinterpret_cast<const uint64_t*>(a + off);
+        uint64_t any = 0;
+        for (size_t i = 0; i < page / sizeof(uint64_t); ++i) any |= words[i];
+        if (any) {
+            if (!run_len) run_begin = off;
+            run_len += page;
+            if (run_len >= kMaxChunk) {
+                pwrite_all(fd, reinterpret_cast<const uint8_t*>(a + run_begin), run_len, base_off + static_cast<off_t>(run_begin));
+                run_len = 0;
+            }
+        } else if (run_len) {
+            pwrite_all(fd, reinterpret_cast<const uint8_t*>(a + run_begin), run_len, base_off + static_cast<off_t>(run_begin));
+            run_len = 0;
+        }
+    }
+    if (run_len)
+        pwrite_all(fd, reinterpret_cast<const uint8_t*>(a + run_begin), run_len, base_off + static_cast<off_t>(run_begin));
+    std::lock_guard lock(g_m);
+    if (g_fd != fd) return false;
     nnsdk::watch::BlockWrite inflight(a, size);
-    if (mmap(addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd, static_cast<off_t>(a - g_map)) == MAP_FAILED)
+    if (mmap(addr, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd, base_off) == MAP_FAILED)
         return false;
     nnsdk::watch::heap_opened(a, size);
     return true;

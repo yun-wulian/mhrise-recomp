@@ -574,6 +574,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     bool have_stripped = false, barriers_kept = cached;
     bool ok = cached;
     if (!cached) {
+        if (!t_prefetch) nvn::note_foreground_compile();
         ok = nvnshader::translate(reinterpret_cast<const uint8_t*>(out.code), bound, options, out.shader);
         // Con qué clave queda out.shader en la caché: la de keep, salvo que con las barreras no se haya podido traducir
         // (entonces es la de sin ellas, y la de keep se vuelve a intentar en la partida siguiente).
@@ -927,21 +928,36 @@ struct AsyncShader {
     nvn::spirv_cache::Key key;
     Snapshot snapshot;
 };
+struct PendingTranslation {
+    pid_t owner = 0;       // 0 while queued in g_async_queue
+    bool low_prio = false; // true when owned by PrecargaShaders (nice +10)
+};
 std::mutex g_async_mutex;
 std::condition_variable g_async_cv;
 std::condition_variable g_async_done;
 std::deque<AsyncShader> g_async_queue;
-std::unordered_map<nvn::spirv_cache::Key, pid_t, nvn::spirv_cache::KeyHash> g_async_pending;
+std::unordered_map<nvn::spirv_cache::Key, PendingTranslation, nvn::spirv_cache::KeyHash> g_async_pending;
 
-bool try_claim_async_key(const nvn::spirv_cache::Key& key) {
+int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+std::atomic<int64_t> g_last_shader_reg_ns{0};
+std::atomic<int64_t> g_last_fg_compile_ns{0};
+
+bool try_claim_async_key(const nvn::spirv_cache::Key& key, bool low_prio = false) {
     std::lock_guard lock(g_async_mutex);
-    return g_async_pending.try_emplace(key, gettid()).second;
+    return g_async_pending.try_emplace(key, PendingTranslation{gettid(), low_prio}).second;
 }
 
 void finish_translation(const nvn::spirv_cache::Key& key) {
+    const pid_t self = gettid();
     {
         std::lock_guard lock(g_async_mutex);
-        g_async_pending.erase(key);
+        auto it = g_async_pending.find(key);
+        if (it != g_async_pending.end() && (it->second.owner == self || it->second.owner == 0))
+            g_async_pending.erase(it);
     }
     g_async_done.notify_all();
 }
@@ -950,17 +966,19 @@ AsyncKeyClaim await_inflight_translation(const nvn::spirv_cache::Key& key) {
     const pid_t self = gettid();
     std::unique_lock lock(g_async_mutex);
     const auto pit = g_async_pending.find(key);
-    if (pit == g_async_pending.end() || pit->second == self) return {};
+    // Never block a foreground render/submit thread on the nice +10 background preloader:
+    // translate directly on the fast core and let spirv_cache::insert deduplicate idempotently.
+    if (pit == g_async_pending.end() || pit->second.owner == self || pit->second.low_prio) return {};
     const auto it = std::find_if(g_async_queue.begin(), g_async_queue.end(),
                                  [&](const AsyncShader& job) { return job.key == key; });
     if (it != g_async_queue.end()) {
         g_async_queue.erase(it);
-        pit->second = self;
+        pit->second = {self, false};
         return AsyncKeyClaim(key);
     }
     g_async_done.wait(lock, [&] {
         const auto cur = g_async_pending.find(key);
-        return cur == g_async_pending.end() || cur->second == self;
+        return cur == g_async_pending.end() || cur->second.owner == self || cur->second.low_prio;
     });
     return {};
 }
@@ -968,7 +986,7 @@ AsyncKeyClaim await_inflight_translation(const nvn::spirv_cache::Key& key) {
 void prefetch_loop() {
     pthread_setname_np(pthread_self(), "PrecargaShaders");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);  // por debajo de los hilos del juego
-    nvn::pin_background_thread();  // núcleos pequeños (el que lo crea puede ser un hilo crítico)
+    nvn::pin_background_thread();  // fuera de los núcleos Prime (el que lo crea puede ser un hilo crítico)
     t_prefetch = true;
     nvn::shader_cache_ready(5000);
     for (;;) {
@@ -979,9 +997,24 @@ void prefetch_loop() {
             job = g_prefetch_queue.back();
             g_prefetch_queue.pop_back();
         }
-        std::this_thread::sleep_until(job.at + std::chrono::milliseconds(50));
         const bool full_preload = NVN_FLAG("shader_preload");
-        if (!full_preload && (NVN_FLAG("no_brx_preload") || NVN_FLAG("no_spirv_cache"))) continue;
+        const bool brx_preload = NVN_FLAG("brx_preload") && !NVN_FLAG("no_brx_preload");
+        if (NVN_FLAG("no_spirv_cache") || (!full_preload && !brx_preload)) continue;
+        // Avoid competing with active scene loads, foreground shader/pipeline compilation, or high SoC temperatures.
+        if (!full_preload) {
+            const int64_t now = steady_ns();
+            const int64_t since_reg = now - g_last_shader_reg_ns.load(std::memory_order_relaxed);
+            const int64_t since_fg = now - g_last_fg_compile_ns.load(std::memory_order_relaxed);
+            const float heat = nvn::thermal_headroom();
+            if (since_reg < 4'000'000'000ll || since_fg < 2'500'000'000ll || heat >= 0.80f) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(heat >= 0.80f ? 2500 : 500));
+                std::lock_guard lock(g_prefetch_mutex);
+                g_prefetch_queue.push_back(job);
+                continue;
+            }
+        } else {
+            std::this_thread::sleep_until(job.at + std::chrono::milliseconds(50));
+        }
         Snapshot first, second;
         if (!take_snapshot(job.code, job.control, first, true) || !known_stage(first)) continue;
         if (full_preload ? !compute_snapshot(first) : !snapshot_needs_heavy_prewarm(first)) continue;
@@ -1007,26 +1040,32 @@ void prefetch_loop() {
         set_stage_constants(probe);
         if (!full_preload && !translate_stage(probe, ~0ull, 0, second.code.size(), 0, 0, TranslationWork::FindMissing))
             continue;
-        const bool claimed = probe.cache_key != nvn::spirv_cache::Key{} && try_claim_async_key(probe.cache_key);
+        bool claimed = probe.cache_key != nvn::spirv_cache::Key{} && try_claim_async_key(probe.cache_key, true);
         if (!full_preload && !claimed) continue;
         nvn::ProgramStage stage;
         stage.code = reinterpret_cast<uint64_t>(second.code.data());
         stage.control = second.control.data();
         set_stage_constants(stage);
-        const bool is_compute = compute_snapshot(second);
-        const auto mode = is_compute ? TranslationWork::Module : TranslationWork::PopulateCache;
+        // Only populate spirv_cache; never speculatively call vkCreateComputePipelines on registered shaders
+        // because MH Rise registers ~1,250 unused/dead compute shaders that can crash driver backends.
         const auto t0 = std::chrono::steady_clock::now();
-        if (translate_stage(stage, ~0ull, 0, second.code.size(), 0, 0, mode)) {
-            if (is_compute && stage.shader.stage == nvnshader::Stage::Compute)
-                nvn::prefetch_compute_pipeline(stage);
+        const bool ok = translate_stage(stage, ~0ull, 0, second.code.size(), 0, 0, TranslationWork::PopulateCache);
+        if (claimed) {
+            finish_translation(probe.cache_key);
+            claimed = false;
+        }
+        if (ok) {
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (NVN_FLAG("verbose_log")) {
-                const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 NVN_LOG("precarga BRX/compute: %016llx (%s, %zu palabras) lista en segundo plano en %.1f ms\n",
                         static_cast<unsigned long long>(stage.print), nvnshader::stage_name(stage.shader.stage),
                         stage.shader.spirv.size(), ms);
             }
+            if (!full_preload) {
+                const auto cool_ms = std::clamp<int64_t>(static_cast<int64_t>(ms * 2.0), 180, 1500);
+                std::this_thread::sleep_for(std::chrono::milliseconds(cool_ms));
+            }
         }
-        if (claimed) finish_translation(probe.cache_key);
         if (stage.module || stage.stripped_module) {
             const VkDevice device = nvn::vk()->device;
             if (stage.module) vkDestroyShaderModule(device, stage.module, nullptr);
@@ -1036,7 +1075,11 @@ void prefetch_loop() {
 }
 
 void prefetch(uint64_t code, const void* control) {
-    if (!code || (!NVN_FLAG("shader_preload") && (NVN_FLAG("no_brx_preload") || NVN_FLAG("no_spirv_cache")))) return;
+    g_last_shader_reg_ns.store(steady_ns(), std::memory_order_relaxed);
+    // Disabled by default: only bound shaders (first_binds / prewarm_graphics) should be prewarmed automatically.
+    const bool enabled = !NVN_FLAG("no_spirv_cache") &&
+                         (NVN_FLAG("shader_preload") || (NVN_FLAG("brx_preload") && !NVN_FLAG("no_brx_preload")));
+    if (!code || !enabled) return;
     static std::once_flag started;
     std::call_once(started, [] {
         std::thread(prefetch_loop).detach();  // vive lo que el proceso
@@ -1056,7 +1099,9 @@ void prefetch(uint64_t code, const void* control) {
 // resulting cache entry even if the game binds the program only once.
 void async_shader_loop() {
     pthread_setname_np(pthread_self(), "ShaderAsync");
-    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 5);
+    // Foreground top-app threads on Android often run at nice -10; keep ShaderAsync close enough
+    // that NvnSubmit isn't starved 30x-87x when joining an in-flight first-use graphics shader.
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), -2);
     t_prefetch = true;  // (its failures aren't counted or dumped: the executor translates those itself)
     const pid_t self = gettid();
     for (;;) {
@@ -1066,7 +1111,7 @@ void async_shader_loop() {
             g_async_cv.wait(lock, [] { return !g_async_queue.empty(); });
             job = std::move(g_async_queue.front());
             g_async_queue.pop_front();
-            if (auto it = g_async_pending.find(job.key); it != g_async_pending.end()) it->second = self;
+            if (auto it = g_async_pending.find(job.key); it != g_async_pending.end()) it->second = {self, false};
         }
         nvn::ProgramStage stage;
         stage.code = reinterpret_cast<uint64_t>(job.snapshot.code.data());
@@ -1080,7 +1125,7 @@ void async_shader_loop() {
 void enqueue_translation(const nvn::spirv_cache::Key& key, Snapshot snapshot) {
     {
         std::lock_guard lock(g_async_mutex);
-        if (!g_async_pending.try_emplace(key, 0).second) return;
+        if (!g_async_pending.try_emplace(key, PendingTranslation{0, false}).second) return;
         static std::once_flag started;
         std::call_once(started, [] { std::thread(async_shader_loop).detach(); });
         g_async_queue.push_back({key, std::move(snapshot)});
@@ -1090,12 +1135,16 @@ void enqueue_translation(const nvn::spirv_cache::Key& key, Snapshot snapshot) {
 
 }  // namespace
 
+void nvn::note_foreground_compile() {
+    g_last_fg_compile_ns.store(steady_ns(), std::memory_order_relaxed);
+}
+
 void nvn::prewarm_graphics(const Program& program) {
     if (NVN_FLAG("no_async_shaders") || NVN_FLAG("no_spirv_cache")) return;
     for (const auto& ps : program.stages) {
         if (ps.tried || ps.queued) continue;
         Snapshot snapshot;
-        if (!take_snapshot(ps.code, ps.control, snapshot) || !known_stage(snapshot)) continue;
+        if (!take_snapshot(ps.code, ps.control, snapshot) || !known_stage(snapshot) || compute_snapshot(snapshot)) continue;
         // The command stream may change the source before binding. Only prime the cache;
         // the actual bind still checks the key of the live bytes and translation options.
         ProgramStage probe;
@@ -1145,12 +1194,12 @@ bool nvn::ensure_translated(ProgramStage& stage) {
         if (it != g_async_queue.end()) {
             const spirv_cache::Key key = it->key;
             g_async_queue.erase(it);
-            g_async_pending[key] = self;
+            g_async_pending[key] = {self, false};
             claimed = AsyncKeyClaim(key);
         } else {
             g_async_done.wait(lock, [&] {
                 const auto pit = g_async_pending.find(stage.cache_key);
-                return pit == g_async_pending.end() || pit->second == self;
+                return pit == g_async_pending.end() || pit->second.owner == self || pit->second.low_prio;
             });
         }
         stage.queued = false;

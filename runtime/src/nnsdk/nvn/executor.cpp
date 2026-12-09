@@ -1522,6 +1522,7 @@ private:
     // barreras completas que ya rodean el dispatch no bastan, conservar las barreras condicionales de Eden tampoco, y
     // los espejos (sin SSBO recortados) tampoco; la causa exacta no se ha encontrado. <datos>/no_compute_fill.
     bool fill_quirk_ = false;
+    bool turnip_driver_ = false;
     uint32_t fill_count_ = 0;
     VkBuffer crumb_buffer_ = VK_NULL_HANDLE;
     VkDeviceMemory crumb_memory_ = VK_NULL_HANDLE;
@@ -2330,6 +2331,7 @@ private:
     uint64_t uma_vb_hits_ = 0, uma_vb_fallbacks_ = 0;
     uint64_t uma_ib_hits_ = 0, uma_ib_fallbacks_ = 0;
     uint64_t uma_ssbo_hits_ = 0, uma_ssbo_fallbacks_ = 0;
+    bool uma_ssbo_ = false;
     void reap_mirrors();
     // Cuántos overlays tocan cada bloque de 64 KB (por hash: una colisión solo hace mirar el mapa). Casi todas las
     // búsquedas fallan, y así se descartan sin recorrer el mapa. Todo cambio de overlays_ pasa por aquí.
@@ -2565,7 +2567,10 @@ private:
     // NvnSubmit now, up to kKnownBudgetUs a frame (past that, to the threads as before). One that takes as long as a
     // real compile means the driver's cache didn't have it; after three of those, this session goes back to the threads.
     static constexpr uint64_t kKnownBudgetUs = 8000, kKnownSlowUs = 20000;
-    uint64_t known_frame_ = UINT64_MAX, known_us_ = 0;  // (executor thread only)
+    static constexpr uint64_t kSyncColdBudgetUs = 8000;
+    uint64_t known_frame_ = UINT64_MAX, known_us_ = 0;        // (executor thread only)
+    uint64_t sync_cold_frame_ = UINT64_MAX, sync_cold_us_ = 0;  // (executor thread only)
+    std::unordered_map<uint64_t, PipelineFuture> async_inflight_;  // (executor thread only)
     int known_slow_ = 0;
     bool known_off_ = false;
     bool pipeline_known(uint64_t h) {
@@ -2919,9 +2924,16 @@ bool Executor::init() {
         init_default(group->three_d, kTarget3D);
         init_default(group->cube, kTargetCube);
     }
+    turnip_driver_ = strstr(c->props.deviceName, "Turnip") != nullptr;
     const bool crumbs = NVN_FLAG("breadcrumbs") || NVN_FLAG("breadcrumbs_compute") || NVN_FLAG("breadcrumbs_light");
-    if (crumbs || !NVN_FLAG("no_compute_fill")) crumb_init(crumbs);
-    fill_quirk_ = crumb_map_ && !NVN_FLAG("no_compute_fill");
+    const bool want_fill = NVN_FLAG("compute_fill") || (!turnip_driver_ && !NVN_FLAG("no_compute_fill"));
+    if (crumbs || want_fill) crumb_init(crumbs);
+    fill_quirk_ = crumb_map_ && want_fill;
+    if (turnip_driver_) {
+        NVN_LOG("Turnip tiler opts: merged_passes=%d, inspect_per_pass=%d, tight_barriers_pass=%d, game_af=%d, compute_fill=%d\n",
+                !NVN_FLAG("no_merged_passes"), !NVN_FLAG("no_inspect_per_pass"), !NVN_FLAG("no_tight_barriers_pass"),
+                !NVN_FLAG("force_4x_af"), want_fill);
+    }
     crumbs_passes_ = !NVN_FLAG("breadcrumbs_compute") && !NVN_FLAG("breadcrumbs_light");
     crumbs_barriers_ = !NVN_FLAG("breadcrumbs_light");
     ready_ = true;
@@ -3867,12 +3879,12 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     const bool perf_stats = NVN_FLAG("perf_stats");
     prof_active_ = log_state_ || perf_stats || hunt_.start_ns != 0;
     // Perfil de cargas: lo de este envío (lo de fuera de run, p. ej. presentar, también cae aquí).
-    const uint64_t protect_ns0 = prof_active_ ? nnsdk::watch::protect_ns() : 0,
-                   protects0 = prof_active_ ? nnsdk::watch::protects() : 0;
-    const uint64_t staging_ns0 = prof_active_ ? g_staging_new_ns.load(std::memory_order_relaxed) : 0,
-                   staging_new0 = prof_active_ ? g_staging_new.load(std::memory_order_relaxed) : 0,
-                   staging_bytes0 = prof_active_ ? g_staging_new_bytes.load(std::memory_order_relaxed) : 0,
-                   staging_reused0 = prof_active_ ? g_staging_reused.load(std::memory_order_relaxed) : 0;
+    const uint64_t protect_ns0 = nnsdk::watch::protect_ns(),
+                   protects0 = nnsdk::watch::protects();
+    const uint64_t staging_ns0 = g_staging_new_ns.load(std::memory_order_relaxed),
+                   staging_new0 = g_staging_new.load(std::memory_order_relaxed),
+                   staging_bytes0 = g_staging_new_bytes.load(std::memory_order_relaxed),
+                   staging_reused0 = g_staging_reused.load(std::memory_order_relaxed);
     const uint64_t draws0 = draws_, dispatches0 = dispatches_;
     // CPU de este hilo y cambios de contexto: si el envío dura mucho más que su CPU, estuvo esperando (cerrojos, el
     // kernel) o le quitaron el núcleo (involuntarios: otros hilos en los núcleos grandes, p. ej. los de carga del juego).
@@ -3905,6 +3917,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     if (prof_timing_ && prof_timed_frame_ != frame_) prof_timed_frame_ = frame_, prof_timed_frames_++;
     buffer_cache_.prof = prof_timing_ ? &fine_.vtx : nullptr;
     read_flags();
+    uma_ssbo_ = NVN_FLAG("uma_ssbo");
     for (const CommandList* list : lists)
         for (const Program* program : list->first_binds) prewarm_graphics(*program);
     uma_vb_hits_ = uma_vb_fallbacks_ = uma_ib_hits_ = uma_ib_fallbacks_ = uma_ssbo_hits_ = uma_ssbo_fallbacks_ = 0;
@@ -3936,7 +3949,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     prof_run_us_ += run_ns / 1000;
     frame_run_ns_ += run_ns;
     LoadProf& p = load_run_;
-    if (prof_active_) {
+    if (prof_active_ || run_ns >= 40'000'000) {
         p.protect_ns = nnsdk::watch::protect_ns() - protect_ns0;
         p.protects = nnsdk::watch::protects() - protects0;
         p.staging_ns = g_staging_new_ns.load(std::memory_order_relaxed) - staging_ns0;
@@ -3958,11 +3971,22 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
                 static_cast<unsigned long long>(frame_), lists.size(), static_cast<unsigned long long>(draws_ - draws0),
                 static_cast<unsigned long long>(dispatches_ - dispatches0), load_summary(p, run_ns).c_str());
     }
-    if (prof_active_ && run_ns >= 40'000'000) {  // para el log de ritmo (window.cpp)
+    if (run_ns >= 40'000'000) {  // para el log de ritmo (window.cpp)
         std::lock_guard lock(g_drop_stats.slow_mutex);
         if (run_ns > g_drop_stats.slow_ns) {
             g_drop_stats.slow_ns = run_ns;
-            g_drop_stats.slow_summary = load_summary(p, run_ns);
+            if (prof_active_) {
+                g_drop_stats.slow_summary = load_summary(p, run_ns);
+            } else {
+                char buf[192];
+                snprintf(buf, sizeof buf, "frame %llu, %zu listas, %llu draws, %llu dispatches, %llu mprotect (%.1f ms), %llu staging (%.1f ms)",
+                         static_cast<unsigned long long>(frame_), lists.size(),
+                         static_cast<unsigned long long>(draws_ - draws0),
+                         static_cast<unsigned long long>(dispatches_ - dispatches0),
+                         static_cast<unsigned long long>(p.protects), p.protect_ns / 1e6,
+                         static_cast<unsigned long long>(p.staging_new), p.staging_ns / 1e6);
+                g_drop_stats.slow_summary = buf;
+            }
         }
     }
     if (hunt_.start_ns) {
@@ -4002,14 +4026,14 @@ void Executor::read_flags() {
     opt_.store_ops = !NVN_FLAG("no_store_ops");
     opt_.area = !NVN_FLAG("no_area");
     opt_.ubwc = !NVN_FLAG("no_ubwc");  // solo para las imágenes que se creen a partir de ahora
-    pass_end_is_barrier_ = NVN_FLAG("tight_barriers_pass");
-    merge_passes_ = NVN_FLAG("merged_passes");
+    pass_end_is_barrier_ = NVN_FLAG("tight_barriers_pass") || (turnip_driver_ && !NVN_FLAG("no_tight_barriers_pass"));
+    merge_passes_ = NVN_FLAG("merged_passes") || (turnip_driver_ && !NVN_FLAG("no_merged_passes"));
     async_pipelines_ = !NVN_FLAG("no_async_pipelines") && !serial_pipelines_;
     low_table_ = !NVN_FLAG("no_low_table");
     const bool split = !NVN_FLAG("no_split_tables");
     if (split != separate_tables_) graphics_c2_valid_.fill(0);
     separate_tables_ = split;
-    scan_per_pass_ = NVN_FLAG("inspect_per_pass");
+    scan_per_pass_ = NVN_FLAG("inspect_per_pass") || (turnip_driver_ && !NVN_FLAG("no_inspect_per_pass"));
     // A full barrier with nothing recorded since the last one orders nothing; the driver still drains the GPU and
     // flushes its caches for it (on Turnip, a wait for idle each). About half of the ~250 a frame in MH Rise are those.
     // Off by default (Settings → Performance → Skip empty GPU barriers: <datos>/tight_barriers).
@@ -4033,7 +4057,7 @@ void Executor::read_flags() {
     watch_textures_ = !NVN_FLAG("no_texture_watch");
     bindless_ = !NVN_FLAG("no_bindless");
     sampler_compare_af_ = NVN_FLAG("af_compare");
-    sampler_game_af_ = NVN_FLAG("game_af");
+    sampler_game_af_ = NVN_FLAG("game_af") || (turnip_driver_ && !NVN_FLAG("force_4x_af"));
     sampler_no_shadows_ = NVN_FLAG("no_shadows");
     fixed_samplers_ = !NVN_FLAG("no_fixed_sampler");
     image_base_120_ = !NVN_FLAG("image_base_128");
@@ -4835,6 +4859,7 @@ void Executor::astc_worker() {
     pthread_setname_np(pthread_self(), "AstcEncode");
     // Below the game's threads: this is catch-up work (the encoder's helper threads inherit it)
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+    pin_background_thread();
     std::vector<uint8_t> texels;
     for (;;) {
         AstcJob job;
@@ -7819,6 +7844,26 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
         }
         return it->second;
     }
+    bool async_failed = false;
+    if (auto it = async_inflight_.find(h); it != async_inflight_.end()) {
+        const bool ready = it->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        if (!ready && rp_recurring_ && async_pipelines_ && !serial_pipelines_) {
+            g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
+            return VK_NULL_HANDLE;
+        }
+        const PipelineBuild result = ready ? it->second.get() : await_pipeline(it->second);
+        async_inflight_.erase(it);
+        hud::shader_done();
+        if (result.status == VK_SUCCESS && result.pipeline) {
+            if (!per_stage_keys_) {
+                last_pipeline_ = result.pipeline;
+                last_pipeline_hash_ = h;
+                memcpy(&last_pipeline_key_, &key, sizeof key);
+            }
+            return pipelines_[h] = result.pipeline;
+        }
+        async_failed = true;  // Retry synchronously on NvnSubmit (including safe_variant fallbacks).
+    }
     std::optional<PipelineBuild> warm;
     if (!per_stage_keys_) {
         LoadTimer timer(*this, kLdWarm);
@@ -7828,7 +7873,11 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             return pipelines_[h] = warm->pipeline;
         }
     }
-    bool async = async_pipelines_ && rp_recurring_ && !per_stage_keys_ && !key.skip_gs;
+    if (sync_cold_frame_ != frame_) {
+        sync_cold_frame_ = frame_;
+        sync_cold_us_ = 0;
+    }
+    bool async = async_pipelines_ && !serial_pipelines_ && rp_recurring_ && !per_stage_keys_ && !key.skip_gs && !async_failed;
     bool known = false;
     if (async && !known_off_) {
         if (known_frame_ != frame_) {
@@ -7839,6 +7888,12 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             known = true;
             async = false;
         }
+    }
+    // Build isolated cold pipelines synchronously within a per-frame budget (8 ms) so first-use draws don't blink,
+    // while spilling large cold bursts (cutscenes/new scenes/heavy multi-pipeline VFX) to non-blocking workers.
+    if (async && !NVN_FLAG("always_async_pipelines") && !NVN_FLAG("no_sync_pipeline_budget") &&
+        sync_cold_us_ < kSyncColdBudgetUs) {
+        async = false;
     }
     // Un atributo que no cabe en la zancada de su stream (offset + tamaño > stride) lee parte del vértice siguiente. En
     // t6 (05:46, antes de 3d8197d) las cabezas con skinning en compute (la del cazador) se dibujaban en el pase de
@@ -7933,7 +7988,60 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     };
     VkResult created;
     const bool rejected_at_warmup = warm && std::equal(std::begin(rec.module), std::end(rec.module), warm->modules);
-    const bool worker = async && recordable && !rejected_at_warmup;
+    if (async && recordable && !rejected_at_warmup && !NVN_FLAG("blocking_async_pipelines")) {
+        rec.kind = 0;
+        rec.key = key;
+        const VkPipelineLayout pipe_layout = l.pipeline;
+        PipelineTask task([this, rec, inputs, input_types, pipe_layout, rp] {
+            PipelineBuild result;
+            const VkDevice device = vk()->device;
+            VkShaderModule temp_modules[kStages] = {};
+            bool ok = true;
+            for (int s = 0; s < kStages && ok; ++s) {
+                if (s == static_cast<int>(Stage::Compute)) continue;
+                if (rec.key.skip_gs && s == static_cast<int>(Stage::Geometry)) continue;
+                if (!rec.key.stages[s]) continue;
+                if (!(rec.module[s].a | rec.module[s].b)) {
+                    ok = false;
+                    break;
+                }
+                nvnshader::Translated t;
+                if (!cached_translation(rec.module[s], t)) {
+                    ok = false;
+                    break;
+                }
+                const uint64_t fetch = s == static_cast<int>(Stage::Vertex) ? input_types : 0;
+                if (create_fetch_module(device, t.spirv, fetch, &temp_modules[s]) != VK_SUCCESS || !temp_modules[s]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                const auto t0 = std::chrono::steady_clock::now();
+                result.status = driver_cache_.compile([&](VkPipelineCache cache) {
+                    return make_graphics_pipeline(rec.key, temp_modules, inputs, pipe_layout, rp, cache, result.pipeline);
+                });
+                result.driver_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+                if (result.status == VK_SUCCESS && result.pipeline) {
+                    record_pipeline(rec);
+                    driver_cache_.note_prefetch();
+                }
+            } else {
+                result.status = VK_ERROR_INITIALIZATION_FAILED;
+            }
+            for (VkShaderModule m : temp_modules)
+                if (m) vkDestroyShaderModule(device, m, nullptr);
+            return result;
+        });
+        hud::shader_queued();
+        g_drop_stats.pipelines_async.fetch_add(1, std::memory_order_relaxed);
+        g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
+        async_inflight_.emplace(h, enqueue_pipeline(std::move(task), true));
+        return VK_NULL_HANDLE;
+    }
+    // Synchronous first-use builds run directly on NvnSubmit instead of blocking on background workers.
+    const bool worker = NVN_FLAG("worker_first_use_pipelines") && async && recordable && !rejected_at_warmup;
     {
         LoadTimer timer(*this, kLdPipeline);
         if (rejected_at_warmup) {
@@ -7946,16 +8054,20 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             p = result.pipeline;
             created = result.status;
         } else {
+            hud::shader_queued();
             const auto result = build();
+            hud::shader_done();
             p = result.pipeline;
             created = result.status;
         }
     }
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
+    if (created_us > 2000) note_foreground_compile();
     prof_pipeline_us_ += created_us;
     if (known) {
         known_us_ += created_us;
+        if (created_us > kKnownSlowUs) sync_cold_us_ += created_us;
         g_drop_stats.pipelines_known.fetch_add(1, std::memory_order_relaxed);
         g_drop_stats.pipelines_known_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
         if (created_us > kKnownSlowUs && ++known_slow_ >= 3) {
@@ -7964,6 +8076,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
                     "back to the background threads for this session\n", static_cast<unsigned long long>(created_us / 1000));
         }
     } else if (!worker) {
+        sync_cold_us_ += created_us;
         g_drop_stats.pipelines_live.fetch_add(1, std::memory_order_relaxed);
         g_drop_stats.pipelines_live_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
     }
@@ -8937,7 +9050,7 @@ void Executor::draw(const cmd::Draw& in) {
             VkDeviceSize off = 0;
             const VkDeviceSize ssbo_align_pre = std::max<VkDeviceSize>(context.props.limits.minStorageBufferOffsetAlignment, 16);
             if (range.size >= kMirrorMin && !find_overlay(range.address, std::min<uint64_t>(range.size, kStagingChunk), &off) &&
-                !has_clean_uma(range.address, std::min<uint64_t>(range.size, context.props.limits.maxStorageBufferRange), ssbo_align_pre))
+                !(uma_ssbo_ && has_clean_uma(range.address, std::min<uint64_t>(range.size, context.props.limits.maxStorageBufferRange), ssbo_align_pre)))
                 mirror(range.address, range.size, &off);
         }
     }
@@ -9328,7 +9441,7 @@ void Executor::draw(const cmd::Draw& in) {
         VkBuffer uma_ssbo = VK_NULL_HANDLE;
         VkDeviceSize uma_ssbo_offset = 0;
         const VkDeviceSize uma_ssbo_size = from_game ? std::min<VkDeviceSize>(range.size, context.props.limits.maxStorageBufferRange) : 0;
-        if (!ov && !snapshot && from_game && !r.is_written) {
+        if (uma_ssbo_ && !ov && !snapshot && from_game && !r.is_written) {
             if (find_uma_buffer(range.address, uma_ssbo_size, ssbo_align, &uma_ssbo, &uma_ssbo_offset))
                 uma_ssbo_hits_++;
             else
@@ -9795,12 +9908,13 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
     } else {
         LoadTimer timer(*this, kLdPipeline);
         r = driver_cache_.compile([&](VkPipelineCache cache) {
-            return make_compute_pipeline(stripped ? cs.stripped_module : cs.module, l.pipeline, cache, p);
+            return make_compute_pipeline(stripped ? cs.stripped_module : cs.module, l.pipeline, cache, p, cs.spirv_id);
         });
     }
     if (r != VK_SUCCESS) NVN_LOG("vkCreateComputePipelines: %s\n", vk_result_name(r));
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
+    if (created_us > 2000) note_foreground_compile();
     prof_pipeline_us_ += created_us;
     g_drop_stats.pipelines_live.fetch_add(1, std::memory_order_relaxed);
     g_drop_stats.pipelines_live_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
@@ -12000,7 +12114,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         }
         VkBuffer uma_ssbo = VK_NULL_HANDLE;
         VkDeviceSize uma_ssbo_offset = 0;
-        if (!ov && !snapshot_buffer && cacheable && r.kind == Resource::StorageBuffer) {
+        if (uma_ssbo_ && !ov && !snapshot_buffer && cacheable && r.kind == Resource::StorageBuffer) {
             if (find_uma_buffer(range.address, snapshot_size, ssbo_align, &uma_ssbo, &uma_ssbo_offset))
                 uma_ssbo_hits_++;
             else
@@ -12762,7 +12876,7 @@ void Executor::prefetch_compute(const ProgramStage& cs) {
     VkPipeline p = VK_NULL_HANDLE;
     const auto t0 = std::chrono::steady_clock::now();
     if (driver_cache_.compile([&](VkPipelineCache cache) {
-        return make_compute_pipeline(cs.module, l.pipeline, cache, p);
+        return make_compute_pipeline(cs.module, l.pipeline, cache, p, cs.spirv_id);
     }) != VK_SUCCESS) return;
     if (!p) return;
     g_drop_stats.prefetch_ns.fetch_add(
@@ -12798,8 +12912,8 @@ Executor::PipelineFuture Executor::enqueue_pipeline(PipelineTask task, bool firs
 
 void Executor::async_loop() {
     pthread_setname_np(pthread_self(), "PipelinesAsync");
-    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);  // por debajo de los hilos del juego
-    pin_background_thread();  // núcleos pequeños (lo crea NvnSubmit, que está en los grandes)
+    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 2);  // por debajo de NvnSubmit/GameThread, sin inanición en combate
+    pin_background_thread();  // fuera de los núcleos Prime (lo crea NvnSubmit)
     for (;;) {
         PipelineTask job;
         {
@@ -13111,7 +13225,8 @@ void Executor::warm_up() {
             PipelineBuild result;
             const auto start = std::chrono::steady_clock::now();
             result.status = rec.kind == 1
-                ? make_compute_pipeline(modules[static_cast<int>(Stage::Compute)], layout, cache, result.pipeline)
+                ? make_compute_pipeline(modules[static_cast<int>(Stage::Compute)], layout, cache, result.pipeline,
+                                        rec.key.stages[static_cast<int>(Stage::Compute)])
                 : make_graphics_pipeline(rec.key, modules, inputs, layout, rp, cache, result.pipeline);
             result.driver_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
             if (result.status != VK_SUCCESS) std::copy(std::begin(rec.module), std::end(rec.module), result.modules);

@@ -179,10 +179,10 @@ void SignalLightEvent(LightEventType* event) {
 }
 void ClearLightEvent(LightEventType* event) { cas(&reinterpret_cast<LightEvent*>(event)->state, kSignaled, kNotSignaled); }
 void WaitLightEvent(LightEventType* event) {
-    const int64_t start = nnsdk::wait_clock_ns();
+    const int64_t start = nnsdk::slow_wait_start();
     g_light_wake_err = -1;
     light_wait(reinterpret_cast<LightEvent*>(event), -1);
-    if (nnsdk::wait_clock_ns() - start > 150'000'000) {
+    if (start && nnsdk::wait_clock_ns() - start > 150'000'000) {
         auto* e = reinterpret_cast<LightEvent*>(event);
         char what[96];
         snprintf(what, sizeof what, "WaitLightEvent[%s err %d estado %u]", e->auto_clear ? "auto" : "manual",

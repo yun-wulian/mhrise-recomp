@@ -886,7 +886,7 @@ int64_t wait_clock_ns() {
 std::atomic<const void*> g_hot_objects[8];
 std::atomic<uint32_t> g_hot_next{0};
 
-inline int64_t slow_wait_start() { return NVN_FLAG("verbose_log") ? wait_clock_ns() : 0; }
+int64_t slow_wait_start() { return NVN_FLAG("verbose_log") ? wait_clock_ns() : 0; }
 
 void log_signal(const char* what, const void* object, const void* caller) {
     if (!NVN_FLAG("verbose_log")) return;
@@ -902,7 +902,7 @@ void log_signal(const char* what, const void* object, const void* caller) {
 }
 
 void log_slow_wait(const char* what, const void* object, int64_t start_ns, const void* caller) {
-    if (!start_ns) return;
+    if (!start_ns || !NVN_FLAG("verbose_log")) return;
     const int64_t end_ns = wait_clock_ns(), ms = (end_ns - start_ns) / 1'000'000;
     if (ms < 150) return;
     // Solo los objetos en los que espera GameThread (el que despierta primero en cada ciclo lento de MH Rise).
@@ -1576,12 +1576,14 @@ void pin_critical_thread() { pin_current_thread(); }
 
 void pin_background_thread() {
     const CpuMasks& m = cpu_masks();
-    if (!m.usable || affinity_off()) return;
+    // Even on 6+2 SoCs (e.g. Snapdragon 8 Elite) where Prime cores < 3 (m.usable == false) or no_affinity
+    // leaves critical threads unrestricted, keep low-priority background workers off the Prime cluster.
+    if (NVN_FLAG("no_bg_affinity") || CPU_COUNT(&m.big) == 0) return;
     cpu_set_t little;
     CPU_ZERO(&little);
     for (int cpu = 0; cpu < 64; cpu++)
         if (CPU_ISSET(cpu, &m.all) && !CPU_ISSET(cpu, &m.big)) CPU_SET(cpu, &little);
-    if (CPU_COUNT(&little) > 0) sched_setaffinity(0, sizeof little, &little);
+    if (CPU_COUNT(&little) >= 2) sched_setaffinity(0, sizeof little, &little);
 }
 
 std::vector<pid_t> critical_threads() {

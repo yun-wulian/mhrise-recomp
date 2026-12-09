@@ -36,6 +36,7 @@ void thread_totals(size_t* stack_bytes, int* count);
 namespace nnsdk {
 // DEPURACIÓN: reloj y registro de esperas largas (os.cpp).
 int64_t wait_clock_ns();
+int64_t slow_wait_start();
 void log_slow_wait(const char* what, const void* object, int64_t start_ns, const void* caller);
 void log_signal(const char* what, const void* object, const void* caller);
 }  // namespace nnsdk

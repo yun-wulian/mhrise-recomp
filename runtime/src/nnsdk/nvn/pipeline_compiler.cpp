@@ -312,7 +312,8 @@ VkResult make_graphics_pipeline(const PipelineKey& key, const VkShaderModule* mo
     return r == VK_INCOMPLETE && p ? VK_SUCCESS : r;
 }
 
-VkResult make_compute_pipeline(VkShaderModule module, VkPipelineLayout layout, VkPipelineCache cache, VkPipeline& p) {
+VkResult make_compute_pipeline(VkShaderModule module, VkPipelineLayout layout, VkPipelineCache cache, VkPipeline& p,
+                               uint64_t guard_id) {
     p = VK_NULL_HANDLE;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
@@ -320,7 +321,27 @@ VkResult make_compute_pipeline(VkShaderModule module, VkPipelineLayout layout, V
     ci.stage.module = module;
     ci.stage.pName = "main";
     ci.layout = layout;
-    return vkCreateComputePipelines(vk()->device, cache, 1, &ci, nullptr, &p);
+    Guard* g = guard_id ? guard() : nullptr;
+    const uint64_t id = guard_id ? ((guard_id * 0x100000001b3ull) | 1ull) : 0;
+    if (g && !g->skip.empty()) {
+        std::lock_guard lock(g->skip_mutex);
+        if (g->skip.count(id)) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    int slot = -1;
+    if (g && g->slots) {
+        for (int i = 0; i < kGuardSlots && slot < 0; i++) {
+            uint64_t free = 0;
+            if (g->slots[i].compare_exchange_strong(free, id)) slot = i;
+        }
+    }
+    if (slot >= 0) {
+        auto* note = reinterpret_cast<GuardNote*>(g->notes + slot * kGuardNote);
+        note->vertex = 0;
+        snprintf(note->text, sizeof note->text, "compute");
+    }
+    const VkResult r = vkCreateComputePipelines(vk()->device, cache, 1, &ci, nullptr, &p);
+    if (slot >= 0) g->slots[slot].store(0, std::memory_order_release);
+    return r == VK_INCOMPLETE && p ? VK_SUCCESS : r;
 }
 
 }  // namespace nvn

@@ -365,6 +365,11 @@ struct Window {
     // nvnWindowSetCrop: la parte de la textura que va a la pantalla (ancho 0: entera). MH Rise dibuja a 1280x720 en
     // texturas de 1920x1080 y recorta.
     VkRect2D crop{};
+    VkExtent2D display_extent{};
+    VkExtent2D want_extent{};
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    bool want_mailbox = false;
+    bool hw_scaled = false;
     bool rebuild = false;
     bool capture_layers = false; // this swapchain was created with transfer source usage
 };

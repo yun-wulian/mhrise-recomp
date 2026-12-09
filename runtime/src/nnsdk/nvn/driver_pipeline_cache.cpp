@@ -14,9 +14,42 @@
 namespace nvn {
 
 namespace {
-std::string pipeline_cache_path() {
+std::string legacy_pipeline_cache_path() {
     const char* data = getenv("NIER_DATA");
     return std::string(data ? data : "/sdcard/NieR") + "/pipelines.bin";
+}
+
+std::string driver_pipeline_cache_path(const VkPhysicalDeviceProperties& props) {
+    const char* data = getenv("NIER_DATA");
+    char suffix[96];
+    char uuid_hex[VK_UUID_SIZE * 2 + 1] = {};
+    for (size_t i = 0; i < VK_UUID_SIZE; ++i)
+        snprintf(uuid_hex + i * 2, 3, "%02x", static_cast<unsigned>(props.pipelineCacheUUID[i]));
+    snprintf(suffix, sizeof suffix, "/pipelines_%04x_%08x_%s.bin",
+             static_cast<unsigned>(props.vendorID), static_cast<unsigned>(props.deviceID), uuid_hex);
+    return std::string(data ? data : "/sdcard/NieR") + suffix;
+}
+
+bool read_valid_cache_file(const std::string& path, const VkPhysicalDeviceProperties& props, std::vector<uint8_t>& data) {
+    data.clear();
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        fseek(f, 0, SEEK_END);
+        const long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (size > 32 && size < (128l << 20)) {
+            data.resize(static_cast<size_t>(size));
+            if (fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+        }
+        fclose(f);
+    }
+    if (data.empty()) return false;
+    uint32_t header[4];
+    memcpy(header, data.data(), sizeof header);
+    const bool ok = header[0] >= 32 && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                    header[2] == props.vendorID && header[3] == props.deviceID &&
+                    memcmp(data.data() + 16, props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+    if (!ok) data.clear();
+    return ok;
 }
 
 // data en path, por path.tmp y rename (con fsync antes: un corte deja el fichero de antes entero), a ritmo: trozos de 1
@@ -58,24 +91,17 @@ bool write_file_paced(const std::string& path, const uint8_t* data, size_t size)
 // La cabecera se comprueba antes de dársela al driver (un fichero de otro driver o roto se descarta).
 void DriverPipelineCache::load() {
     VkContext* c = vk();
+    const std::string path = driver_pipeline_cache_path(c->props);
+    std::string loaded_from = path;
     std::vector<uint8_t> data;
-    if (FILE* f = fopen(pipeline_cache_path().c_str(), "rb")) {
-        fseek(f, 0, SEEK_END);
-        long size = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (size > 32 && size < (128l << 20)) {
-            data.resize(static_cast<size_t>(size));
-            if (fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
+    if (!read_valid_cache_file(path, c->props, data)) {
+        const std::string legacy = legacy_pipeline_cache_path();
+        if (read_valid_cache_file(legacy, c->props, data)) {
+            if (rename(legacy.c_str(), path.c_str()) == 0)
+                loaded_from = path + " (migrado de pipelines.bin)";
+            else
+                loaded_from = legacy;
         }
-        fclose(f);
-    }
-    if (!data.empty()) {
-        uint32_t header[4];
-        memcpy(header, data.data(), sizeof header);
-        const bool ok = header[0] >= 32 && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
-                        header[2] == c->props.vendorID && header[3] == c->props.deviceID &&
-                        memcmp(data.data() + 16, c->props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
-        if (!ok) data.clear();
     }
     VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     ci.initialDataSize = data.size();
@@ -86,7 +112,7 @@ void DriverPipelineCache::load() {
         ci.pInitialData = nullptr;
         if (vkCreatePipelineCache(c->device, &ci, nullptr, &pipeline_cache_) != VK_SUCCESS) pipeline_cache_ = VK_NULL_HANDLE;
     }
-    NVN_LOG("caché de pipelines: %zu KB leídos de la SD\n", data.size() >> 10);
+    NVN_LOG("caché de pipelines: %zu KB leídos de %s\n", data.size() >> 10, loaded_from.c_str());
     if (!NVN_FLAG("no_warmup")) warm_cache_data_ = std::move(data);  // la caché del precalentado empieza igual
 }
 
@@ -119,8 +145,9 @@ void DriverPipelineCache::save(uint64_t frame) {
     const uint64_t snapshot = pipelines_created_;
     pipelines_saved_at_ = now;
     const VkDevice device = vk()->device;
+    const std::string save_path = driver_pipeline_cache_path(vk()->props);
     const VkPipelineCache cache = pipeline_cache_;
-    std::thread([this, device, cache, fresh, snapshot] {
+    std::thread([this, device, save_path, cache, fresh, snapshot] {
         pthread_setname_np(pthread_self(), "GuardaPipelines");
         // Lo crea NvnSubmit (presenta y llama a profile_frame): hereda su nice -10 (kSubmitNice) y su máscara de núcleos
         // grandes (esta la devuelve os.cpp en la revisión de cada segundo). Para leer la caché, como un hilo del juego.
@@ -140,7 +167,7 @@ void DriverPipelineCache::save(uint64_t frame) {
         }
         const auto got = std::chrono::steady_clock::now();
         setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);  // ya sin el cerrojo: por debajo de todo
-        const bool written = !data.empty() && write_file_paced(pipeline_cache_path(), data.data(), data.size());
+        const bool written = !data.empty() && write_file_paced(save_path, data.data(), data.size());
         const auto ms = [](std::chrono::steady_clock::duration d) {
             return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(d).count());
         };

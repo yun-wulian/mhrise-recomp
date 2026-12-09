@@ -53,7 +53,7 @@ constexpr uint32_t kW = 44, kH = 26;       // en píxeles del swapchain (1920x10
 constexpr int32_t kX = 8, kY = 8;          // esquina superior izquierda
 // The overlay with its other lines: a box at most this big (scale-2 text, 12 x 20 pixels a character and a line)
 constexpr uint32_t kStatsW = 360, kStatsH = 170;
-constexpr int kStatsLine = 20, kStatsPad = 8, kStatsLines = 8;
+constexpr int kStatsLines = 8;
 std::atomic<int> g_building{0};  // pipelines in the background threads (shader_queued / shader_done)
 // El panel de ajustes (ver hud.h): un cajón que sale del borde derecho, de un tercio del ancho de la pantalla y toda su
 // altura, con una fila por ajuste.
@@ -141,7 +141,8 @@ public:
         generated_.push_back(last_real_);
         trim(generated_, last_real_);
     }
-    void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format) {
+    void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format,
+                VkExtent2D display_extent) {
         uploads.panel.reset();
         // The counter goes off with no_fps in mhr.ini (live, as always) or from the panel, which writes that same line:
         // the choice also holds the next time the game opens.
@@ -152,31 +153,44 @@ public:
         if (failed_) return;
         const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
         if (!bgra && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) return;
+        const bool compact = (display_extent.height > 0 && display_extent.height >= (extent.height * 3) / 2) ||
+                             extent.height < 960;
+        const int32_t ox = compact ? 4 : kX, oy = compact ? 4 : kY;
         const bool stats = !NVN_FLAG("no_hud_frametime") || !NVN_FLAG("no_hud_cpu") || !NVN_FLAG("no_hud_gpu") || !NVN_FLAG("no_hud_ram") ||
                            !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
         if (!hidden_ && stats) {
-            if (extent.width >= kX + kStatsW && extent.height >= kY + kStatsH &&
+            const int stats_scale = compact ? 1 : 2;
+            const uint32_t min_w = compact ? 180 : kStatsW, min_h = compact ? 85 : kStatsH;
+            if (extent.width >= static_cast<uint32_t>(ox) + min_w &&
+                extent.height >= static_cast<uint32_t>(oy) + min_h &&
                 reserve(uploads.counter, kStatsW, kStatsH)) {
                 sample(now);
                 Buffer& b = *uploads.counter;
                 uint32_t bw = 0, bh = 0;
-                draw_stats(reinterpret_cast<Rgba*>(b.data), bgra, &bw, &bh);
+                draw_stats(reinterpret_cast<Rgba*>(b.data), bgra, stats_scale, &bw, &bh);
                 VkBufferImageCopy region{};
                 region.bufferRowLength = kStatsW;
                 region.bufferImageHeight = kStatsH;
                 region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.imageOffset = {kX, kY, 0};
+                region.imageOffset = {ox, oy, 0};
                 region.imageExtent = {bw, bh, 1};
                 overlay_copy(cmd, b, image, region);
             }
-        } else if (!hidden_ && extent.width >= kX + kW && extent.height >= kY + kH && reserve(uploads.counter, kW, kH)) {
-            Buffer& b = *uploads.counter;
-            draw(reinterpret_cast<Rgba*>(b.data), bgra);
-            VkBufferImageCopy region{};
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageOffset = {kX, kY, 0};
-            region.imageExtent = {kW, kH, 1};
-            overlay_copy(cmd, b, image, region);
+        } else if (!hidden_) {
+            const uint32_t box_w = compact ? 20 : kW, box_h = compact ? 11 : kH;
+            if (extent.width >= static_cast<uint32_t>(ox) + box_w &&
+                extent.height >= static_cast<uint32_t>(oy) + box_h &&
+                reserve(uploads.counter, kW, kH)) {
+                Buffer& b = *uploads.counter;
+                draw(reinterpret_cast<Rgba*>(b.data), bgra, compact);
+                VkBufferImageCopy region{};
+                region.bufferRowLength = kW;
+                region.bufferImageHeight = kH;
+                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.imageOffset = {ox, oy, 0};
+                region.imageExtent = {box_w, box_h, 1};
+                overlay_copy(cmd, b, image, region);
+            }
         }
         record_panel(uploads, cmd, image, extent, bgra, now);
     }
@@ -186,6 +200,8 @@ private:
         order_present_writes(cmd, image);
         vkCmdCopyBufferToImage(cmd, b.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
     }
+    static int panel_header_h(uint32_t h) { return h < 1000 ? 96 : kPanelHeader; }
+    static int panel_row_h(uint32_t h) { return h < 1000 ? 88 : kPanelRow; }
     static void trim(std::deque<int64_t>& q, int64_t now) {
         while (!q.empty() && now - q.front() > 1000000000) q.pop_front();
     }
@@ -275,12 +291,14 @@ private:
                 set_panel(false, now);
                 touch_handled_ = t.serial;
             } else if (ended) {
-                if (std::abs(dx) < 32 && std::abs(dy) < 32) {
+                const int tap_slop = extent.height < 1000 ? 22 : 32;
+                const int hdr = panel_header_h(extent.height), row_h = panel_row_h(extent.height);
+                if (std::abs(dx) < tap_slop && std::abs(dy) < tap_slop) {
                     if (t.x < w - panel_w) {
                         set_panel(false, now);
                     } else {
                         touched_at_ = now;
-                        const int row = t.y >= kPanelHeader ? (t.y - kPanelHeader) / kPanelRow : -1;
+                        const int row = t.y >= hdr ? (t.y - hdr) / row_h : -1;
                         RowId ids[4];
                         if (row >= 0 && row < rows(ids)) {
                             if (ids[row] == kRowFps) set_hidden(!hidden_);
@@ -332,7 +350,7 @@ private:
     }
     void record_panel(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool bgra, int64_t now) {
         const uint32_t w = extent.width / 3, h = extent.height;
-        if (w < 360 || h < static_cast<uint32_t>(kPanelHeader + kPanelRow)) return;
+        if (w < 240 || h < static_cast<uint32_t>(panel_header_h(h) + panel_row_h(h))) return;
         const uint32_t visible = static_cast<uint32_t>(panel_shown(now) * w + 0.5f);
         if (!visible) return;
         if (panel_w_ != w || panel_h_ != h || panel_bgra_ != bgra) panel_dirty_ = true;
@@ -390,11 +408,14 @@ private:
             }
         };
         const bool es = spanish();
-        const int margin = 44;
+        const bool compact = h < 1000 || w < 520;
+        const int hdr = panel_header_h(panel_h_), row_h = panel_row_h(panel_h_);
+        const int margin = compact ? 22 : 44;
+        const int title_scale = compact ? 4 : 6, row_scale = compact ? 3 : 4, hint_scale = compact ? 2 : 3;
         rect(0, 0, w, h, kBack);
         rect(0, 0, 4, h, kEdge);  // el canto que da al juego
-        text(margin, (kPanelHeader - 7 * 6) / 2, 6, es ? "AJUSTES" : "SETTINGS", kText);
-        rect(4, kPanelHeader - 3, w - 4, 3, kEdge);
+        text(margin, (hdr - 7 * title_scale) / 2, title_scale, es ? "AJUSTES" : "SETTINGS", kText);
+        rect(4, hdr - 3, w - 4, 3, kEdge);
         // Las filas de rows(): el contador de FPS, el modo TV y volver a elegir la carpeta del juego.
         struct Row {
             const char* es;
@@ -409,23 +430,25 @@ private:
                            {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_}};
         RowId ids[4];
         const int count = rows(ids);
-        int y = kPanelHeader;
+        int y = hdr;
         for (int k = 0; k < count; k++) {
             const Row& row = all[ids[k]];
-            const int sw = 132, sh = 60, sx = w - sw - margin, sy = y + (kPanelRow - sh) / 2;
+            const int sw = compact ? 88 : 132, sh = compact ? 40 : 60;
+            const int sx = w - sw - margin, sy = y + (row_h - sh) / 2;
             if (row.hint_es) {
-                text(margin, y + 30, 4, es ? row.es : row.en, kText);
-                text(margin, y + 30 + 7 * 4 + 14, 3, es ? row.hint_es : row.hint_en, kDim);
+                const int top = compact ? 18 : 30, gap = compact ? 10 : 14;
+                text(margin, y + top, row_scale, es ? row.es : row.en, kText);
+                text(margin, y + top + 7 * row_scale + gap, hint_scale, es ? row.hint_es : row.hint_en, kDim);
             } else {
-                text(margin, y + (kPanelRow - 7 * 4) / 2, 4, es ? row.es : row.en, kText);
+                text(margin, y + (row_h - 7 * row_scale) / 2, row_scale, es ? row.es : row.en, kText);
             }
             pill(sx, sy, sw, sh, row.on ? kGood : kOff);
             pill(row.on ? sx + sw - sh + 5 : sx + 5, sy + 5, sh - 10, sh - 10, kKnob);
-            rect(margin, y + kPanelRow - 2, w - 2 * margin, 2, kLine);
-            y += kPanelRow;
+            rect(margin, y + row_h - 2, w - 2 * margin, 2, kLine);
+            y += row_h;
         }
         // Al pie, cómo se cierra.
-        text(margin, h - 70, 3, es ? "TOCA FUERA PARA CERRAR" : "TAP OUTSIDE TO CLOSE", kDim);
+        text(margin, h - (compact ? 42 : 70), hint_scale, es ? "TOCA FUERA PARA CERRAR" : "TAP OUTSIDE TO CLOSE", kDim);
     }
     bool reserve(std::shared_ptr<Buffer>& buffer, uint32_t width, uint32_t height) {
         const VkDeviceSize size = VkDeviceSize{width} * height * 4;
@@ -541,7 +564,7 @@ private:
         }
     }
     // The box: the FPS (in its colour) and each line that's on. bw, bh: the part of the buffer drawn.
-    void draw_stats(Rgba* px, bool bgra, uint32_t* bw, uint32_t* bh) {
+    void draw_stats(Rgba* px, bool bgra, int scale, uint32_t* bw, uint32_t* bh) {
         if (last_real_ - text_at_ > 250000000 || !text_at_) {
             text_at_ = last_real_;
             shown_ = static_cast<int>(reals_.size() + generated_.size());
@@ -596,8 +619,9 @@ private:
         }
         size_t longest = 0;
         for (int k = 0; k < n; k++) longest = std::max(longest, strlen(lines[k].text));
-        const int w = std::min<int>(kStatsW, static_cast<int>(longest) * 12 - 2 + 2 * kStatsPad);
-        const int h = std::min<int>(kStatsH, n * kStatsLine + 2 * kStatsPad - 6);
+        const int step = 6 * scale, line_h = 10 * scale, pad = 4 * scale;
+        const int w = std::min<int>(kStatsW, static_cast<int>(longest) * step - scale + 2 * pad);
+        const int h = std::min<int>(kStatsH, n * line_h + 2 * pad - 3 * scale);
         const auto put = [&](int x, int y, Rgba c) {
             if (x < 0 || y < 0 || x >= w || y >= h) return;
             px[y * static_cast<int>(kStatsW) + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
@@ -605,9 +629,9 @@ private:
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++) put(x, y, kBack);
         for (int k = 0; k < n; k++) {
-            int x = kStatsPad;
-            const int y = kStatsPad + k * kStatsLine;
-            for (const char* s = lines[k].text; *s; s++, x += 12) {
+            int x = pad;
+            const int y = pad + k * line_h;
+            for (const char* s = lines[k].text; *s; s++, x += step) {
                 const Glyph* g = nullptr;
                 for (const Glyph& f : kFont)
                     if (f.c == *s) g = &f;
@@ -615,17 +639,19 @@ private:
                 for (int r = 0; r < 7; r++)
                     for (int b = 0; b < 5; b++)
                         if (g->rows[r] & (0x10 >> b))
-                            for (int yy = 0; yy < 2; yy++)
-                                for (int xx = 0; xx < 2; xx++) put(x + b * 2 + xx, y + r * 2 + yy, lines[k].color);
+                            for (int yy = 0; yy < scale; yy++)
+                                for (int xx = 0; xx < scale; xx++) put(x + b * scale + xx, y + r * scale + yy, lines[k].color);
             }
         }
         *bw = static_cast<uint32_t>(w);
         *bh = static_cast<uint32_t>(h);
     }
 
-    void draw(Rgba* px, bool bgra) {
+    void draw(Rgba* px, bool bgra, bool compact) {
+        const int box_w = compact ? 20 : static_cast<int>(kW), box_h = compact ? 11 : static_cast<int>(kH);
+        const int fps_scale = compact ? 1 : 3;
         const auto put = [&](int x, int y, Rgba c) {
-            if (x < 0 || y < 0 || x >= static_cast<int>(kW) || y >= static_cast<int>(kH)) return;
+            if (x < 0 || y < 0 || x >= box_w || y >= box_h) return;
             px[y * kW + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
         };
         const auto rect = [&](int x0, int y0, int w, int h, Rgba c) {
@@ -643,7 +669,7 @@ private:
                         if (g->rows[r] & (0x10 >> b)) rect(x + b * scale, y + r * scale, scale, scale, c);
             }
         };
-        rect(0, 0, kW, kH, kBack);
+        rect(0, 0, box_w, box_h, kBack);
 
         // El número cambia cuatro veces por segundo, para que se pueda leer.
         if (last_real_ - text_at_ > 250000000 || !text_at_) {
@@ -655,8 +681,8 @@ private:
         const Rgba color = shown_ >= target - 1 ? kGood : shown_ >= target * 5 / 6 ? kWarn : kBad;
         char line[8];
         snprintf(line, sizeof line, "%d", std::min(shown_, 99));
-        const int width = static_cast<int>(strlen(line)) * 6 * 3 - 3;
-        text((static_cast<int>(kW) - width) / 2, 3, 3, line, color);
+        const int width = static_cast<int>(strlen(line)) * 6 * fps_scale - fps_scale;
+        text((box_w - width) / 2, compact ? 2 : 3, fps_scale, line, color);
     }
 
     std::shared_ptr<Buffer> panel_;
@@ -694,8 +720,9 @@ void real_frame(int64_t now_ns) { g_hud.real_frame(now_ns); }
 void shader_queued() { g_building.fetch_add(1, std::memory_order_relaxed); }
 void shader_done() { g_building.fetch_sub(1, std::memory_order_relaxed); }
 void generated_frame() { g_hud.generated_frame(); }
-void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format) {
-    g_hud.record(uploads, cmd, image, extent, format);
+void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format,
+            VkExtent2D display_extent) {
+    g_hud.record(uploads, cmd, image, extent, format, display_extent);
 }
 
 }  // namespace nvn::hud

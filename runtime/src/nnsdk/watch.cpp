@@ -33,7 +33,7 @@ constexpr uintptr_t kPage = 4096;
 constexpr uint8_t kWatched = 1, kOpen = 2, kAliased = 4;  // kAliased: algún pool virtual la ve en otra dirección
 constexpr uint8_t kHot = 16;                              // página caliente mantenida abierta (revisada por huella de 4 KB)
 constexpr uint8_t kHotPromoteStreak = 3;
-constexpr uint8_t kHotActiveTtl = 64;                     // ~10 frames (a ~6 envíos/frame) sin cambios antes de volver a PROT_READ
+constexpr uint8_t kHotActiveTtl = 12;                     // ~2 frames (a ~6 envíos/frame) sin cambios antes de volver a PROT_READ
 constexpr uint64_t kZeroKey = 0xFFFFFFFF00000000ull;      // página de un pool virtual sin nada mapeado
 
 uintptr_t g_map = 0;

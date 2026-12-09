@@ -94,11 +94,55 @@ bool init_presenter(nvn::VkContext& c) {
     return false;
 }
 
+bool want_mailbox_present() {
+    return !nnsdk::ini::on("lsfg") && !NVN_FLAG("vsync_fifo");
+}
+
+VkExtent2D wanted_swapchain_extent(const nvn::Window& w, VkExtent2D display, bool* scaled_out = nullptr) {
+    if (scaled_out) *scaled_out = false;
+    if (!display.width || !display.height) return display;
+    const bool allow = NVN_FLAG("no_fsr") && !nnsdk::ini::on("lsfg") &&
+                       !NVN_FLAG("native_swapchain") && !NVN_FLAG("capture_layers");
+    if (!allow || w.crop.offset.x != 0 || w.crop.offset.y != 0 ||
+        w.crop.extent.width < 640 || w.crop.extent.height < 360)
+        return display;
+    const uint32_t cw = w.crop.extent.width, ch = w.crop.extent.height;
+    uint32_t tw = cw, th = ch;
+    const double disp_aspect = static_cast<double>(display.width) / static_cast<double>(display.height);
+    const uint32_t match_h = std::max(1u, static_cast<uint32_t>(std::lround(cw / disp_aspect)));
+    if (std::abs(static_cast<int>(match_h) - static_cast<int>(ch)) <= 2) {
+        // Adaptive full-screen window (e.g. 1280x802 on 3040x1904): exact 1:1 buffer match for hardware DPU scanout.
+        tw = cw;
+        th = ch;
+    } else if (match_h >= ch) {
+        tw = cw;
+        th = (match_h + 1u) & ~1u;
+    } else {
+        th = ch;
+        tw = (std::max(1u, static_cast<uint32_t>(std::lround(ch * disp_aspect))) + 1u) & ~1u;
+    }
+    if (uint64_t{tw} * th * 4 >= uint64_t{display.width} * display.height * 3) return display;
+    if (scaled_out) *scaled_out = true;
+    return {tw, th};
+}
+
 bool build_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
     if (!c || !init_presenter(*c)) return false;
+    auto* native_win = static_cast<ANativeWindow*>(w.native_window);
+    if (native_win && (!w.display_extent.width || !w.display_extent.height)) {
+        const int32_t nw = ANativeWindow_getWidth(native_win);
+        const int32_t nh = ANativeWindow_getHeight(native_win);
+        if (nw > 0 && nh > 0) w.display_extent = {static_cast<uint32_t>(nw), static_cast<uint32_t>(nh)};
+    }
+    bool hw_scaled = false;
+    const VkExtent2D target_extent = wanted_swapchain_extent(w, w.display_extent, &hw_scaled);
+    if (native_win && target_extent.width && target_extent.height) {
+        ANativeWindow_setBuffersGeometry(native_win, static_cast<int32_t>(target_extent.width),
+                                         static_cast<int32_t>(target_extent.height), 0);
+    }
     VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
-    sci.window = static_cast<ANativeWindow*>(w.native_window);
+    sci.window = native_win;
     if (VkResult r = vkCreateAndroidSurfaceKHR(c->instance, &sci, nullptr, &w.surface); r != VK_SUCCESS) {
         NVN_LOG("vkCreateAndroidSurfaceKHR: %s\n", nvn::vk_result_name(r));
         return false;
@@ -116,11 +160,34 @@ bool build_swapchain(nvn::Window& w) {
     // La pantalla de la Flip es vertical de fábrica (1080x1920) y Android la usa girada: el surface
     // da el tamaño ya en horizontal (1920x1080) con una rotación de 90°. Pretransformar obligaría a
     // dibujar girado (el blit no puede), así que se pide sin transformar y la gira el compositor.
-    w.extent = caps.currentExtent;
+    const VkExtent2D desired = (target_extent.width && target_extent.height) ? target_extent : caps.currentExtent;
+    w.extent = {std::clamp(desired.width, caps.minImageExtent.width, caps.maxImageExtent.width),
+                std::clamp(desired.height, caps.minImageExtent.height, caps.maxImageExtent.height)};
+    w.want_extent = target_extent;
+    w.hw_scaled = hw_scaled;
     VkSurfaceTransformFlagBitsKHR transform = caps.currentTransform;
     if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-    NVN_LOG("swapchain %ux%u (transformación actual 0x%x, usada 0x%x)\n", w.extent.width, w.extent.height,
-            caps.currentTransform, transform);
+    NVN_LOG("swapchain %ux%u (pantalla %ux%u%s, transformación actual 0x%x, usada 0x%x)\n", w.extent.width, w.extent.height,
+            w.display_extent.width, w.display_extent.height, hw_scaled ? ", DPU" : "", caps.currentTransform, transform);
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    const bool want_mb = want_mailbox_present();
+    w.want_mailbox = want_mb;
+    if (want_mb) {
+        uint32_t pm_count = 0;
+        if (vkGetPhysicalDeviceSurfacePresentModesKHR(c->gpu, w.surface, &pm_count, nullptr) == VK_SUCCESS && pm_count) {
+            std::vector<VkPresentModeKHR> modes(pm_count);
+            if (vkGetPhysicalDeviceSurfacePresentModesKHR(c->gpu, w.surface, &pm_count, modes.data()) == VK_SUCCESS) {
+                for (VkPresentModeKHR m : modes) {
+                    if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
+                        present_mode = m;
+                        break;
+                    }
+                    if (m == VK_PRESENT_MODE_FIFO_RELAXED_KHR) present_mode = m;
+                }
+            }
+        }
+    }
+    w.present_mode = present_mode;
     VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     info.surface = w.surface;
     info.minImageCount = std::max(nvn::lsfg::swapchain_images(caps), caps.minImageCount);  // 4 con LSFG posible
@@ -137,7 +204,7 @@ bool build_swapchain(nvn::Window& w) {
     info.preTransform = transform;
     info.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     if (!(caps.supportedCompositeAlpha & info.compositeAlpha)) info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    info.presentMode = present_mode;
     info.clipped = VK_TRUE;
     if (VkResult r = vkCreateSwapchainKHR(c->device, &info, nullptr, &w.swapchain); r != VK_SUCCESS) {
         NVN_LOG("vkCreateSwapchainKHR: %s\n", nvn::vk_result_name(r));
@@ -158,8 +225,11 @@ bool build_swapchain(nvn::Window& w) {
         if (c->present_fences && vkCreateFence(c->device, &fi, nullptr, &w.images[i].released) != VK_SUCCESS) return false;
     }
 
-    NVN_LOG("swapchain %ux%u, %u imágenes, formato %d, present fences %d\n",
-            w.extent.width, w.extent.height, count, format.format, c->present_fences);
+    NVN_LOG("swapchain %ux%u, %u imágenes, formato %d, modo %s, present fences %d\n",
+            w.extent.width, w.extent.height, count, format.format,
+            present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
+            : present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "FIFO_RELAXED" : "FIFO",
+            c->present_fences);
     return true;
 }
 
@@ -486,7 +556,7 @@ void dynamic_resolution(int64_t period_ns) {
 // Sin frames lentos, una cada 60 s. Con fflush: si el juego se cierra, no se pierde lo último (va por la tubería, no a la
 // SD desde aquí).
 void log_pace(const nvn::Window& w) {
-    if (!NVN_FLAG("perf_stats") && !NVN_FLAG("verbose_log")) return;
+    if (NVN_FLAG("no_pace_log")) return;
     using clock = std::chrono::steady_clock;
     auto proc_cpu_ns = []() -> uint64_t {
         timespec ts{};
@@ -494,7 +564,7 @@ void log_pace(const nvn::Window& w) {
                    ? static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(ts.tv_nsec)
                    : 0ull;
     };
-    static clock::time_point window_start = clock::now(), last_present = window_start, last_line = window_start;
+    static clock::time_point window_start = clock::now(), last_present = window_start;
     static uint64_t window_proc_cpu_ns = proc_cpu_ns();
     static uint64_t frames = 0, slow = 0, worst_ns = 0;
     const clock::time_point now = clock::now();
@@ -504,7 +574,9 @@ void log_pace(const nvn::Window& w) {
     if (gap > 40'000'000) slow++;
     worst_ns = std::max(worst_ns, gap);
     const double secs = std::chrono::duration<double>(now - window_start).count();
-    if (secs < 10.0) return;
+    const bool detailed = NVN_FLAG("perf_stats") || NVN_FLAG("verbose_log");
+    const bool should_log = secs >= 60.0 || (secs >= 10.0 && (detailed ? slow > 0 : worst_ns >= 250'000'000ull));
+    if (!should_log) return;
     nvn::DropStats& d = nvn::g_drop_stats;
     auto take = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
     const uint64_t gpu_sum = take(d.gpu_sum_ns), gpu_max = take(d.gpu_max_ns), gpu_frames = take(d.gpu_frames);
@@ -532,36 +604,34 @@ void log_pace(const nvn::Window& w) {
         slowest = std::move(d.slow_summary);
         d.slow_summary.clear();
     }
-    if (slow || uma_pools || now - last_line >= std::chrono::seconds(60)) {
-        last_line = now;
-        const uint64_t denom = std::max<uint64_t>(frames, 1);
-        NVN_LOG("ritmo: %.1f fps, %llu frames de más de 40 ms (el peor %.0f ms), intervalo %d, resolución x%.3f (%llu cambios); "
-                "GPU del juego %.1f ms (peor "
-                "%.1f); ejecutor %.2f ms/frame (peor %.1f, %.1f esperando a la GPU); CPU proceso %.2f ms/frame; pipelines en NvnSubmit %llu (%.0f ms), "
-                "en segundo plano %llu (%.1f ms esperando pipelines), %llu draws omitidos por traducción, registradas %llu (%.0f ms); traducciones en NvnSubmit %llu (%.0f ms), precargadas %llu "
-                "(%.0f ms)\n",
-                frames / secs, static_cast<unsigned long long>(slow), worst_ns / 1e6, w.present_interval, kRates[g_dynres.level],
-                static_cast<unsigned long long>(std::exchange(g_dynres.changes, 0)),
-                gpu_frames ? gpu_sum / 1e6 / gpu_frames : 0.0, gpu_max / 1e6, run / 1e6 / denom,
-                run_max / 1e6, wait / 1e6 / denom, proc_cpu_delta_ns / 1e6 / denom,
-                static_cast<unsigned long long>(live), live_ns / 1e6,
-                static_cast<unsigned long long>(async), pipeline_wait / 1e6, static_cast<unsigned long long>(skipped),
-                static_cast<unsigned long long>(known), known_ns / 1e6, static_cast<unsigned long long>(translated), translated_ns / 1e6, static_cast<unsigned long long>(prefetched),
-                prefetch_ns / 1e6);
-        if (uma_pools || uma_vb_h || uma_ib_h || uma_ssbo_h) {
-            NVN_LOG("uma: pools %llu (%llu MB) | VB %llu/%llu (%.1f%%) | IB %llu/%llu (%.1f%%) | SSBO %llu/%llu (%.1f%%) | syncs %llu\n",
-                    static_cast<unsigned long long>(uma_pools), static_cast<unsigned long long>(uma_bytes >> 20),
-                    static_cast<unsigned long long>(uma_vb_h), static_cast<unsigned long long>(uma_vb_h + uma_vb_f),
-                    (uma_vb_h + uma_vb_f) ? 100.0 * uma_vb_h / (uma_vb_h + uma_vb_f) : 0.0,
-                    static_cast<unsigned long long>(uma_ib_h), static_cast<unsigned long long>(uma_ib_h + uma_ib_f),
-                    (uma_ib_h + uma_ib_f) ? 100.0 * uma_ib_h / (uma_ib_h + uma_ib_f) : 0.0,
-                    static_cast<unsigned long long>(uma_ssbo_h), static_cast<unsigned long long>(uma_ssbo_h + uma_ssbo_f),
-                    (uma_ssbo_h + uma_ssbo_f) ? 100.0 * uma_ssbo_h / (uma_ssbo_h + uma_ssbo_f) : 0.0,
-                    static_cast<unsigned long long>(uma_waits));
-        }
-        if (slowest_ns) NVN_LOG("ritmo: el envío más lento, %.0f ms: %s\n", slowest_ns / 1e6, slowest.c_str());
-        fflush(stdout);
+    const uint64_t denom = std::max<uint64_t>(frames, 1);
+    const float heat = nvn::thermal_headroom();
+    NVN_LOG("ritmo: %.1f fps, %llu frames de más de 40 ms (el peor %.0f ms), intervalo %d, resolución x%.3f (%llu cambios), calor %.2f; "
+            "GPU del juego %.1f ms (peor "
+            "%.1f); ejecutor %.2f ms/frame (peor %.1f, %.1f esperando a la GPU); CPU proceso %.2f ms/frame; pipelines en NvnSubmit %llu (%.0f ms), "
+            "en segundo plano %llu (%.1f ms esperando pipelines), %llu draws omitidos por traducción, registradas %llu (%.0f ms); traducciones en NvnSubmit %llu (%.0f ms), precargadas %llu "
+            "(%.0f ms)\n",
+            frames / secs, static_cast<unsigned long long>(slow), worst_ns / 1e6, w.present_interval, kRates[g_dynres.level],
+            static_cast<unsigned long long>(std::exchange(g_dynres.changes, 0)), heat,
+            gpu_frames ? gpu_sum / 1e6 / gpu_frames : 0.0, gpu_max / 1e6, run / 1e6 / denom,
+            run_max / 1e6, wait / 1e6 / denom, proc_cpu_delta_ns / 1e6 / denom,
+            static_cast<unsigned long long>(live), live_ns / 1e6,
+            static_cast<unsigned long long>(async), pipeline_wait / 1e6, static_cast<unsigned long long>(skipped),
+            static_cast<unsigned long long>(known), known_ns / 1e6, static_cast<unsigned long long>(translated), translated_ns / 1e6, static_cast<unsigned long long>(prefetched),
+            prefetch_ns / 1e6);
+    if (uma_pools || uma_vb_h || uma_ib_h || uma_ssbo_h) {
+        NVN_LOG("uma: pools %llu (%llu MB) | VB %llu/%llu (%.1f%%) | IB %llu/%llu (%.1f%%) | SSBO %llu/%llu (%.1f%%) | syncs %llu\n",
+                static_cast<unsigned long long>(uma_pools), static_cast<unsigned long long>(uma_bytes >> 20),
+                static_cast<unsigned long long>(uma_vb_h), static_cast<unsigned long long>(uma_vb_h + uma_vb_f),
+                (uma_vb_h + uma_vb_f) ? 100.0 * uma_vb_h / (uma_vb_h + uma_vb_f) : 0.0,
+                static_cast<unsigned long long>(uma_ib_h), static_cast<unsigned long long>(uma_ib_h + uma_ib_f),
+                (uma_ib_h + uma_ib_f) ? 100.0 * uma_ib_h / (uma_ib_h + uma_ib_f) : 0.0,
+                static_cast<unsigned long long>(uma_ssbo_h), static_cast<unsigned long long>(uma_ssbo_h + uma_ssbo_f),
+                (uma_ssbo_h + uma_ssbo_f) ? 100.0 * uma_ssbo_h / (uma_ssbo_h + uma_ssbo_f) : 0.0,
+                static_cast<unsigned long long>(uma_waits));
     }
+    if (slowest_ns) NVN_LOG("ritmo: el envío más lento, %.0f ms: %s\n", slowest_ns / 1e6, slowest.c_str());
+    fflush(stdout);
     window_start = now;
     frames = slow = worst_ns = 0;
 }
@@ -612,12 +682,19 @@ float game_max_fps(int cap) {
 // superficie de la vieja y, si hay una nueva, se crean en ella. Antes, al volver del escritorio la pantalla se quedaba
 // en negro (se seguía presentando en la ventana destruida).
 void follow_native_window(nvn::Window& w) {
+    if (w.swapchain && !w.rebuild && w.display_extent.width && w.display_extent.height) {
+        const bool want_mb = want_mailbox_present();
+        const VkExtent2D want_ext = wanted_swapchain_extent(w, w.display_extent);
+        if (want_mb != w.want_mailbox || want_ext.width != w.want_extent.width || want_ext.height != w.want_extent.height)
+            w.rebuild = true;
+    }
     NnsdkWindow* state = nnsdk::host().window_state;
     const uint32_t serial = state ? state->serial.load(std::memory_order_acquire) : 0;
     if (!w.rebuild && (!state || serial == state->done.load(std::memory_order_relaxed))) return;
     void* now = state ? state->window.load(std::memory_order_acquire) : w.native_window;
     nvn::VkContext* c = nvn::vk();
     if (now != w.native_window || !w.swapchain || w.rebuild) {
+        if (now != w.native_window) w.display_extent = {};
         {
             std::lock_guard queue_lock(nvn::vk_queue_mutex());
             vkQueueWaitIdle(c->queue);  // lo presentado en la vieja, terminado antes de soltarla
@@ -718,7 +795,7 @@ void show(nvn::Window& w, nvn::ResourceRef<nvn::Texture> source) {
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(slot.cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     }
-    hud::record(slot.hud, slot.cmd, target.image, w.extent, w.format);
+    hud::record(slot.hud, slot.cmd, target.image, w.extent, w.format, w.display_extent);
     const auto final_layout = slot.probe.record(slot.cmd, t, crop, w, target.image, path);
     present_image_barrier(slot.cmd, target.image, final_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if ((r = vkEndCommandBuffer(slot.cmd)) != VK_SUCCESS ||
@@ -851,13 +928,14 @@ void nvn::present(Window& w, int index) {
         const auto period = std::chrono::nanoseconds(period_ns);
         // Con frames de más de 20 ms se despierta 2 ms antes (FIFO pone el resto). A 60, en `next`: un frame de menos de
         // 16,7 ms le cuenta al juego como uno entero y lo aceleraría un poco.
-        const auto early = std::chrono::milliseconds(period_ns > 20'000'000 ? 2 : 0);
+        const auto early = std::chrono::milliseconds(period_ns > 20'000'000 && w.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 2 : 0);
         auto now = clock::now();
         if (now < next - early) {
             std::this_thread::sleep_until(next - early);
             if (hunt) times.pacing_sleep_ns = elapsed_ns(now);
         }
-        next = std::max(next + period, clock::now() + period / 2);
+        const auto floor_step = w.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? (period * 4) / 5 : period / 2;
+        next = std::max(next + period, clock::now() + floor_step);
     }
     capture_loading_present(w.swapchain ? t : nullptr, w.crop);
     if (!w.swapchain) {  // sin ventana (en segundo plano): el juego sigue a su ritmo, sin presentar

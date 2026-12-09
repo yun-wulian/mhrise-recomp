@@ -9,12 +9,16 @@
 // en un hilo aparte (son llamadas al sistema por binder; el frame solo informa, y eso el sistema lo agrupa).
 // <datos>/no_adpf (en vivo): no se informa (el sistema vuelve solo a lo suyo).
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -60,14 +64,32 @@ const Adpf& adpf() {
 
 std::atomic<APerformanceHintSession*> g_session{nullptr};
 std::atomic<bool> g_busy{false};  // hay un hilo creando la sesión o cambiando sus hilos
+std::atomic<bool> g_cpu_capped{false};  // OEM skin/battery thermal engine lowered scaling_max_freq
 std::vector<pid_t> g_in_session;  // los de la sesión (solo el hilo que presenta)
 int64_t g_target = 0;
+
+long read_sysfs_long(const char* path) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[32];
+    const ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    return atol(buf);
+}
 
 // El reloj de CPU de otro hilo del proceso (el de pthread_getcpuclockid, desde su tid)
 int64_t thread_cpu_ns(pid_t tid) {
     const clockid_t clock = static_cast<clockid_t>((~static_cast<unsigned>(tid) << 3) | 6);  // CPUCLOCK_SCHED por hilo
     timespec ts{};
     if (clock_gettime(clock, &ts) != 0) return -1;
+    return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+}
+
+int64_t monotonic_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
 }
 
@@ -124,6 +146,11 @@ void perf_hint_frame(int64_t period_ns) {
     }
 
     // El trabajo del frame: el tiempo de CPU del más cargado desde el frame anterior
+    static int64_t last_wall = 0;
+    const int64_t now_wall = monotonic_ns();
+    const int64_t wall_gap = last_wall > 0 ? std::max<int64_t>(now_wall - last_wall, 1) : target;
+    last_wall = now_wall;
+
     int64_t work = 0;
     for (pid_t tid : g_in_session) {
         const int64_t now = thread_cpu_ns(tid);
@@ -132,7 +159,23 @@ void perf_hint_frame(int64_t period_ns) {
         if (!fresh) work = std::max(work, now - it->second);
         it->second = now;
     }
-    if (work > 0) a.report(s, work);
+    // Ignore multi-frame loading gaps where present() did not run.
+    if (work <= 0 || wall_gap > target * 3) return;
+    // Detect OEM chassis/skin thermal throttling (where scaling_max_freq drops while AOSP headroom stays ~0.60)
+    // and proactively release latched PowerHAL uclamp boosts instead of pushing high voltage against thermal caps.
+    const float heat = thermal_headroom();
+    const bool warm_or_capped = g_cpu_capped.load(std::memory_order_relaxed) || heat >= 0.58f;
+    static bool boost_paused = false;
+    if (warm_or_capped) {
+        if (!boost_paused) {
+            a.report(s, target / 2);
+            boost_paused = true;
+        }
+        return;
+    }
+    boost_paused = false;
+    if (wall_gap > target + target / 2) work = (work * target) / wall_gap;
+    a.report(s, std::min(work, target));
 }
 
 // ---- thermal headroom ----------------------------------------------------------------------------------------------
@@ -154,11 +197,31 @@ float thermal_headroom() {
                                 : nullptr;
             AThermalManager* m = acquire && headroom ? acquire() : nullptr;
             NVN_LOG("thermal headroom: %s\n", m ? "yes" : "no (Android older than 12)");
-            if (!m) return;
-            for (;;) {
-                const float h = headroom(m, 0);  // (now, not a forecast: forecasts are less accurate)
-                if (h == h) g_headroom.store(h, std::memory_order_relaxed);  // (NaN: too soon, or not on this phone)
-                timespec ts{11, 0};
+            const int ncpus = std::clamp<int>(static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)), 1, 16);
+            long hw_max[16] = {};
+            for (int i = 0; i < ncpus; ++i) {
+                char p[96];
+                snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+                hw_max[i] = read_sysfs_long(p);
+            }
+            for (uint32_t tick = 0;; ++tick) {
+                if (m && (tick % 4 == 0)) {  // >= 12 s between AThermal readings
+                    const float h = headroom(m, 0);
+                    if (h == h) g_headroom.store(h, std::memory_order_relaxed);
+                }
+                bool capped = false;
+                for (int i = 0; i < ncpus; ++i) {
+                    if (hw_max[i] <= 0) continue;
+                    char p[96];
+                    snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+                    const long cur_max = read_sysfs_long(p);
+                    if (cur_max > 0 && cur_max <= (hw_max[i] * 92) / 100) {
+                        capped = true;
+                        break;
+                    }
+                }
+                g_cpu_capped.store(capped, std::memory_order_relaxed);
+                timespec ts{3, 0};
                 nanosleep(&ts, nullptr);
             }
         }).detach();

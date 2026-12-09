@@ -56,7 +56,10 @@ PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr
     b.dstOffsets[0] = {out.offset.x, out.offset.y, 0};
     b.dstOffsets[1] = {out.offset.x + static_cast<int32_t>(out.extent.width),
                        out.offset.y + static_cast<int32_t>(out.extent.height), 1};
-    vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    const VkFilter filter = (crop.extent.width == out.extent.width && crop.extent.height == out.extent.height)
+                                ? VK_FILTER_NEAREST
+                                : VK_FILTER_LINEAR;
+    vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, filter);
     return PicturePath::Blit;
 }
 } // namespace nvn
