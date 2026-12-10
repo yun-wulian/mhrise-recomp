@@ -69,6 +69,17 @@ final class ModFiles {
         if (to.exists() || !m.dir.renameTo(to)) return false;
         m.dir = to;
         m.on = on;
+        if (m.romfs) {
+            File data = to.getParentFile() != null ? to.getParentFile().getParentFile() : null;
+            if (data != null) {
+                PakSlotManager.markDirty(data);
+                try {
+                    PakSlotManager.syncSlots(data);
+                } catch (IOException ignored) {
+                    // Launch-time prepareForLaunch will retry and surface any error.
+                }
+            }
+        }
         return true;
     }
 
@@ -83,7 +94,18 @@ final class ModFiles {
     }
 
     static synchronized boolean delete(Mod m) {
-        return deleteTree(m.dir);
+        boolean hadRomfs = m.romfs;
+        File data = m.dir.getParentFile() != null ? m.dir.getParentFile().getParentFile() : null;
+        boolean ok = deleteTree(m.dir);
+        if (ok && hadRomfs && data != null) {
+            PakSlotManager.markDirty(data);
+            try {
+                PakSlotManager.syncSlots(data);
+            } catch (IOException ignored) {
+                // Launch-time prepareForLaunch will retry.
+            }
+        }
+        return ok;
     }
 
     private static boolean deleteTree(File f) {
@@ -188,7 +210,7 @@ final class ModFiles {
     }
 
     static synchronized void prepareForLaunch(File data) throws IOException {
-        PcLooseMod.prepareSlots(data);
+        PakSlotManager.prepareForLaunch(data);
     }
 
     static ImportResult importArchive(ContentResolver cr, Uri uri, File data) throws IOException {
@@ -205,6 +227,9 @@ final class ModFiles {
         try {
             File archive = new File(work, "archive");
             Files.copy(source, archive.toPath());
+            if (RisePak.isPak(archive)) {
+                return installSinglePak(archive, filename, data, work);
+            }
             return installUnpacked(ModArchive.unpack(archive, work), filename, data, work);
         } finally {
             deleteTree(work);
@@ -214,29 +239,108 @@ final class ModFiles {
     static final class ImportResult {
         final String description;
         final boolean gameFiles, scripts;
+        final boolean needsConfirmation;
+        final File pendingDir;
+        final String targetName;
+        final String warningDetail;
 
         ImportResult(String description, boolean gameFiles, boolean scripts) {
+            this(description, gameFiles, scripts, false, null, null, null);
+        }
+
+        ImportResult(String description, boolean gameFiles, boolean scripts, boolean needsConfirmation,
+                File pendingDir, String targetName, String warningDetail) {
             this.description = description;
             this.gameFiles = gameFiles;
             this.scripts = scripts;
+            this.needsConfirmation = needsConfirmation;
+            this.pendingDir = pendingDir;
+            this.targetName = targetName;
+            this.warningDetail = warningDetail;
         }
     }
 
+    static synchronized ImportResult confirmPending(ImportResult pending, File data) throws IOException {
+        if (pending == null || !pending.needsConfirmation || pending.pendingDir == null || !pending.pendingDir.isDirectory())
+            throw new IOException("Pending mod is no longer available");
+        File dest = freeDir(data, pending.targetName != null ? pending.targetName : "Mod");
+        Files.move(pending.pendingDir.toPath(), dest.toPath());
+        boolean hasGame = gameFiles(dest), hasScripts = scripts(dest);
+        if (hasGame) {
+            PakSlotManager.markDirty(data);
+            try {
+                PakSlotManager.syncSlots(data);
+            } catch (IOException ignored) {
+                // Launch-time prepareForLaunch will retry.
+            }
+        }
+        return new ImportResult("\"" + dest.getName() + "\": " + pending.description, hasGame, hasScripts);
+    }
+
+    static synchronized void cancelPending(ImportResult pending) {
+        if (pending != null && pending.pendingDir != null && pending.pendingDir.exists())
+            deleteTree(pending.pendingDir);
+    }
+
+    private static ImportResult installSinglePak(File pakFile, String filename, File data, File work) throws IOException {
+        String baseName = folderName(filename, "PakMod");
+        File staged = new File(work, "ready");
+        File romfs = new File(staged, "romfs");
+        Files.createDirectories(romfs.toPath());
+
+        File game = tryGameRomfs(data);
+        int slot = game != null ? PcLooseMod.nextSlot(data, game) : 16;
+        File outPak = new File(romfs, PcLooseMod.name(slot));
+
+        PcPakConverter.ConversionResult res = null;
+        if (game != null) {
+            res = PcPakConverter.inspectAndConvert(pakFile, game, work, outPak);
+        }
+        String kind = "ns-pak";
+        String desc;
+        if (res != null && res.isPcPak) {
+            kind = res.needsConfirmation ? "pc-pak-partial" : "pc-pak";
+            desc = res.summary;
+        } else {
+            Files.move(pakFile.toPath(), outPak.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            desc = res != null ? res.summary : "1 PAK file";
+        }
+        PakSlotManager.writeManaged(staged, kind, PakSlotManager.nextOrder(data));
+
+        if (res != null && res.needsConfirmation) {
+            File pendingDir = Files.createTempDirectory(modsDir(data).toPath(), ".pending-").toFile();
+            deleteTree(pendingDir);
+            Files.move(staged.toPath(), pendingDir.toPath());
+            String detail = buildPartialWarning(baseName, res);
+            return new ImportResult(desc, true, false, true, pendingDir, baseName, detail);
+        }
+
+        File dest = freeDir(data, baseName);
+        Files.move(staged.toPath(), dest.toPath());
+        PakSlotManager.markDirty(data);
+        if (game != null)
+            PakSlotManager.syncSlots(data);
+        return new ImportResult("\"" + dest.getName() + "\": " + desc, true, false);
+    }
+
     static ImportResult installUnpacked(Map<String, File> files, String filename, File data, File work) throws IOException {
-        File dest = freeDir(data, folderName(filename, "Mod"));
+        String baseName = folderName(filename, "Mod");
         File staged = new File(work, "ready");
         Files.createDirectory(staged.toPath());
         Map<String, File> pc = PcLooseMod.select(files);
         int scripts = stageFramework(files, staged);
         String description;
+        PcPakConverter.ConversionResult partialWarning = null;
+        boolean hasRomfsPaks = false;
+
         if (!pc.isEmpty()) {
             File game = PcLooseMod.romfs(data);
             int slot = PcLooseMod.nextSlot(data, game);
             File romfs = new File(staged, "romfs");
             Files.createDirectory(romfs.toPath());
             int count = PcLooseMod.convert(pc, game, work, new File(romfs, PcLooseMod.name(slot)));
-            Files.write(new File(staged, PcLooseMod.MARKER).toPath(),
-                    Long.toString(PcLooseMod.nextOrder(data)).getBytes(StandardCharsets.UTF_8));
+            PakSlotManager.writeManaged(staged, "pc-loose", PakSlotManager.nextOrder(data));
+            hasRomfsPaks = true;
             description = count + " PC resources converted";
             long inactive =
                     files.keySet().stream().filter(n -> n.matches("(?i)(?:.*/)?natives/stm/.+")).count() - pc.size();
@@ -244,19 +348,86 @@ final class ModFiles {
                 description += ", " + inactive + " inactive or metadata files skipped";
         } else if (scripts == 0
                 || files.keySet().stream().anyMatch(
-                        n -> n.matches("(?i)(?:.*/)?(?:natives|romfs|cheats|exefs)/.+"))) {
+                        n -> n.matches("(?i)(?:.*/)?(?:natives|romfs|cheats|exefs)/.+")
+                                || n.toLowerCase(Locale.ROOT).endsWith(".pak"))) {
             description = installSwitch(files, staged);
+            List<File> paks = PakSlotManager.listModPaks(new File(staged, "romfs"));
+            if (!paks.isEmpty()) {
+                hasRomfsPaks = true;
+                File game = tryGameRomfs(data);
+                String kind = "ns-pak";
+                List<String> summaries = new ArrayList<>();
+                if (game != null) {
+                    for (File pak : paks) {
+                        if (!RisePak.isPak(pak)) continue;
+                        File pakWork = new File(work, "pak-" + pak.getName());
+                        Files.createDirectories(pakWork.toPath());
+                        File converted = new File(pakWork, "converted.pak");
+                        PcPakConverter.ConversionResult res =
+                                PcPakConverter.inspectAndConvert(pak, game, pakWork, converted);
+                        if (res.isPcPak) {
+                            Files.move(converted.toPath(), pak.toPath(),
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                            kind = res.needsConfirmation ? "pc-pak-partial" : "pc-pak";
+                            summaries.add(res.summary);
+                            if (res.needsConfirmation)
+                                partialWarning = res;
+                        }
+                    }
+                }
+                PakSlotManager.writeManaged(staged, kind, PakSlotManager.nextOrder(data));
+                if (!summaries.isEmpty())
+                    description = String.join("; ", summaries);
+            }
         } else {
             description = "";
         }
         if (scripts > 0) {
-            if (pc.isEmpty())
+            if (!hasRomfsPaks)
                 Files.write(new File(staged, PcLooseMod.LUA_ORDER).toPath(),
-                        Long.toString(PcLooseMod.nextOrder(data)).getBytes(StandardCharsets.UTF_8));
+                        Long.toString(PakSlotManager.nextOrder(data)).getBytes(StandardCharsets.UTF_8));
             description += (description.isEmpty() ? "" : ", ") + scripts + " Lua/data files";
         }
+
+        if (partialWarning != null) {
+            File pendingDir = Files.createTempDirectory(modsDir(data).toPath(), ".pending-").toFile();
+            deleteTree(pendingDir);
+            Files.move(staged.toPath(), pendingDir.toPath());
+            String detail = buildPartialWarning(baseName, partialWarning);
+            return new ImportResult(description, gameFiles(pendingDir), scripts(pendingDir), true, pendingDir,
+                    baseName, detail);
+        }
+
+        File dest = freeDir(data, baseName);
         Files.move(staged.toPath(), dest.toPath());
-        return new ImportResult("\"" + dest.getName() + "\": " + description, gameFiles(dest), scripts(dest));
+        boolean hasGame = gameFiles(dest), hasScripts = scripts(dest);
+        if (hasRomfsPaks) {
+            PakSlotManager.markDirty(data);
+            if (tryGameRomfs(data) != null)
+                PakSlotManager.syncSlots(data);
+        }
+        return new ImportResult("\"" + dest.getName() + "\": " + description, hasGame, hasScripts);
+    }
+
+    private static File tryGameRomfs(File data) {
+        try {
+            return PcLooseMod.romfs(data);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String buildPartialWarning(String name, PcPakConverter.ConversionResult res) {
+        return name + "\n"
+                + "已识别并转换 " + res.convertedCount + " 个资源"
+                + (res.recoveredCustomCount > 0 ? "（含 " + res.recoveredCustomCount + " 个反推自定义资源）" : "")
+                + "；另有 " + res.unresolvedCount + " 个未知路径条目、"
+                + res.unsupportedCount + " 个不支持格式条目"
+                + (res.ignoredJunkCount > 0 ? "（已忽略 " + res.ignoredJunkCount + " 个非游戏杂项）" : "")
+                + "。\n部分自定义资源可能无法正常显示，是否仍写回并启用？\n\n"
+                + "Converted " + res.convertedCount + " resource(s); "
+                + res.unresolvedCount + " unresolved and " + res.unsupportedCount
+                + " unsupported entry(ies) remain. Enable anyway?";
     }
 
     private static int stageFramework(Map<String, File> files, File staged) throws IOException {
@@ -330,7 +501,22 @@ final class ModFiles {
             if (prefix != null) break;
             loose = true;
         }
-        if (prefix == null) throw new IOException("No natives/STM, romfs, exefs, cheats or natives folder");
+        if (prefix == null) {
+            int pakCount = 0;
+            for (Map.Entry<String, File> e : files.entrySet()) {
+                String n = e.getKey();
+                if (!n.toLowerCase(Locale.ROOT).endsWith(".pak") || !RisePak.isPak(e.getValue()))
+                    continue;
+                String base = n.contains("/") ? n.substring(n.lastIndexOf('/') + 1) : n;
+                File out = new File(new File(staged, "romfs"), base);
+                Files.createDirectories(out.getParentFile().toPath());
+                Files.move(e.getValue().toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                pakCount++;
+            }
+            if (pakCount > 0)
+                return pakCount + " PAK file(s)";
+            throw new IOException("No natives/STM, romfs, exefs, cheats, natives or PAK files");
+        }
         int count = 0;
         boolean exefs = false;
         for (Map.Entry<String, File> e : files.entrySet()) {

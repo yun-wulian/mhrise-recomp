@@ -28,10 +28,23 @@ def fetch():
     raise SystemExit("libarchive Android artifact unavailable:\n  " + "\n  ".join(errors))
 
 def prepare(staging):
-    cache = Path(__file__).resolve().parents[1] / "build/mod-dependencies"
+    root = Path(__file__).resolve().parents[1]
+    cache = root / "build/mod-dependencies"
     cache.mkdir(parents=True, exist_ok=True)
     aar = cache / f"libarchive-{VERSION}.aar"
-    if not aar.is_file() or hashlib.sha256(aar.read_bytes()).hexdigest() != SHA256:
+    win_aar = root / "build/mod-dependencies-win" / f"libarchive-{VERSION}.aar"
+    try:
+        valid = aar.is_file() and hashlib.sha256(aar.read_bytes()).hexdigest() == SHA256
+    except PermissionError:
+        valid = False
+        if win_aar.is_file() and hashlib.sha256(win_aar.read_bytes()).hexdigest() == SHA256:
+            aar = win_aar
+            valid = True
+        else:
+            cache = win_aar.parent
+            cache.mkdir(parents=True, exist_ok=True)
+            aar = win_aar
+    if not valid:
         with tempfile.TemporaryDirectory(dir=cache) as tmp:
             download = Path(tmp) / "archive.aar"
             download.write_bytes(fetch())

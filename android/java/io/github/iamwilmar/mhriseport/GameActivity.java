@@ -159,6 +159,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     @Override
     protected void onCreate(Bundle state) {
+        PcPakConverter.init(this);
         noteLastExit();  // (before the game starts and opens its log)
         super.onCreate(state);
         // Expand into the cutout (Settings → Display): the game's window over the strip beside the camera too
@@ -584,11 +585,55 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
             final ModFiles.ImportResult added = imported;
             final String msg = done;
             runOnUiThread(() -> {
+                if (isFinishing()) {
+                    if (added != null && added.needsConfirmation)
+                        ModFiles.cancelPending(added);
+                    return;
+                }
+                if (added != null && added.needsConfirmation) {
+                    boolean zh = MenuLanguage.usesChinese(this);
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle(zh ? "PC PAK 包含未完全识别的条目" : "PC PAK has unresolved entries")
+                            .setMessage(added.warningDetail)
+                            .setPositiveButton(zh ? "仍启用" : "Enable anyway", (d, w) -> {
+                                new Thread(() -> {
+                                    ModFiles.ImportResult confirmed = null;
+                                    String confirmMsg;
+                                    try {
+                                        confirmed = ModFiles.confirmPending(added, data);
+                                        confirmMsg = (zh ? "已添加 MOD：" : "Mod added: ") + confirmed.description;
+                                    } catch (java.io.IOException | RuntimeException e) {
+                                        ModFiles.cancelPending(added);
+                                        confirmMsg = (zh ? "启用失败：" : "Couldn't enable: ") + e.getMessage();
+                                    }
+                                    final ModFiles.ImportResult fin = confirmed;
+                                    final String finMsg = confirmMsg;
+                                    runOnUiThread(() -> {
+                                        if (isFinishing()) return;
+                                        boolean restart = fin != null && modsChanged(fin.gameFiles, fin.scripts);
+                                        Toast.makeText(this, finMsg, Toast.LENGTH_LONG).show();
+                                        SettingsMenu menu = new SettingsMenu(this, controls);
+                                        menu.show();
+                                        if (restart) menu.askRestart();
+                                    });
+                                }, "ModConfirm").start();
+                            })
+                            .setNegativeButton(zh ? "取消" : "Cancel", (d, w) -> {
+                                ModFiles.cancelPending(added);
+                                Toast.makeText(this, zh ? "已取消导入" : "Import cancelled", Toast.LENGTH_SHORT).show();
+                                new SettingsMenu(this, controls).show();
+                            })
+                            .setOnCancelListener(d -> {
+                                ModFiles.cancelPending(added);
+                                new SettingsMenu(this, controls).show();
+                            })
+                            .show();
+                    return;
+                }
                 boolean restart = added != null && modsChanged(added.gameFiles, added.scripts);
                 String reload = MenuLanguage.usesChinese(this) ? "。已请求重新加载脚本。" : ". Script reload requested.";
                 Toast.makeText(this, msg + (added != null && added.scripts && !restart ? reload : ""),
                         Toast.LENGTH_LONG).show();
-                if (isFinishing()) return;
                 SettingsMenu menu = new SettingsMenu(this, controls);
                 menu.show();
                 if (restart) menu.askRestart();

@@ -130,13 +130,14 @@ def main():
     updates.add_argument("--touch-panel-only", action="store_true", help="Update the virtual control view in a merged baseline APK")
     updates.add_argument("--setup-only", action="store_true", help="Update first-run setup and menu language in a merged baseline APK")
     updates.add_argument("--settings-update", action="store_true", help="Update the settings UI and native Activity lifecycle in a merged baseline APK")
+    updates.add_argument("--java-only", action="store_true", help="Replace classes.dex and Java assets in a signed baseline APK without rebuilding native code")
     p.add_argument("--keystore", type=Path, default=Path.home()/".android/debug.keystore")
     p.add_argument("--renderer-source", type=Path, default=root,
                    help="Prepared Rise renderer checkout (default: this checkout)")
     p.add_argument("--shader-translator", type=Path, help="CMake provider for the Rise shader translation contract")
     p.add_argument("--output", type=Path)
     args = p.parse_args()
-    java_only = args.touch_panel_only or args.setup_only
+    java_only = args.touch_panel_only or args.setup_only or args.java_only
     if (java_only or args.settings_update) and not args.baseline_apk:
         p.error("Partial updates need --baseline-apk")
     if not java_only and not args.ndk:
@@ -190,15 +191,22 @@ def main():
             base = staging/"base.apk"
             replacements = {} if java_only else {RENDERER_ENTRY: renderer}
             if java_only or args.settings_update:
-                from merge_android_classes import merge_classes
-                families = ("TouchPad", "Controls") if args.touch_panel_only else SETUP_CLASSES
-                if args.settings_update:
-                    families += ("SettingsMenu", "GameActivity", "SaveData", "SaveFiles", "BugReport", "TextPrompt",
-                                 "TouchPad", "Controls", "ModFiles", "ModUi", "DriverActivity")
-                    replacements[LOADER_ENTRY] = build/"libnier.so"
-                dex = build_dex(root, staging, platform, tools, jdk)
-                replacements["classes.dex"] = merge_classes(root, staging, args.baseline_apk, dex, jdk, families)
+                dex = build_dex(root, staging, platform, tools, jdk, release=args.java_only)
+                if args.java_only:
+                    replacements["classes.dex"] = dex
+                else:
+                    from merge_android_classes import merge_classes
+                    families = ("TouchPad", "Controls") if args.touch_panel_only else SETUP_CLASSES
+                    if args.settings_update:
+                        families += ("SettingsMenu", "GameActivity", "SaveData", "SaveFiles", "BugReport", "TextPrompt",
+                                     "TouchPad", "Controls", "ModFiles", "ModUi", "DriverActivity",
+                                     "PcLooseMod", "PcPakConverter", "PakSlotManager", "RisePak")
+                        replacements[LOADER_ENTRY] = build/"libnier.so"
+                    replacements["classes.dex"] = merge_classes(root, staging, args.baseline_apk, dex, jdk, families)
             extras = {"assets/licenses/" + name: data for name, data in notices().items()}
+            stm_paths = root / "android/assets/mhr_stm_paths.gz"
+            if stm_paths.is_file():
+                extras["assets/mhr_stm_paths.gz"] = stm_paths.read_bytes()
             if args.settings_update:
                 extras["assets/lua_build"] = b"1\n"
             replace_entries(args.baseline_apk, base, replacements, extras)
@@ -217,6 +225,9 @@ def main():
         with ZipFile(base, "a", ZIP_DEFLATED) as apk:
             if args.source_release:
                 apk.write(root/"android/assets/citrus_curves.bin", "assets/citrus_curves.bin")
+                stm_paths = root / "android/assets/mhr_stm_paths.gz"
+                if stm_paths.is_file():
+                    apk.write(stm_paths, "assets/mhr_stm_paths.gz")
                 for hook in hooks:
                     library = "lib" + hook + ".so"
                     apk.write(build/"adrenotools/src/hook"/library, "lib/arm64-v8a/" + library)

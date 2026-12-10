@@ -62,7 +62,20 @@ final class PcLooseMod {
         return selected;
     }
 
+    static boolean isConvertibleResource(String rel) {
+        return SHARED.matcher(rel).matches() || rel.endsWith(".tex.28");
+    }
+
     static int convert(Map<String, File> input, File romfs, File work, File output) throws IOException {
+        Map<String, File> result = convertEntries(input, romfs, work, false, null);
+        if (result.isEmpty())
+            throw new IOException("No installable PC resources");
+        RisePak.write(output, result);
+        return result.size();
+    }
+
+    static Map<String, File> convertEntries(Map<String, File> input, File romfs, File work,
+            boolean tolerantCustom, List<String> failedOut) throws IOException {
         Set<Long> wanted = new HashSet<>();
         for (String rel : input.keySet())
             if (rel.endsWith(".tex.28")) {
@@ -79,42 +92,76 @@ final class PcLooseMod {
         for (Map.Entry<String, File> e : input.entrySet()) {
             String rel = e.getKey();
             File file = e.getValue();
-            if (rel.endsWith(".motfsm2.43") || rel.endsWith(".bnk.2.x64")) {
-                File converted = File.createTempFile("converted-", ".bin", work);
-                try {
-                    if (rel.endsWith(".motfsm2.43"))
-                        RiseMotionFsm.convert(file, converted);
-                    else {
-                        rel = switchBank(rel);
-                        RiseSoundBank.convert(file, originals.get(RisePak.hash(NSW + rel)), compressed, converted);
+            try {
+                if (rel.endsWith(".motfsm2.43") || rel.endsWith(".bnk.2.x64")) {
+                    File converted = File.createTempFile("converted-", ".bin", work);
+                    try {
+                        if (rel.endsWith(".motfsm2.43"))
+                            RiseMotionFsm.convert(file, converted);
+                        else {
+                            String nsRel = switchBank(rel);
+                            RiseSoundBank.convert(file, originals.get(RisePak.hash(NSW + nsRel)), compressed, converted);
+                            rel = nsRel;
+                        }
+                    } catch (IOException error) {
+                        throw new IOException(rel + ": " + error.getMessage(), error);
                     }
-                } catch (IOException error) {
-                    throw new IOException(rel + ": " + error.getMessage(), error);
+                    result.put(NSW + rel, converted);
+                    continue;
                 }
-                result.put(NSW + rel, converted);
-                continue;
-            }
-            if (!rel.endsWith(".tex.28")) {
-                result.put(NSW + rel, file);
-                continue;
-            }
-            boolean streaming = rel.startsWith("streaming/");
-            RisePak.Entry target = originals.get(RisePak.hash(NSW + rel));
-            if (!streaming || target != null)
-                texture(result, rel, file, target, streaming, compressed, work);
-            if (streaming) {
-                String resident = rel.substring(10);
-                RisePak.Entry base = originals.get(RisePak.hash(NSW + resident));
-                if (!input.containsKey(resident) && base != null)
-                    texture(result, resident, file, base, true, compressed, work);
-                else if (target == null && base == null)
-                    throw new IOException("No NS streaming or resident target for " + rel);
+                if (!rel.endsWith(".tex.28")) {
+                    result.put(NSW + rel, file);
+                    continue;
+                }
+                if (isAlreadyNsTexture(file)) {
+                    result.put(NSW + rel, file);
+                    continue;
+                }
+                boolean streaming = rel.startsWith("streaming/");
+                RisePak.Entry target = originals.get(RisePak.hash(NSW + rel));
+                if (!streaming || target != null)
+                    texture(result, rel, file, target, streaming, compressed, work);
+                if (streaming) {
+                    String resident = rel.substring(10);
+                    RisePak.Entry base = originals.get(RisePak.hash(NSW + resident));
+                    if (!input.containsKey(resident) && base != null)
+                        texture(result, resident, file, base, true, compressed, work);
+                    else if (target == null && base == null) {
+                        if (tolerantCustom) {
+                            texture(result, rel, file, null, false, compressed, work);
+                            if (!input.containsKey(resident))
+                                result.put(NSW + resident, result.get(NSW + rel));
+                        } else {
+                            throw new IOException("No NS streaming or resident target for " + rel);
+                        }
+                    }
+                }
+            } catch (IOException error) {
+                if (!tolerantCustom)
+                    throw error;
+                if (failedOut != null)
+                    failedOut.add(e.getKey());
             }
         }
-        if (result.isEmpty())
-            throw new IOException("No installable PC resources");
-        RisePak.write(output, result);
-        return result.size();
+        return result;
+    }
+
+    private static boolean isAlreadyNsTexture(File file) {
+        if (file.length() < 24)
+            return false;
+        byte[] h = new byte[24];
+        try (InputStream in = new FileInputStream(file)) {
+            int n = 0;
+            while (n < 24) {
+                int k = in.read(h, n, 24 - n);
+                if (k < 0) return false;
+                n += k;
+            }
+            java.nio.ByteBuffer b = RisePak.le(h);
+            return b.getInt(0) == 0x00584554 && b.getInt(20) == 1;
+        } catch (IOException e) {
+            return false;
+        }
     }
     private static String switchBank(String rel) {
         return rel.substring(0, rel.length() - 3) + "nsw";
@@ -164,51 +211,15 @@ final class PcLooseMod {
     }
 
     static long order(File dir) throws IOException {
-        File marker = new File(dir, MARKER);
-        if (!marker.isFile())
-            marker = new File(dir, LUA_ORDER);
-        String value = new String(Files.readAllBytes(marker.toPath()), java.nio.charset.StandardCharsets.UTF_8);
-        try {
-            return Long.parseLong(value);
-        } catch (NumberFormatException e) {
-            throw new IOException("Invalid PC mod order: " + dir);
-        }
+        long ord = PakSlotManager.readOrder(dir);
+        if (ord != Long.MIN_VALUE)
+            return ord;
+        throw new IOException("Invalid PC mod order: " + dir);
     }
     static long nextOrder(File data) throws IOException {
-        long latest = 0;
-        for (ModFiles.Mod m : ModFiles.list(data))
-            if (new File(m.dir, MARKER).isFile() || new File(m.dir, LUA_ORDER).isFile())
-                latest = Math.max(latest, order(m.dir));
-        return Math.addExact(latest, 1);
+        return PakSlotManager.nextOrder(data);
     }
     static void prepareSlots(File data) throws IOException {
-        List<File> managed = new ArrayList<>();
-        BitSet occupied = new BitSet();
-        for (ModFiles.Mod m : ModFiles.list(data)) {
-            File root = new File(m.dir, "romfs");
-            if (new File(m.dir, MARKER).isFile()) {
-                if (m.on)
-                    managed.add(root);
-            } else if (m.on)
-                reserve(root, occupied);
-        }
-        if (managed.isEmpty())
-            return;
-        BitSet official = new BitSet();
-        reserve(romfs(data), official);
-        int slot = Math.max(1, official.length());
-        // Fill free slots in import order after official updates; leave hand-installed packages in place.
-        Map<File, Long> order = new HashMap<>();
-        for (File root : managed) order.put(root, order(root.getParentFile()));
-        managed.sort(Comparator.comparingLong(order::get));
-        for (File root : managed) {
-            File[] paks = root.listFiles(f -> PATCH.matcher(f.getName()).matches());
-            if (paks == null || paks.length != 1)
-                throw new IOException("Expected one converted PAK in " + root);
-            slot = occupied.nextClearBit(slot);
-            File dest = new File(root, name(slot++));
-            if (!paks[0].equals(dest))
-                Files.move(paks[0].toPath(), dest.toPath());
-        }
+        PakSlotManager.prepareForLaunch(data);
     }
 }

@@ -64,8 +64,11 @@ cp $(find "$BUILD/adrenotools" -name 'lib*hook*.so') "$STAGE/lib/arm64-v8a/"
 NOTICE_ARGS=()
 if [ "$LUA_LAB" = 1 ]; then NOTICE_ARGS+=("$BUILD/_deps"); fi
 python3 "$ROOT/tools/apk_notices.py" "$STAGE/assets/licenses" "${NOTICE_ARGS[@]}"
-# The Citrus curves for Steam saves (SaveData.java)
+# The Citrus curves for Steam saves (SaveData.java) and STM path dictionary (PcPakConverter.java)
 cp "$ROOT/android/assets/citrus_curves.bin" "$STAGE/assets/"
+if [ -f "$ROOT/android/assets/mhr_stm_paths.gz" ]; then
+  cp "$ROOT/android/assets/mhr_stm_paths.gz" "$STAGE/assets/"
+fi
 if [ "$LUA_LAB" = 1 ]; then echo 1 > "$STAGE/assets/lua_build"; fi
 "$BT/aapt2" compile --dir "$ROOT/android/res" -o "$STAGE/res.zip"
 MANIFEST="$ROOT/android/AndroidManifest.xml" RENAME=()
