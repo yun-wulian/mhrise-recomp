@@ -157,11 +157,16 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     if (!nvnTextureInitialize(&second_handle, &desc)) return false;
     auto& second = *g_textures.get(&second_handle);
     std::vector<uint8_t> expected(6 * tile, 0x19);
+    auto push_clear = [](CommandList& list, const cmd::ClearTexture& c) {
+        auto* copy = static_cast<cmd::ClearTexture*>(list.inline_data(sizeof(cmd::ClearTexture)));
+        *copy = c;
+        list.commands.push_back(cmd::Indirect<cmd::ClearTexture>{copy});
+    };
     CommandList commands;
     white.view.flags = kViewLayers | kViewLevels;
     white.view.layers = white.view.levels = 1;
     white.view.base_layer = 1;
-    commands.commands.push_back(white);
+    push_clear(commands, white);
     auto add = [&](uint32_t layer, uint32_t mip, unsigned channel) {
         auto clear = white;
         clear.texture = &second;
@@ -171,7 +176,7 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
         clear.region.width = lv.width;
         clear.region.height = lv.height;
         for (unsigned i = 0; i < 4; ++i) clear.color[i] = i == channel ? 0x3f800000 : 0;
-        commands.commands.push_back(clear);
+        push_clear(commands, clear);
         const size_t offset = layer * second.layout.layer_size + lv.offset;
         if (lv.size != size_t{lv.width} * lv.height * 4 || offset + lv.size > expected.size()) return false;
         for (size_t i = 0; i < lv.size; ++i) expected[offset + i] = i % 4 == channel ? 255 : 0;
@@ -212,14 +217,14 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     if (!nvnMemoryPoolMapVirtual(&virt, 1, &native_page) || !nvnTextureInitialize(&handles[0], &desc)) return false;
     cmd::ClearTexture red{g_textures.get(&handles[0]), {}, {0, 0, 0, 128, 128, 1}, {0x3f800000, 0, 0, 0x3f800000}, 15};
     CommandList fenced;
-    fenced.commands = {red, cmd::FenceSync{nullptr, 1}};
+    fenced.commands = {cmd::Indirect<cmd::ClearTexture>{&red}, cmd::FenceSync{nullptr, 1}};
     if (!executor.run({&fenced}, {}) || !executor.virtual_pending_.load() ||
         !nvnMemoryPoolMapVirtual(&virt, 1, &raw_page) || bytes[0] != 255 || bytes[tile-2] != 0) return false;
     if (!executor.run({&fenced}, {}) || executor.virtual_pending_.load() || bytes[tile] != 255 || bytes[2*tile-2] != 0) return false;
     using Visibility = typename std::remove_reference_t<decltype(executor)>::Visibility;
     const auto cpu_fence = [&] { return executor.publish_virtual_pool(nullptr, nullptr, Visibility::CpuFence); };
     CommandList write;
-    write.commands = {red};
+    write.commands = {cmd::Indirect<cmd::ClearTexture>{&red}};
     if (!executor.run({&write}, {}) || !cpu_fence()) return false;
     auto green = red;
     green.color[0] = 0;
@@ -245,7 +250,7 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
             if (memcmp(bytes + index * tile + i, rgba, 4)) return false;
         return true;
     };
-    batch.commands = {green, preview_clear};
+    batch.commands = {cmd::Indirect<cmd::ClearTexture>{&green}, cmd::Indirect<cmd::ClearTexture>{&preview_clear}};
     if (!read_batch(2, 8) || !tile_is(1, "\0\xff\0\xff") || !tile_is(8, "\xff\0\0\xff")) return false;
 
     preview_desc.offset = 9 * tile;
@@ -256,7 +261,8 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     third_clear.color[0] = 0;
     third_clear.color[2] = 0x3f800000;
     std::copy_n(green.color, 4, preview_clear.color);
-    batch.commands = {red, preview_clear, third_clear};
+    batch.commands = {cmd::Indirect<cmd::ClearTexture>{&red}, cmd::Indirect<cmd::ClearTexture>{&preview_clear},
+                      cmd::Indirect<cmd::ClearTexture>{&third_clear}};
     if (!read_batch(3, 9) || !tile_is(1, "\xff\0\0\xff") || !tile_is(8, "\0\xff\0\xff") ||
         !tile_is(9, "\0\0\xff\xff")) return false;
     nvnTextureFinalize(&third_handle);
@@ -399,7 +405,8 @@ static bool test_virtual_page_replacement(auto& executor, const auto& read_byte)
     blue.color[2] = 0x3f800000;
     for (bool red_last : {true, false}) {
         CommandList aliases;
-        aliases.commands = {red_last ? blue : red, red_last ? red : blue, cmd::FenceSync{nullptr, 1}};
+        aliases.commands = {cmd::Indirect<cmd::ClearTexture>{red_last ? &blue : &red},
+                            cmd::Indirect<cmd::ClearTexture>{red_last ? &red : &blue}, cmd::FenceSync{nullptr, 1}};
         if (!executor.run({&aliases}, {}) || !executor.virtual_pending_.load() || !publish_virtual_pool(nullptr)) return false;
         for (size_t i = 0; i < tile; i += 4)
             if (bytes[i] != (red_last ? 255 : 0) || bytes[i + 2] != (red_last ? 0 : 255)) return false;
@@ -505,6 +512,7 @@ static bool test_watched_handle_table(auto& e, nvn::Texture& source) {
     const auto shifted = checked_set();
     // Reuse the same pages and pool with a different interpretation, then dirty one word.
     watched[9] = reference[9] = 6;
+    e.copied_.clear();  // direct guest writes outside UpdateBuffer happen across submits
     const auto dirty = checked_set();
     ok &= transformed && shifted && shifted != transformed && dirty && dirty != shifted;
     e.st_.texture_pool = saved_textures;
@@ -512,6 +520,91 @@ static bool test_watched_handle_table(auto& e, nvn::Texture& source) {
     uniform = saved_uniform;
     for (auto handle : {sample.vk, sample.vk_af, sample.vk_lit}) if (handle) e.retire_sampler(handle);
     nn::os::FreeMemoryBlock(heap, allocation);
+    return ok;
+}
+
+static bool test_guarded_feedback(auto& e, nvn::Texture& source, const nvn::cmd::SetRenderTargets& targets) {
+    using namespace nvn;
+    constexpr size_t size = 65536;
+    uintptr_t address = 0;
+    if (nn::os::AllocateMemoryBlock(&address, size).value) return false;
+    auto* words = reinterpret_cast<uint32_t*>(address);
+    std::fill_n(words, size / 4, UINT32_MAX);
+    auto handle = [&](unsigned record) -> uint32_t& { return words[record * 32 + 25]; };
+    auto flags = [&](unsigned record) -> uint32_t& { return words[record * 32 + 12]; };
+    handle(15) = handle(16) = handle(21) = 1;
+    flags(15) = flags(16) = flags(21) = 0;
+    ProgramStage fs{};
+    fs.spirv_id = 1;
+    fs.shader.has_bindless_set = true;
+    auto& r = fs.shader.resources.emplace_back();
+    r.kind = Resource::Texture;
+    r.texture_type = 2;
+    r.set = nvnshader::kBindlessSet;
+    r.binding = 71;
+    r.cbuf_index = 9;
+    r.cbuf_offset = 100;
+    r.size_shift = 7;
+    r.count = 512;
+    // Reflection is tested separately. Exercise the GPU binding and upload lifetime here.
+    e.bindless_guards_[fs.spirv_id].guards = {{r.binding, 7, r.size_shift, 48, 0x10000}};
+    auto& ubo = fs.shader.resources.emplace_back();
+    ubo.kind = Resource::UniformBuffer;
+    ubo.cbuf_index = 9;
+    ubo.binding = 7;
+    const ProgramStage* stages[kStages]{};
+    constexpr int fragment = static_cast<int>(Stage::Fragment);
+    stages[fragment] = &fs;
+    auto& uniform = e.st_.bindings[fragment].uniforms[9 - kUniformBankBase];
+    const auto previous = uniform;
+    uniform = {address, size};
+    auto upload = [&] {
+        auto a = e.staging_->alloc(size, 256);
+        if (!a.data) return false;
+        memcpy(a.data, words, size);
+        e.copied_.insert(address, size, a);
+        return true;
+    };
+    auto check = [&](bool copies, bool pruned) {
+        ++source.content_version;
+        typename std::remove_reference_t<decltype(e)>::FeedbackUniforms proof;
+        const auto set = e.bindless_set(stages, VK_NULL_HANDLE, &targets, &proof);
+        return set && !proof.empty() == pruned &&
+               (e.feedback_copies_[&source].version == source.content_version) == copies;
+    };
+    // Without staging available, an unuploaded UBO cannot prove inactivity and must fall back to a snapshot.
+    Staging unavailable;
+    unavailable.failed_ = true;
+    auto* saved_staging = e.staging_;
+    e.staging_ = &unavailable;
+    bool ok = check(true, false);
+    e.staging_ = saved_staging;
+    // With staging available, draw 1 uploads its immutable copy and prunes immediately with zero snapshot copies.
+    ok &= check(false, true);
+    // The first run contains adjacent equal handles with different active flags.
+    // Only the immutable upload is visible to the GPU for this draw.
+    flags(16) = 0x10000;
+    ok &= check(false, true) && upload();
+    flags(16) = 0;
+    ok &= check(true, false) && upload();
+    flags(21) = 0x10000;
+    ok &= upload() && check(true, true);  // same handle reused later in an active record
+    flags(21) = 0;
+    handle(511) = 1;
+    flags(511) = 0;
+    ok &= upload() && check(true, true);  // a clamped index may sample the tail slot
+    handle(511) = UINT32_MAX;
+    ok &= upload();
+    ++fs.spirv_id;
+    ok &= check(true, false);
+    --fs.spirv_id;
+    VkDeviceSize offset = 0;
+    ok &= e.make_overlay(address, size, &offset) && check(true, false);
+    if (auto it = e.overlays_.find(address); it != e.overlays_.end()) e.erase_overlay(it);
+    e.copied_.invalidate(address, size);
+    e.bindless_guards_.erase(fs.spirv_id);
+    uniform = previous;
+    nn::os::FreeMemoryBlock(address, size);
     return ok;
 }
 
@@ -764,10 +857,84 @@ extern "C" int test_texture_sync() {
     if (e.bindless_set(stages, VK_NULL_HANDLE, &targets) != normal) return 22;
     targets.count = 2;
     if (e.bindless_set(stages, VK_NULL_HANDLE, &targets) != feedback) return 23;
+    // Write a known pixel value inside the pass. Use the same write bookkeeping as a
+    // fragment export so we can check both the sampled image and the visibility boundary,
+    // including interleaved draws that do not bind the bindless set themselves.
+    e.st_.stages[fs] = &fragment;
+    fragment.shader.color_outputs = 1u << 1;
+    e.st_.masks.masks = 0xf0;
+    VkClearAttachment color{};
+    color.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    color.colorAttachment = 1;
+    VkClearRect rect{{{0, 0}, {256, 256}}, 0, 1};
+    for (unsigned i = 0; i < 128; ++i) {
+        ++e.draws_;
+        if (i == 0 || (i % 2 == 0)) {
+            if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets)) return 25;
+            if (i && (!e.in_render_pass_ || e.feedback_copies_.at(&source).version == source.content_version)) return 26;
+        }
+        if (!e.ensure_render_pass(false, &targets)) return 25;
+        vkCmdClearAttachments(e.cmd_, 1, &color, 1, &rect);
+        e.note_pass_writes();
+    }
+    e.nvn_barrier(0x12);
+    if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets) || e.feedback_copies_.at(&source).version != source.content_version ||
+        read_byte(*snap, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 64) != 0) return 27;
+    ++e.draws_;
+    if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets) || !e.ensure_render_pass(false, &targets)) return 28;
+    color.clearValue.color.float32[0] = 1.0f;
+    vkCmdClearAttachments(e.cmd_, 1, &color, 1, &rect);
+    e.note_pass_writes();
+    if (e.sample_source(source, {}, ViewUse::Sampled, targets) != snap ||
+        read_byte(*snap, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 64) != 255) return 29;
+    // An explicit in-pass clear_attachment must invalidate same-pass snapshot reuse.
+    e.end_render_pass();
+    if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets) || !e.ensure_render_pass(false, &targets)) return 30;
+    color.clearValue.color.float32[0] = 0.0f;
+    e.clear_attachment(1, color, {{0, 0}, {256, 256}});
+    if (!e.bindless_set(stages, VK_NULL_HANDLE, &targets) || e.feedback_copies_.at(&source).version != source.content_version)
+        return 31;
+    // merge_targets must not merge a future color target that overlaps a directly sampled texture.
+    {
+        Texture other{};
+        other.serial = next_texture_serial();
+        other.desc = source.desc;
+        if (!e.ensure_image(other, e.cmd_)) return 32;
+        other.gpu_levels = 1;
+        source.gpu_levels = 1;
+        cmd::SetRenderTargets only_other{};
+        only_other.count = 1;
+        only_other.colors[0] = &other;
+        cmd::SetRenderTargets both_rt = only_other;
+        both_rt.count = 2;
+        both_rt.colors[1] = &source;
+        CommandList list{};
+        list.commands.push_back(cmd::Indirect<cmd::SetRenderTargets>{&both_rt});
+        const std::vector<const CommandList*> lists{&list};
+        e.run_lists_ = &lists;
+        e.cur_list_ = 0;
+        e.cur_index_ = 0;
+        e.st_.rt = only_other;
+        cmd::SetRenderTargets merged{};
+        if (!e.merge_targets(&merged) || merged.count != 2 || merged.colors[1] != &source) return 33;
+        Resource sample_r{};
+        sample_r.kind = Resource::Texture;
+        std::vector<Executor::BoundImage> avoid;
+        Executor::BoundImage b{&sample_r, Stage::Fragment};
+        b.tex = &source;
+        avoid.push_back(b);
+        cmd::SetRenderTargets filtered{};
+        if (e.merge_targets(&filtered, &avoid)) return 34;
+        e.run_lists_ = nullptr;
+        e.st_.rt = targets;
+        e.retire_texture(other);
+    }
+    e.st_.stages[fs] = nullptr;
     words[2] = UINT32_MAX;
     auto changed = e.bindless_set(stages, VK_NULL_HANDLE, &targets);
     if (!changed || changed == feedback) return 19;
     if (!test_watched_handle_table(e, source)) return 21;
+    if (!test_guarded_feedback(e, source, targets)) return 24;
 
     Texture depth{};
     depth.serial = next_texture_serial();

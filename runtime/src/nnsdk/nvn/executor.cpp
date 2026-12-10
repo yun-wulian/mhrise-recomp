@@ -50,6 +50,7 @@
 #include "nnsdk/nvn/driver_pipeline_cache.h"
 #include "nnsdk/nvn/pipeline_compiler.h"
 #include "nnsdk/nvn/queue_state.h"
+#include "nnsdk/nvn/bindless_access.h"
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/nvn/face_nan_probe.h"
 #include "nnsdk/nvn/hunt_cache_path.h"
@@ -1237,7 +1238,7 @@ private:
     bool split_ = true, generations_ = true;  // interruptores, leídos una vez por envío del juego
     void finish();
     void apply(const Command& c);
-    void draw(const cmd::Draw& d);
+    void draw(const cmd::Draw& d, const char* feedback_retry = nullptr);
     void clear_color(const cmd::ClearColor& c);
     void clear_attachment(int slot, const VkClearAttachment& clear, const VkRect2D& rect);
     void clear_depth_stencil(const cmd::ClearDepthStencil& c);
@@ -1374,15 +1375,54 @@ private:
                         const std::vector<ResourceRef<Sampler>>* samplers = nullptr);
     VkDescriptorSetLayout bindless_layout_locked(const nvnshader::Translated* const* shaders);  // con objects_mutex_
     // known: el layout del set 1 si ya se sabe (Layout::bindless); si no, se saca de los shaders.
+    struct FeedbackUniform {
+        int stage;
+        uint32_t bank;
+        Staging::Alloc copy;
+        uint64_t epoch;
+        uint32_t runs;
+    };
+    using FeedbackUniforms = std::vector<FeedbackUniform>;
+    struct GuardAnalysis {
+        std::future<std::vector<BindlessGuard>> pending;
+        std::vector<BindlessGuard> guards;
+    };
+    std::unordered_map<uint64_t, GuardAnalysis> bindless_guards_;
+    std::unordered_map<VkPipeline, uint32_t> variant_stages_;
+    using FeedbackKey = std::tuple<uint64_t, uint32_t, uint64_t, bool, std::string_view>;
+    struct FeedbackRecord {
+        uint32_t calls{}, copies{}, splits{}, first{}, count{}, descriptors{}, bank{};
+        uint64_t frame{}, draw{}, module{}, version{};
+        BindlessGuard guard{};
+        const char* source = "unbound";
+        const char* bound_guard = "unknown";
+        uint32_t index = UINT32_MAX, word{};
+    };
+    struct FeedbackAudit {
+        const char* bypass{};
+        std::vector<std::pair<int, FeedbackRecord*>> pending;
+        void bound(int stage, const Resource& uniform, const char* source, const uint8_t* data, size_t size);
+    };
+    bool feedback_audit_ = false;
+    uint64_t feedback_draw_base_ = 0;
+    std::map<FeedbackKey, FeedbackRecord> feedback_records_;
+    void report_feedback();
+    const char* feedback_blocker(const ProgramStage& stage, int s, const Resource& r, BufferRange u,
+                                 uint32_t first, uint32_t count, FeedbackUniforms& uniforms);
     VkDescriptorSet bindless_set(const ProgramStage* const* stages, VkDescriptorSetLayout known = VK_NULL_HANDLE,
-                                 const cmd::SetRenderTargets* attachments = nullptr);
-    Texture* sample_source(Texture& source, const TextureViewDesc& v, ViewUse use, const cmd::SetRenderTargets& attachments);
-    Texture* snapshot_texture(Texture& source);
+                                 const cmd::SetRenderTargets* attachments = nullptr, FeedbackUniforms* proofs = nullptr,
+                                 FeedbackAudit* audit = nullptr);
+    Texture* sample_source(Texture& source, const TextureViewDesc& v, ViewUse use, const cmd::SetRenderTargets& attachments,
+                           const Resource* resource = nullptr, uint32_t element = 0);
+    Texture* snapshot_texture(Texture& source, const Resource* resource = nullptr, uint32_t element = 0,
+                              bool bindless_attachment = false);
     struct FeedbackCopy {
         Texture texture;
         uint64_t version = 0;
+        BindlessSnapshotUse sampled;
     };
     std::unordered_map<Texture*, FeedbackCopy> feedback_copies_;
+    uint64_t feedback_epoch_ = 1, feedback_sampled_epoch_ = 0;
     // Muestreo: subir la textura si cambió (lo del bucle de texturas del draw), su vista con el tipo que declara el shader
     // y la de reserva de ese tipo (un 2D enlazado a un cubo o a una 3D es indefinido).
     bool prepare_shader_view(Texture& t, const TextureViewDesc& v, ViewUse use);
@@ -1916,7 +1956,14 @@ private:
         for (uint32_t k = 0; k < rp_target_count_; k++) {
             if (auto written = access.writes(rp_slots_[k]) & rp_targets_[k]->aspect) {
                 rp_written_[k] |= written;
-                record_texture_write(*rp_targets_[k], rp_ranges_[k], "render target");
+                Texture& target = *rp_targets_[k];
+                const uint64_t previous = target.content_version;
+                record_texture_write(target, rp_ranges_[k], "render target");
+                if (feedback_sampled_epoch_ == feedback_epoch_) {
+                    auto it = feedback_copies_.find(&target);
+                    if (it != feedback_copies_.end())
+                        it->second.sampled.raster_write(feedback_epoch_, previous, target.content_version);
+                }
             }
         }
     }
@@ -1951,7 +1998,7 @@ private:
     // Cuesta un recorrido de lo que queda de esos targets por cada corte.
     bool scan_per_pass_ = false;
     uint32_t rp_keep_masks_ = ~0u;   // máscaras de color del pase que valen para los targets del juego (4 bits por sitio)
-    bool merge_targets(cmd::SetRenderTargets* u);
+    bool merge_targets(cmd::SetRenderTargets* u, const std::vector<BoundImage>* avoid = nullptr);
     uint32_t keep_masks_for(const cmd::SetRenderTargets& v) const {
         uint32_t keep = ~0u;
         for (int k = 0; k < cur_pass_rt_.count && k < 8; k++)
@@ -2062,7 +2109,7 @@ private:
     // desde entonces, ni se suma). Una colisión de páginas en la tabla de contadores solo hace copiar de más.
     class CopiedTable {
     public:
-        const std::pair<VkBuffer, VkDeviceSize>* find(uint64_t address, uint64_t size) {
+        Staging::Alloc* find(uint64_t address, uint64_t size) {
             for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
                 Slot& e = slots_[i];
                 if (e.epoch != epoch_) return nullptr;
@@ -2076,11 +2123,11 @@ private:
             }
             return nullptr;
         }
-        bool insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
+        bool insert(uint64_t address, uint64_t size, Staging::Alloc copy) {
             for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
                 Slot& e = slots_[i];
                 if (e.epoch != epoch_ || (e.address == address && e.size == size)) {
-                    e = {address, size, epoch_, stamp(address, size), invalidations_, {buffer, offset}};
+                    e = {address, size, epoch_, stamp(address, size), invalidations_, copy};
                     return true;
                 }
             }
@@ -2099,7 +2146,7 @@ private:
         static constexpr size_t kSize = 8192, kProbe = 32, kPageShift = 12, kPageSlots = 1 << 14;
         struct Slot {
             uint64_t address = 0, size = 0, epoch = 0, stamp = 0, invalidations = 0;
-            std::pair<VkBuffer, VkDeviceSize> value{};
+            Staging::Alloc value{};
         };
         static size_t slot(uint64_t address, uint64_t size) {
             uint64_t h = (address ^ (size * 0x9E3779B97F4A7C15ULL)) * 0xff51afd7ed558ccdULL;
@@ -2666,7 +2713,8 @@ private:
     };
     static constexpr size_t kUniformBanks = std::extent_v<decltype(nvnshader::Translated::constant_buffer_used)>;
     std::array<std::array<UniformCopy, kUniformBanks>, kStages> last_uniform_{};
-    VkDescriptorBufferInfo graphics_uniform(const DrawBufferBinding& binding, VkDeviceSize alignment);
+    VkDescriptorBufferInfo graphics_uniform(const DrawBufferBinding& binding, VkDeviceSize alignment,
+                                            const uint8_t** out_data = nullptr, const char** out_source = nullptr);
     void prepare_draw_resources(const ProgramStage* vertex);
     bool prepare_draw_overlays(const DrawStorageResources& storage, bool writes_storage, VkDeviceSize storage_alignment);
     // Lo mismo antes de los descriptores de un dispatch: una unión en su bucle tiraría el overlay al que apunta el
@@ -2714,6 +2762,7 @@ private:
         VkResult status = VK_SUCCESS;
         uint64_t driver_ns = 0;
         spirv_cache::Key modules[kStages]{};  // on failure, identify the variants already attempted
+        uint32_t variant_mask = 0;
     };
     using PipelineFuture = std::shared_future<PipelineBuild>;
     std::mutex warm_mutex_;
@@ -2735,9 +2784,10 @@ private:
     using PipelineTask = std::packaged_task<PipelineBuild()>;
     std::mutex async_mutex_;
     std::condition_variable async_cv_;
-    std::deque<PipelineTask> async_queue_;
+    std::deque<std::packaged_task<void()>> async_queue_;
     std::once_flag pipeline_workers_once_;
     PipelineFuture enqueue_pipeline(PipelineTask task, bool first_use);
+    void enqueue_job(std::packaged_task<void()> task, bool first_use);
     bool async_pipelines_ = true;                           // read_flags
     bool serial_pipelines_ = false;                         // init: PowerVR (o single_thread_pipelines), todo en este hilo
     bool low_table_ = true;                                 // read_flags: la tabla baja de c2 (resolve_texture)
@@ -2978,6 +3028,8 @@ private:
         uint64_t worst_submit = 0, submit_frame = 0, first_draw = 0, first_dispatch = 0;
         uint64_t merged_indices = 0, wait_no_pool = 0, wait_large_pool = 0, wait_bounded = 0;
         uint64_t mixed_hits = 0, mixed_builds = 0, mixed_saved_bytes = 0, mixed_guest_bytes = 0;
+        uint64_t feedback_copies = 0, feedback_splits = 0, inactive_feedback_runs = 0, overlay_patches = 0, patch_splits = 0;
+        uint64_t raster_snapshot_reuses = 0;
         LoadProf costs{}, worst_costs{};
         HuntPresentTimes present{};
         bool detailed() const { return start_ns && !probe; }
@@ -3708,6 +3760,7 @@ void Executor::crumb_report(const char* why) {
 // sus draws, de más a menos.
 void Executor::prof_gpu_report() {
     if (!prof_closed_ || prof_frame_ == ~0ull || completed_.load(std::memory_order_acquire) < prof_done_submit_) return;
+    const uint64_t captured_frame = prof_frame_;
     const uint32_t n = static_cast<uint32_t>(prof_marks_.size());
     std::vector<uint64_t> t(n);
     const VkResult r = vkGetQueryPoolResults(vk()->device, prof_pool_, 0, n, n * sizeof(uint64_t), t.data(), sizeof(uint64_t),
@@ -3728,7 +3781,8 @@ void Executor::prof_gpu_report() {
     }
     std::vector<std::pair<std::string, Group>> sorted(groups.begin(), groups.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
-    NVN_LOG("perfil GPU del frame %llu: %.2f ms en %u marcas\n", static_cast<unsigned long long>(frame_), total, n);
+    NVN_LOG("perfil GPU del frame %llu: %.2f ms en %u marcas%s\n", static_cast<unsigned long long>(captured_frame), total, n,
+            n == kProfMarks ? " (query limit reached)" : "");
     for (size_t k = 0; k < sorted.size() && k < 40; k++)  // 40: con el motivo de cada corte hay más grupos
         NVN_LOG("perfil GPU:  %6.2f ms  %4llu x  %5llu draws  %s\n", sorted[k].second.ms,
                 static_cast<unsigned long long>(sorted[k].second.count), static_cast<unsigned long long>(sorted[k].second.draws),
@@ -4164,6 +4218,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     const auto commands_start_cpu = hunt_.probe ? HuntCpu::now() : 0;
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
+    ++feedback_epoch_;
     for (cur_list_ = 0; cur_list_ < lists.size(); cur_list_++)
         for (cur_index_ = 0; cur_index_ < lists[cur_list_]->commands.size(); cur_index_++)
             apply(lists[cur_list_]->commands[cur_index_]);
@@ -4372,6 +4427,7 @@ void Executor::apply(const Command& c) {
                 if (v.count == 2) observe_hdr_targets(v);
                 // Los mismos targets con las mismas vistas: el pase abierto sigue (NieR vuelve a enlazar los suyos).
                 const bool same = opt_.rt_igual && same_targets(v, st_.rt);
+                if (!same) ++feedback_epoch_;
                 if (same && in_render_pass_ && !targets_changed_) prof_rt_kept_++;
                 // merged_passes: otros targets cuyos adjuntos están todos en el pase abierto: sigue, con las máscaras de los
                 // que no son suyos a cero.
@@ -4592,6 +4648,7 @@ void Executor::apply(const Command& c) {
             } else if constexpr (std::is_same_v<T, cmd::PatchSize>) {
                 st_.patch_size = v.size;
             } else if constexpr (std::is_same_v<T, cmd::FenceSync>) {
+                ++feedback_epoch_;
                 if (v.flags && !virtual_writes_.empty()) {
                     if (!publish_virtual_pool(nullptr, nullptr, Visibility::CpuFence)) cpu_publication_ok_ = false;
                     targets_changed_ = true;
@@ -6111,7 +6168,7 @@ const Executor::PassScan& Executor::scan_pass(const cmd::SetRenderTargets& pass)
 // cierran el pase de todas formas) o kMergeLookahead comandos. Lo que se añade tiene que ser ya de la GPU (con imagen y
 // gpu_written: tenerlo antes como adjunto no cambia lo que se subiría de la memoria del juego), del mismo tamaño en su
 // nivel y con las mismas muestras que los targets del juego. true si el pase lleva algo más que st_.rt.
-bool Executor::merge_targets(cmd::SetRenderTargets* u) {
+bool Executor::merge_targets(cmd::SetRenderTargets* u, const std::vector<BoundImage>* avoid) {
     constexpr int kMergeLookahead = 2048;
     const cmd::SetRenderTargets& rt = st_.rt;
     uint32_t width = 0, height = 0;
@@ -6154,6 +6211,17 @@ bool Executor::merge_targets(cmd::SetRenderTargets* u) {
             const auto [w,h] = mip_extent(*t, (av.flags & kViewLevels) ? av.base_level : 0);
             ok = t->image && t->gpu_levels == size_t{upload_levels(*t)} * upload_layers(*t) &&
                  w == width && h == height && std::max(t->desc.samples, 1) == samples;
+            if (ok && avoid) {
+                const auto attach_range = view_range(*t, av, ViewUse::Attachment);
+                for (const BoundImage& b : *avoid) {
+                    if (b.tex != t) continue;
+                    const auto use = b.r->kind == Resource::Image ? ViewUse::Storage : ViewUse::Sampled;
+                    if (ranges_overlap(view_range(*b.tex, b.view, use), attach_range)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
             adds = true;
         }
         if (!ok) break;
@@ -6428,6 +6496,7 @@ void Executor::end_render_pass() {
     last_end_rt_ = cur_pass_rt_;
     last_end_extent_ = rp_extent_;
     last_end_samples_ = rp_samples_;
+    ++feedback_epoch_;
     vkCmdEndRenderPass(cmd_);
     // The next pass may be in another submit. Attribute transfers and queue gaps
     // after this boundary separately from work on the attachments.
@@ -6482,6 +6551,7 @@ void Executor::full_barrier(bool fragments_only) {
 
 void Executor::barrier(bool fragments_only) {
     // La aplazada va en esta: solo de fragmentos si las dos lo son
+    ++feedback_epoch_;
     if (pending_barrier_) fragments_only = fragments_only && pending_fragments_only_;
     pending_barrier_ = false;
     if (!split_why_) split_why_ = "barrera";
@@ -6495,6 +6565,7 @@ void Executor::barrier(bool fragments_only) {
 // lo que venga puede leerlos: se corta como siempre. Si no, se aplaza al final del pase (end_render_pass); draw() lo
 // corta antes si un draw muestrea un adjunto del pase o escribe storage.
 void Executor::nvn_barrier(int bits) {
+    ++feedback_epoch_;  // guest visibility changes even when the host barrier is deferred or unordered
     prof_barrier_bits_[bits & 0xff]++;
     if (!(bits & 0xf)) {
         prof_barriers_no_order_++;
@@ -6632,6 +6703,7 @@ void Executor::clear_attachment(int slot, const VkClearAttachment& clear, const 
         const VkClearRect region{rect, 0, 1};
         vkCmdClearAttachments(cmd_, 1, &clear, 1, &region);
         rp_written_[i] |= clear.aspectMask;
+        ++feedback_epoch_;
         record_texture_write(*rp_targets_[i], rp_ranges_[i], "attachment clear");
         return;
     }
@@ -7340,22 +7412,67 @@ void Executor::publish_storage_writes(const std::vector<BoundImage>& bindings, c
 
 // A sampled attachment must keep its pre-draw contents while the framebuffer is writable.
 // Copy the entire image so that the original sampler's mip, layer, aspect and swizzle remain valid.
-Texture* Executor::sample_source(Texture& source, const TextureViewDesc& v, ViewUse use, const cmd::SetRenderTargets& attachments) {
+static bool sampled_attachment(Texture& source, const TextureViewDesc& v, ViewUse use, const cmd::SetRenderTargets& attachments) {
     auto overlaps = [&](Texture* target, const TextureViewDesc& av) {
         return target == &source && ranges_overlap(view_range(source, v, use), view_range(source, av, ViewUse::Attachment));
     };
-    if (overlaps(attachments.depth, attachments.depth_view)) return snapshot_texture(source);
+    if (overlaps(attachments.depth, attachments.depth_view)) return true;
     for (int i = 0; i < attachments.count; ++i)
-        if (overlaps(attachments.colors[i], attachments.color_views[i])) return snapshot_texture(source);
-    return &source;
+        if (overlaps(attachments.colors[i], attachments.color_views[i])) return true;
+    return false;
 }
 
-Texture* Executor::snapshot_texture(Texture& source) {
+Texture* Executor::sample_source(Texture& source, const TextureViewDesc& v, ViewUse use, const cmd::SetRenderTargets& attachments,
+                                 const Resource* resource, uint32_t element) {
+    return sampled_attachment(source, v, use, attachments) ? snapshot_texture(source, resource, element) : &source;
+}
+
+Texture* Executor::snapshot_texture(Texture& source, const Resource* resource, uint32_t element, bool bindless_attachment) {
     if (!source.image) return nullptr;
     FeedbackCopy& copy = feedback_copies_[&source];
     Texture& dst = copy.texture;
-    if (dst.image && copy.version == source.content_version) return &dst;
+    auto sampled = [&]() -> Texture* {
+        if (bindless_attachment) {
+            copy.sampled = {feedback_epoch_, source.content_version};
+            feedback_sampled_epoch_ = feedback_epoch_;
+        }
+        return &dst;
+    };
+    if (dst.image && copy.version == source.content_version) return sampled();
+    // Between texture barriers a bindless sampler can keep reading its immutable snapshot
+    // while the same attachment is rasterized in the same unbroken render pass.
+    // Clears, storage writes, barriers and target changes advance the epoch or version without extending sampled.
+    if (bindless_attachment && dst.image && in_render_pass_ && !targets_changed_ &&
+        copy.sampled.matches(feedback_epoch_, source.content_version)) {
+        if (hunt_.start_ns) ++hunt_.raster_snapshot_reuses;
+        return sampled();
+    }
     flush_clears(&source); // the snapshot copies every mip and layer
+    const bool profiling = prof_pool_ && prof_frame_ == frame_ && !prof_closed_;
+    if (profiling || hunt_.start_ns) {
+        static uint64_t sampled_frame = ~uint64_t{0};
+        static uint64_t last_surge = 0;
+        static unsigned copies = 0;
+        if (sampled_frame != frame_) {
+            sampled_frame = frame_;
+            copies = 0;
+        }
+        ++copies;
+        const bool surge = hunt_.start_ns && copies == 128 && (!last_surge || frame_ - last_surge >= 60);
+        if (surge) last_surge = frame_;
+        if (surge || (profiling && (copies <= 8 || copies % 128 == 0))) {
+            const auto* vs = st_.stages[static_cast<int>(Stage::Vertex)];
+            const auto* fs = st_.stages[static_cast<int>(Stage::Fragment)];
+            NVN_LOG("attachment snapshot frame=%llu copy=%u texture=%llu version=%llu format=%d %dx%d levels=%d layers=%u set=%d binding=%d element=%u vs=%016llx fs=%016llx\n",
+                    static_cast<unsigned long long>(frame_), copies, static_cast<unsigned long long>(source.serial),
+                    static_cast<unsigned long long>(source.content_version), int(source.vk_format), source.desc.width,
+                    source.desc.height, source.desc.levels, source.layers, resource ? int(resource->set) : -1,
+                    resource ? int(resource->binding) : -1, element, static_cast<unsigned long long>(vs ? vs->print : 0),
+                    static_cast<unsigned long long>(fs ? fs->print : 0));
+        }
+    }
+    split_why_ = "attachment snapshot";
+    if (hunt_.start_ns && in_render_pass_) ++hunt_.feedback_splits;
     end_render_pass();
     targets_changed_ = true;
     if (!dst.serial) {
@@ -7388,12 +7505,14 @@ Texture* Executor::snapshot_texture(Texture& source) {
     }
     vkCmdCopyImage(cmd_, source.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL,
                    static_cast<uint32_t>(regions.size()), regions.data());
+    if (hunt_.start_ns) ++hunt_.feedback_copies;
     order.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     order.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
                          1, &order, 0, nullptr, 0, nullptr);
     copy.version = source.content_version;
-    return &dst;
+    copy.sampled = {};
+    return sampled();
 }
 
 VkImageView Executor::dummy_view(uint32_t texture_type, ViewUse use) {
@@ -7524,12 +7643,69 @@ uint64_t Executor::bindless_attachment_hash(const cmd::SetRenderTargets& targets
     return bindless_targets_hash_;
 }
 
+const char* Executor::feedback_blocker(const ProgramStage& stage, int s, const Resource& r, BufferRange u,
+                                      uint32_t first, uint32_t count, FeedbackUniforms& uniforms) {
+    if (!stage.spirv_id || r.cbuf_index < kUniformBankBase || r.cbuf_index >= std::size(stage.shader.constant_buffer_used))
+        return "unsupported-bank-or-module";
+    auto [it, fresh] = bindless_guards_.try_emplace(stage.spirv_id);
+    auto& analysis = it->second;
+    if (fresh) {
+        std::packaged_task<std::vector<BindlessGuard>()> task([shader = stage.shader] { return reflect_bindless_guards(shader); });
+        analysis.pending = task.get_future();
+        enqueue_job(std::packaged_task<void()>(std::move(task)), false);
+        return "analysis-queued";
+    }
+    if (analysis.pending.valid()) {
+        if (analysis.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return "analysis-pending";
+        analysis.guards = analysis.pending.get();
+    }
+    for (const auto& guard : analysis.guards) {
+        if (guard.binding != r.binding || guard.shift != r.size_shift) continue;
+        // Pipeline identity includes SPIR-V and descriptor layout but not guest UBO-bank assignments.
+        if (std::none_of(stage.shader.resources.begin(), stage.shader.resources.end(), [&](const Resource& ubo) {
+            return !ubo.set && ubo.kind == Resource::UniformBuffer && ubo.binding == guard.uniform_binding &&
+                   ubo.cbuf_index == r.cbuf_index;
+        })) return "bank-mismatch";
+        uint64_t size = std::min<uint64_t>(u.size, 65536);
+        if (uint32_t used = stage.shader.constant_buffer_used[r.cbuf_index])
+            size = std::min<uint64_t>(size, (used + 15) & ~15u);
+        VkDeviceSize offset;
+        if (find_overlay(u.address, size, &offset)) return "overlay";
+        const auto* copy = copied_.find(u.address, size);
+        // On the first draw of a submission that binds this UBO, upload its immutable staging
+        // snapshot now so graphics_uniform() reuses the exact same allocation and even draw 1
+        // avoids a false-positive attachment copy.
+        if (!copy && staging_ && u.address && size) {
+            const VkDeviceSize ubo_align = std::max<VkDeviceSize>(vk()->props.limits.minUniformBufferOffsetAlignment, 16);
+            Staging::Alloc a = staging_->alloc(size, ubo_align);
+            if (a.data) {
+                memcpy(a.data, reinterpret_cast<const void*>(u.address), size);
+                prof_copied_bytes_ += size;
+                if (copied_.insert(u.address, size, a)) copy = copied_.find(u.address, size);
+            }
+        }
+        if (!copy) return "no-upload";
+        if (!copy->data) return "unreadable-upload";
+        if (const char* reason = guard.blocking_record(copy->data, size, first, count, r.count)) return reason;
+        for (auto& proof : uniforms) {
+            if (proof.stage != s || proof.bank != r.cbuf_index) continue;
+            if (proof.epoch != descriptor_epoch_ || proof.copy.data != copy->data) return "proof-changed";
+            ++proof.runs;
+            return nullptr;
+        }
+        uniforms.push_back({s, r.cbuf_index, *copy, descriptor_epoch_, 1});
+        return nullptr;
+    }
+    return "no-reflected-guard";
+}
+
 // El set 1 de este draw o dispatch: cada elemento i de cada array con la textura cuyo handle está en el uniform buffer del
 // juego, en cbuf_offset + (i << size_shift), y la de reserva de su tipo donde no hay nada (fuera del buffer, 0xffffffff, un
 // índice que no está en el pool o de otro tipo). Cache the actual views and samplers: a pool entry, a mip range or
 // an attachment snapshot can change without the uniform buffer moving.
 VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDescriptorSetLayout known,
-                                      const cmd::SetRenderTargets* attachments) {
+                                      const cmd::SetRenderTargets* attachments, FeedbackUniforms* proofs,
+                                      FeedbackAudit* audit) {
     VkDescriptorSetLayout layout = known;
     if (!layout) {
         const nvnshader::Translated* shaders[kStages] = {};
@@ -7744,11 +7920,38 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
                 if (resolve_handle(word, r, t, v, smp, textures.get(), samplers.get())) {
                     mark_texture_bindless(*t);
                     if (!prepare_shader_view(*t, v, ViewUse::Sampled)) return VK_NULL_HANDLE;
-                    if (attachments && t->image) {
+                    if (attachments && t->image && sampled_attachment(*t, v, ViewUse::Sampled, *attachments)) {
+                        reusable = false;
+                        const char* blocker = proofs ? feedback_blocker(*stages[s], s, r, u, k, repeats, *proofs)
+                                                     : audit ? audit->bypass : "unfiltered";
+                        if (!blocker) {
+                            descriptor(k, default_sample, missing);
+                            continue;  // another record with this handle may still sample it
+                        }
                         Texture* source = t;
-                        t = sample_source(*t, v, ViewUse::Sampled, *attachments);
+                        const auto copies = hunt_.feedback_copies, splits = hunt_.feedback_splits;
+                        const bool guest = sampled_attachment(*source, v, ViewUse::Sampled, st_.rt);
+                        t = snapshot_texture(*source, &r, k, guest && !NVN_FLAG("no_feedback_reuse"));
                         if (!t) return VK_NULL_HANDLE;
-                        if (t != source) reusable = false;  // this draw's attachment snapshot
+                        if (audit) {
+                            auto& row = feedback_records_[{stages[s]->print, r.binding, source->serial, guest, blocker}];
+                            ++row.calls;
+                            row.splits += hunt_.feedback_splits != splits;
+                            if (hunt_.feedback_copies != copies && ++row.copies == 1) {
+                                row.frame = frame_;
+                                row.draw = draws_ - feedback_draw_base_;
+                                row.module = stages[s]->spirv_id;
+                                row.version = source->content_version;
+                                row.first = k;
+                                row.count = repeats;
+                                row.descriptors = r.count;
+                                row.bank = r.cbuf_index;
+                                if (auto it = bindless_guards_.find(row.module); it != bindless_guards_.end())
+                                    for (const auto& g : it->second.guards)
+                                        if (g.binding == r.binding && g.shift == r.size_shift) row.guard = g;
+                                audit->pending.emplace_back(s, &row);
+                            }
+                        }
                     }
                     found += repeats;
                     if (trace && found <= 6) {
@@ -8240,6 +8443,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
         async_inflight_.erase(it);
         hud::shader_done();
         if (result.status == VK_SUCCESS && result.pipeline) {
+            if (result.variant_mask) variant_stages_[result.pipeline] |= result.variant_mask;
             if (!per_stage_keys_) {
                 last_pipeline_ = result.pipeline;
                 last_pipeline_hash_ = h;
@@ -8255,6 +8459,12 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
         warm = warm_take(h);
         if (warm && warm->pipeline) {
             ++prof_warm_taken_;
+            for (int s = 0; s < kStages; ++s) {
+                const auto* stage = st_.stages[s];
+                if (stage && stage->shader.has_bindless_set && (!(warm->modules[s] == stage->cache_key) ||
+                    (s == static_cast<int>(Stage::Vertex) && vertex_input_types(key, inputs))))
+                    variant_stages_[warm->pipeline] |= 1u << s;
+            }
             return pipelines_[h] = warm->pipeline;
         }
     }
@@ -8368,8 +8578,16 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
         rec.kind = 0;
         rec.key = key;
         const VkPipelineLayout pipe_layout = l.pipeline;
-        PipelineTask task([this, rec, inputs, input_types, pipe_layout, rp] {
+        uint32_t async_variant_mask = 0;
+        for (int s = 0; s < kStages; ++s) {
+            const auto* stage = st_.stages[s];
+            if (stage && stage->shader.has_bindless_set &&
+                (modules[s] != stage->module || (s == static_cast<int>(Stage::Vertex) && input_types)))
+                async_variant_mask |= 1u << s;
+        }
+        PipelineTask task([this, rec, inputs, input_types, pipe_layout, rp, async_variant_mask] {
             PipelineBuild result;
+            result.variant_mask = async_variant_mask;
             const VkDevice device = vk()->device;
             VkShaderModule temp_modules[kStages] = {};
             bool ok = true;
@@ -8488,6 +8706,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             static std::atomic<int> logged{0};
             if (created == VK_SUCCESS) {
                 rec = safe_rec;
+                std::copy(std::begin(safe), std::end(safe), modules);
                 for (int s : stages_to_redo) recordable &= !st_.stages[s] || (rec.module[s].a | rec.module[s].b) != 0;
                 if (logged++ < 24)
                     NVN_LOG("pipeline rejected by the driver: safe translation level %d works (vertex %016llx, "
@@ -8566,7 +8785,14 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
         record_pipeline(rec);
     }
     if (log_state_ && pipelines_.size() % 100 == 99) NVN_LOG("%zu pipelines\n", pipelines_.size() + 1);
-    if (p) driver_cache_.note_created(frame_);
+    if (p) {
+        driver_cache_.note_created(frame_);
+        for (int s = 0; s < kStages; ++s) {
+            const auto* stage = st_.stages[s];
+            if (stage && stage->shader.has_bindless_set && modules[s] != stage->module)
+                variant_stages_[p] |= 1u << s;
+        }
+    }
     return pipelines_[h] = p;
 }
 
@@ -8873,12 +9099,16 @@ Staging::Alloc Executor::graphics_c2(int stage, uint32_t size, VkDeviceSize alig
     return alloc;
 }
 
-VkDescriptorBufferInfo Executor::graphics_uniform(const DrawBufferBinding& binding, VkDeviceSize alignment) {
+VkDescriptorBufferInfo Executor::graphics_uniform(const DrawBufferBinding& binding, VkDeviceSize alignment,
+                                                  const uint8_t** out_data, const char** out_source) {
+    if (out_data) *out_data = nullptr;
+    if (out_source) *out_source = "unbound";
     const int s = binding.stage;
     const uint32_t bank = binding.resource->cbuf_index;
     if (bank == 0 || bank == kTextureHandleBank) {
         const uint32_t size = std::min(binding.size_limit, bank == 0 ? uint32_t(kGraphicsDriverSize) : 0x700u);
         auto a = bank == 0 ? graphics_c0(size, alignment) : graphics_c2(s, size, alignment);
+        if (out_source) *out_source = "driver";
         return a.data ? VkDescriptorBufferInfo{a.buffer, a.offset, size} : VkDescriptorBufferInfo{};
     }
     BufferRange range = binding.guest_binding ? *binding.guest_binding : BufferRange{};
@@ -8890,17 +9120,22 @@ VkDescriptorBufferInfo Executor::graphics_uniform(const DrawBufferBinding& bindi
     if (guest) {
         VkDeviceSize offset;
         // A GPU write can acquire this range within the same submission.
-        if (const auto* ov = find_overlay(range.address, size, &offset))
+        if (const auto* ov = find_overlay(range.address, size, &offset)) {
+            if (out_source) *out_source = "gpu-overlay";
             return {ov->buffer, offset, size};
+        }
         if (bank < last_uniform_[s].size()) {
             last = &last_uniform_[s][bank];
             // CopiedTable invalidation or a new staging epoch sends us back through its page stamps.
-            if (last->address == range.address && last->info.range == size && last->revision == copied_.revision())
+            if (!out_data && !out_source && last->address == range.address && last->info.range == size &&
+                last->revision == copied_.revision())
                 return last->info;
         }
         if (const auto* hit = copied_.find(range.address, size)) {
-            VkDescriptorBufferInfo info{hit->first, hit->second, size};
+            VkDescriptorBufferInfo info{hit->buffer, hit->offset, size};
             if (last) *last = {range.address, copied_.revision(), info};
+            if (out_data) *out_data = hit->data;
+            if (out_source) *out_source = "cached-upload";
             return info;
         }
     }
@@ -8910,8 +9145,10 @@ VkDescriptorBufferInfo Executor::graphics_uniform(const DrawBufferBinding& bindi
     else memset(a.data, 0, size);
     prof_copied_bytes_ += size;
     VkDescriptorBufferInfo info{a.buffer, a.offset, size};
-    if (guest && copied_.insert(range.address, size, a.buffer, a.offset) && last)
+    if (guest && copied_.insert(range.address, size, a) && last)
         *last = {range.address, copied_.revision(), info};
+    if (out_data) *out_data = a.data;
+    if (out_source) *out_source = "fresh-upload";
     return info;
 }
 
@@ -9017,7 +9254,7 @@ void Executor::prepare_draw_resources(const ProgramStage* vertex) {
     }
 }
 
-void Executor::draw(const cmd::Draw& in) {
+void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
     if (!st_.render_enabled) {
         if (frame_ == trace_frame_) prof_disabled_draws_++;
         return;
@@ -9157,9 +9394,13 @@ void Executor::draw(const cmd::Draw& in) {
     struct VertexSwap {
         QueueState& st;
         ProgramStage* saved = nullptr;
-        ~VertexSwap() {
-            if (saved) st.stages[static_cast<int>(Stage::Vertex)] = saved;
+        void restore() {
+            if (saved) {
+                st.stages[static_cast<int>(Stage::Vertex)] = saved;
+                saved = nullptr;
+            }
         }
+        ~VertexSwap() { restore(); }
     } vertex_swap{st_};
     VkBuffer check_buf = VK_NULL_HANDLE;  // the count it reads, and where
     VkDeviceSize check_offset = 0;
@@ -9386,8 +9627,11 @@ void Executor::draw(const cmd::Draw& in) {
         if (!prepare_shader_image(*st_.stages[static_cast<int>(b.s)], b)) { skip_draw(8); return; }
         if (sampled_memo_ok_ && texture_events_ != events_before_tex)
             sampled_memo_epoch_ = compute_sampled_memo_epoch();
-        if (b.tex && in_render_pass_ && (pending_barrier_ || opt_.rt_igual || merge_passes_))
-            samples_target = samples_target || pass_overlaps(b, opt_.solo_escritos);
+        if (b.tex && in_render_pass_ && (pending_barrier_ || opt_.rt_igual || merge_passes_)) {
+            const auto use = b.r->kind == Resource::Image ? ViewUse::Storage : ViewUse::Sampled;
+            const bool merged_only = merge_passes_ && !sampled_attachment(*b.tex, b.view, use, st_.rt);
+            samples_target = samples_target || pass_overlaps(b, opt_.solo_escritos && !merged_only);
+        }
         if (merge_passes_ && b.tex && in_render_pass_ && b.r->kind == Resource::Image && b.r->is_written && pass_overlaps(b, false))
             writes_target = true;
     }
@@ -9626,35 +9870,9 @@ void Executor::draw(const cmd::Draw& in) {
     if (cpu) cpu->mark(HuntCpu::Bindless);
     prof_mark(4, prof_t);
     prof_s = prof_t;
-    // Arrays bindless (set 1): aquí, antes del pase, porque pueden subir texturas; después de los volcados de depuración
-    // (que empiezan otro command buffer: un set de los pools de antes no vale en el nuevo).
-    cmd::SetRenderTargets attachments = st_.rt;
-    if (merge_passes_ && run_lists_) {
-        if (in_render_pass_ && !targets_changed_) attachments = cur_pass_rt_;
-        else {
-            cmd::SetRenderTargets merged;
-            if (merge_targets(&merged)) attachments = merged;
-        }
-    }
-    for (BoundImage& b : textures) {
-        if (!b.tex || (b.r->kind != Resource::Texture && b.r->is_written) || !b.tex->image) continue;
-        b.tex = sample_source(*b.tex, b.view, b.r->kind == Resource::Image ? ViewUse::Storage : ViewUse::Sampled, attachments);
-        if (!b.tex) { skip_draw(8); return; }
-    }
-    Layout* early_layout = wants_bindless && fast_bindless_ ? &layout(st_.stages) : nullptr;  // su set 1 ya está en él
-    if (early_layout && prof_timing_) fine_.bindless_fast++;
-    const VkDescriptorSet bindless = wants_bindless ? [&] {
-        LoadTimer timer(*this, kLdBindless);
-        const cmd::SetRenderTargets* rt_ptr = (in_render_pass_ && !targets_changed_) ? &cur_pass_rt_ : &attachments;
-        return bindless_set(st_.stages, early_layout ? early_layout->bindless : VK_NULL_HANDLE, rt_ptr);
-    }() : VK_NULL_HANDLE;
-    if (wants_bindless && !bindless) {
-        skip_draw(5);  // (bindless)
-        return;
-    }
-    prof_split(1, prof_s);
-    if (cpu) cpu->mark(HuntCpu::Pipeline);
-    // 2. Render pass, pipeline. Con una barrera aplazada, el pase se corta aquí si este draw la necesita.
+    // Close a conflicting open render pass BEFORE choosing attachments or snapshotting sampled
+    // textures: a merged-only attachment outside st_.rt must leave the pass instead of triggering
+    // a full-image copy and then reopening the same merged pass with the conflicting attachment.
     if (in_render_pass_ && ((pending_barrier_ && writes_storage) || samples_target || writes_target)) {
         split_why_ = writes_target    ? "escribe como imagen un adjunto del pase"
                      : samples_target ? "muestrea un adjunto escrito en el pase"
@@ -9665,6 +9883,40 @@ void Executor::draw(const cmd::Draw& in) {
         if (samples_target) prof_split_sample_++;
         else prof_split_storage_++;
     }
+    // Arrays bindless (set 1): aquí, antes del pase, porque pueden subir texturas; después de los volcados de depuración
+    // (que empiezan otro command buffer: un set de los pools de antes no vale en el nuevo).
+    cmd::SetRenderTargets attachments = st_.rt;
+    if (merge_passes_ && run_lists_) {
+        if (in_render_pass_ && !targets_changed_) attachments = cur_pass_rt_;
+        else {
+            cmd::SetRenderTargets merged;
+            if (merge_targets(&merged, &textures)) attachments = merged;
+        }
+    }
+    for (BoundImage& b : textures) {
+        if (!b.tex || (b.r->kind != Resource::Texture && b.r->is_written) || !b.tex->image) continue;
+        b.tex = sample_source(*b.tex, b.view, b.r->kind == Resource::Image ? ViewUse::Storage : ViewUse::Sampled, attachments, b.r);
+        if (!b.tex) { skip_draw(8); return; }
+    }
+    Layout* early_layout = wants_bindless && fast_bindless_ ? &layout(st_.stages) : nullptr;  // su set 1 ya está en él
+    if (early_layout && prof_timing_) fine_.bindless_fast++;
+    FeedbackUniforms proofs;
+    FeedbackAudit audit;
+    const VkDescriptorSet bindless = wants_bindless ? [&] {
+        LoadTimer timer(*this, kLdBindless);
+        const cmd::SetRenderTargets* rt_ptr = (in_render_pass_ && !targets_changed_) ? &cur_pass_rt_ : &attachments;
+        audit.bypass = feedback_retry ? feedback_retry : writes_storage ? "storage-write"
+                                      : NVN_FLAG("no_feedback_filter") ? "filter-off" : nullptr;
+        return bindless_set(st_.stages, early_layout ? early_layout->bindless : VK_NULL_HANDLE, rt_ptr,
+                            audit.bypass ? nullptr : &proofs, feedback_audit_ ? &audit : nullptr);
+    }() : VK_NULL_HANDLE;
+    if (wants_bindless && !bindless) {
+        skip_draw(5);  // (bindless)
+        return;
+    }
+    prof_split(1, prof_s);
+    if (cpu) cpu->mark(HuntCpu::Pipeline);
+    // 2. Render pass, pipeline.
     if (!ensure_render_pass(false, &attachments)) {
         skip_draw(6);  // (pass)
         return;
@@ -9719,6 +9971,15 @@ void Executor::draw(const cmd::Draw& in) {
         skip_draw(7);  // (pipeline)
         return;
     }
+    if (!proofs.empty()) {
+        const auto variant = variant_stages_.find(p);
+        if (face_probed || (variant != variant_stages_.end() && std::any_of(proofs.begin(), proofs.end(),
+                [&](const auto& proof) { return variant->second & (1u << proof.stage); }))) {
+            vertex_swap.restore();
+            draw(in, face_probed ? "retry-face-probe" : "retry-pipeline-variant");
+            return;
+        }
+    }
     if (p != bound_graphics_) {  // seguidos con el mismo estado: sin volver a enlazarlo
         vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         bound_graphics_ = p;
@@ -9761,8 +10022,23 @@ void Executor::draw(const cmd::Draw& in) {
     for (const auto& binding : plan.buffers) {
         const Resource& r = *binding.resource;
         if (r.kind == Resource::UniformBuffer) {
-            const auto info = graphics_uniform(binding, ubo_align);
+            const uint8_t* bound_data = nullptr;
+            const char* bound_source = nullptr;
+            const bool track_feedback = !proofs.empty() || !audit.pending.empty();
+            const auto info = graphics_uniform(binding, ubo_align,
+                                               track_feedback ? &bound_data : nullptr,
+                                               !audit.pending.empty() ? &bound_source : nullptr);
             if (!info.buffer) return;
+            for (const auto& proof : proofs) {
+                if (proof.stage == binding.stage && proof.bank == r.cbuf_index &&
+                    (proof.epoch != descriptor_epoch_ || !bound_data || bound_data != proof.copy.data)) {
+                    vertex_swap.restore();
+                    draw(in, "retry-upload-changed");
+                    return;
+                }
+            }
+            if (!audit.pending.empty())
+                audit.bound(binding.stage, r, bound_source ? bound_source : "unbound", bound_data, info.range);
             push_buffer(info.buffer, info.offset, info.range);
             continue;
         }
@@ -9841,6 +10117,9 @@ void Executor::draw(const cmd::Draw& in) {
             if (ov) particle_producer = ov->producer;
             particle_source = ov ? "overlay" : snapshot ? "snapshot" : uma_ssbo ? "uma" : mir ? "mirror" : "guest";
         }
+        auto* hit = !ov && !snapshot && !uma_ssbo && !mir && from_game ? copied_.find(range.address, size) : nullptr;
+        const bool writable = r.is_written;
+        if (hit && writable) hit->data = nullptr;  // this allocation can no longer prove uniform contents
         if (ov) {
             push_buffer(ov->buffer, ov_offset, size);
         } else if (snapshot) {
@@ -9849,8 +10128,8 @@ void Executor::draw(const cmd::Draw& in) {
             push_buffer(uma_ssbo, uma_ssbo_offset, uma_ssbo_size);
         } else if (mir) {
             push_buffer(mir->buffer, mirror_offset, range.size);
-        } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
-            push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
+        } else if (hit) {
+            push_buffer(hit->buffer, hit->offset, size);  // ya copiado en este envío
         } else {
             if (from_game && size >= (4u << 20) && NVN_FLAG("measure_changes")) measure_changes(range.address, range.size);
             Staging::Alloc a = staging_->alloc(size, ssbo_align);
@@ -9861,7 +10140,10 @@ void Executor::draw(const cmd::Draw& in) {
                 memset(a.data, 0, size);
             prof_copied_bytes_ += size;
             note_copy(range.address, size, true, s);
-            if (from_game) copied_.insert(range.address, size, a.buffer, a.offset);
+            if (from_game) {
+                if (writable) a.data = nullptr;
+                copied_.insert(range.address, size, a);
+            }
             push_buffer(a.buffer, a.offset, size);
         }
     }
@@ -10202,6 +10484,8 @@ void Executor::draw(const cmd::Draw& in) {
     }
     if (writes_storage) storage_since_barrier_ = true;
     note_pass_writes();
+    if (hunt_.start_ns)
+        for (const auto& proof : proofs) hunt_.inactive_feedback_runs += proof.runs;
     publish_storage_writes(textures, "imagen de un draw");
     if (face_probed) {
         end_render_pass();
@@ -12224,6 +12508,10 @@ void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t 
     o.device_update = submitted_.load(std::memory_order_relaxed) + 1;
     const uint64_t start = it->first;
     split_why_ = "parche de overlay (escritura de la CPU)";
+    if (hunt_.start_ns) {
+        ++hunt_.overlay_patches;
+        hunt_.patch_splits += in_render_pass_;
+    }
     end_render_pass();  // las copias no van dentro de un pase
     targets_changed_ = true;
     full_barrier();  // lo que la GPU hiciera antes con el overlay, terminado
@@ -12581,7 +12869,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             buffers.push_back({mir->buffer, mirror_offset, range.size});
         } else if (const auto* hit = cacheable ? copied_.find(range.address, size) : nullptr) {
             from = "copia del envío";
-            buffers.push_back({hit->first, hit->second, size});
+            buffers.push_back({hit->buffer, hit->offset, size});
         } else {
             Staging::Alloc a = staging_->alloc(size, r.kind == Resource::UniformBuffer ? ubo_align : ssbo_align);
             if (!a.data) return skipped("sin staging: los overlays que ya creó quedan con la memoria del juego");
@@ -12591,9 +12879,11 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                 memset(a.data, 0, size);
             prof_copied_bytes_ += size;
             note_copy(range.address, size, r.kind == Resource::StorageBuffer, 5);
-            if (cacheable) copied_.insert(range.address, size, a.buffer, a.offset);
-            if (r.kind == Resource::StorageBuffer && r.is_written && range.address && range.size)
+            if (cacheable) copied_.insert(range.address, size, a);
+            if (r.kind == Resource::StorageBuffer && r.is_written && range.address && range.size) {
+                if (auto* stale = copied_.find(range.address, size)) stale->data = nullptr;
                 writebacks.push_back({a.data, range.address, static_cast<size_t>(size)});
+            }
             buffers.push_back({a.buffer, a.offset, size});
         }
         if (trace_face_remap && r.kind == Resource::StorageBuffer && r.cbuf_index == kComputeDriverBank &&
@@ -13336,19 +13626,23 @@ int pipeline_worker_count() {
 }  // namespace
 
 Executor::PipelineFuture Executor::enqueue_pipeline(PipelineTask task, bool first_use) {
+    auto result = task.get_future().share();
+    enqueue_job(std::packaged_task<void()>(std::move(task)), first_use);
+    return result;
+}
+
+void Executor::enqueue_job(std::packaged_task<void()> task, bool first_use) {
     std::call_once(pipeline_workers_once_, [this] {
         const int workers = pipeline_worker_count();
         NVN_LOG("pipelines: %d worker thread(s)\n", workers);
         for (int i = 0; i < workers; ++i) std::thread([this] { async_loop(); }).detach();
     });
-    auto result = task.get_future().share();
     {
         std::lock_guard lock(async_mutex_);
         if (first_use) async_queue_.push_front(std::move(task));
         else async_queue_.push_back(std::move(task));
     }
     async_cv_.notify_one();
-    return result;
 }
 
 void Executor::async_loop() {
@@ -13356,7 +13650,7 @@ void Executor::async_loop() {
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 2);  // por debajo de NvnSubmit/GameThread, sin inanición en combate
     pin_background_thread();  // fuera de los núcleos Prime (lo crea NvnSubmit)
     for (;;) {
-        PipelineTask job;
+        std::packaged_task<void()> job;
         {
             std::unique_lock lock(async_mutex_);
             async_cv_.wait(lock, [&] { return !async_queue_.empty(); });
@@ -13670,7 +13964,7 @@ void Executor::warm_up() {
                                         rec.key.stages[static_cast<int>(Stage::Compute)])
                 : make_graphics_pipeline(rec.key, modules, inputs, layout, rp, cache, result.pipeline);
             result.driver_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
-            if (result.status != VK_SUCCESS) std::copy(std::begin(rec.module), std::end(rec.module), result.modules);
+            std::copy(std::begin(rec.module), std::end(rec.module), result.modules);
             return result;
         });
         auto build = enqueue_pipeline(std::move(task), false);
@@ -15187,14 +15481,62 @@ void Executor::log_hunt_probe() const {
             g_hunt_sync.wait_idle_ns.load(std::memory_order_relaxed) * ms,
             (unsigned long long)gm_w, gm_ns * ms,
             g_hunt_sync.wait_thread[0] ? g_hunt_sync.wait_thread : "-");
+    NVN_LOG("hunt transfers end_frame=%llu feedback_copies=%llu feedback_splits=%llu overlay_patches=%llu patch_splits=%llu inactive_feedback_runs=%llu raster_snapshot_reuses=%llu\n",
+            (unsigned long long)frame_, (unsigned long long)h.feedback_copies, (unsigned long long)h.feedback_splits,
+            (unsigned long long)h.overlay_patches, (unsigned long long)h.patch_splits, (unsigned long long)h.inactive_feedback_runs,
+            (unsigned long long)h.raster_snapshot_reuses);
+}
+
+void Executor::FeedbackAudit::bound(int stage, const Resource& uniform, const char* source, const uint8_t* data, size_t size) {
+    for (auto [s, row] : pending) {
+        if (s != stage || uniform.cbuf_index != row->bank) continue;
+        row->source = source;
+        if (!data || !row->guard.mask || row->guard.uniform_binding != uniform.binding) continue;
+        const char* reason = row->guard.blocking_record(data, size, row->first, row->count, row->descriptors,
+                                                       &row->index, &row->word);
+        row->bound_guard = reason ? reason : "inactive";
+    }
+}
+
+void Executor::report_feedback() {
+    using Entry = decltype(feedback_records_)::value_type;
+    std::vector<const Entry*> rows;
+    unsigned copies = 0, splits = 0;
+    for (const auto& entry : feedback_records_) {
+        if (!entry.second.copies) continue;
+        rows.push_back(&entry);
+        copies += entry.second.copies;
+        splits += entry.second.splits;
+    }
+    const size_t shown = std::min<size_t>(rows.size(), 8);
+    std::partial_sort(rows.begin(), rows.begin() + shown, rows.end(), [](const Entry* a, const Entry* b) {
+        return a->second.copies > b->second.copies;
+    });
+    NVN_LOG("feedback probe end_frame=%llu bindless_copies=%u splits=%u groups=%zu shown=%zu\n",
+            (unsigned long long)frame_, copies, splits, rows.size(), shown);
+    for (size_t i = 0; i < shown; ++i) {
+        const auto& [key, r] = *rows[i];
+        const auto& [shader, binding, texture, guest, reason] = key;
+        NVN_LOG("feedback cause end_frame=%llu shader=%016llx module=%016llx binding=%u tex=%llu target=%s reason=%s "
+                "calls=%u copies=%u splits=%u sample_frame=%llu draw=%llu version=%llu first=%u count=%u capacity=%u "
+                "bank=%u ubo=%s guard_offset=%u mask=%#x base_guard_on_bound=%s mask_index=%u flags=%#x\n",
+                (unsigned long long)frame_, (unsigned long long)shader, (unsigned long long)r.module, binding,
+                (unsigned long long)texture, guest ? "guest" : "merged-only", reason.data(), r.calls, r.copies, r.splits,
+                (unsigned long long)r.frame, (unsigned long long)r.draw, (unsigned long long)r.version,
+                r.first, r.count, r.descriptors, r.bank, r.source, r.guard.offset, r.guard.mask, r.bound_guard, r.index, r.word);
+    }
+    feedback_records_.clear();
 }
 
 void Executor::hunt_frame(const HuntPresentTimes* times) {
     if (!times) {
         g_hunt_probe_active.store(false, std::memory_order_relaxed);
+        if (feedback_audit_) feedback_records_.clear();
+        feedback_audit_ = false;
         if (hunt_.start_ns) hunt_ = {};
         return;
     }
+    feedback_draw_base_ = draws_;
     using namespace std::chrono;
     const uint64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
     auto& h = hunt_;
@@ -15237,14 +15579,21 @@ void Executor::hunt_frame(const HuntPresentTimes* times) {
             NVN_LOG("hunt mixed end_frame=%llu reused=%llu built=%llu reused_bytes=%llu guest_copy_bytes=%llu\n",
                     (unsigned long long)frame_, (unsigned long long)h.mixed_hits, (unsigned long long)h.mixed_builds,
                     (unsigned long long)h.mixed_saved_bytes, (unsigned long long)h.mixed_guest_bytes);
+        if (!h.probe)
+            NVN_LOG("hunt transfers end_frame=%llu feedback_copies=%llu feedback_splits=%llu overlay_patches=%llu patch_splits=%llu inactive_feedback_runs=%llu raster_snapshot_reuses=%llu\n",
+                    (unsigned long long)frame_, (unsigned long long)h.feedback_copies, (unsigned long long)h.feedback_splits,
+                    (unsigned long long)h.overlay_patches, (unsigned long long)h.patch_splits, (unsigned long long)h.inactive_feedback_runs,
+                    (unsigned long long)h.raster_snapshot_reuses);
         if (!h.probe) NVN_LOG("hunt costs end_frame=%llu total_exec_ms=%.2f %s\n", (unsigned long long)frame_,
                               h.run / 1e6, load_summary(h.costs, h.run).c_str());
+        if (feedback_audit_) report_feedback();
         if (!h.probe && h.worst_submit >= 16'666'667)
             NVN_LOG("hunt slow submit frame=%llu ms=%.2f %s\n", (unsigned long long)h.submit_frame,
                     h.worst_submit / 1e6, load_summary(h.worst_costs, h.worst_submit).c_str());
         fflush(stdout);
     }
     h = {};
+    feedback_audit_ = NVN_FLAG("trace_feedback");
     h.probe = times->probe;
     g_hunt_probe_active.store(h.probe, std::memory_order_relaxed);
     if (h.probe) g_hunt_sync.reset();

@@ -110,6 +110,17 @@ target_include_directories(nnsdk PRIVATE src)
 # Recompilador de shaders de Eden (GPL-3): libnnsdk.so queda bajo GPL-3.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 include(shader_translator.cmake)
+if(NOT TARGET spirv_tools_opt)
+  include(recompiler/spirv_tools.cmake)
+endif()
+# The optimizer's IR headers use C++17, like spirv_tools_opt itself.
+add_library(bindless_access STATIC src/nnsdk/nvn/bindless_access.cpp)
+set_target_properties(bindless_access PROPERTIES CXX_STANDARD 17 POSITION_INDEPENDENT_CODE ON)
+target_include_directories(bindless_access PRIVATE recompiler)
+target_include_directories(bindless_access SYSTEM PRIVATE "${SPIRV_TOOLS_DIR}"
+    "${SPIRV_TOOLS_DIR}/external/spirv-headers/include" "${CMAKE_BINARY_DIR}/spirv-tools-gen")
+target_link_libraries(bindless_access PRIVATE spirv_tools_opt)
+target_link_libraries(nnsdk PRIVATE bindless_access)
 target_include_directories(nnsdk PRIVATE recompiler)
 target_link_libraries(nnsdk PRIVATE rise_shader_translator)
 # Vulkan por punteros (volk, desde nvn/vk.h): sin enlazar libvulkan.so, para que el driver pueda ser el
