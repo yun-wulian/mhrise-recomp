@@ -1,8 +1,12 @@
 #include "nnsdk/nvn/vk.h"
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -435,6 +439,21 @@ bool create(VkContext& c, bool system_driver) {
         device_ext.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         ext_mem_fd = ext_dma_buf = true;
     }
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    VkPhysicalDeviceFaultFeaturesEXT fault_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    bool want_device_fault = false;
+    if (!nnsdk::ini::on("no_device_fault") && has_ext(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &fault_features;
+        vkGetPhysicalDeviceFeatures2(c.gpu, &f2);
+        if (fault_features.deviceFault) {
+            fault_features.pNext = const_cast<void*>(dci.pNext);
+            dci.pNext = &fault_features;
+            device_ext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+            want_device_fault = true;
+        }
+    }
+#endif
     NVN_LOG("shaderFloat16: %s\n", float16.shaderFloat16 ? "sí" : "no");
     dci.enabledExtensionCount = static_cast<uint32_t>(device_ext.size());
     dci.ppEnabledExtensionNames = device_ext.data();
@@ -444,9 +463,15 @@ bool create(VkContext& c, bool system_driver) {
         c.store_op_none = c.load_op_none = c.display_timing = c.push_descriptor = c.present_fences = false;
         c.vertex_input_dynamic_state = c.extended_dynamic_state = false;
         c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = false;
+        c.device_fault = c.device_fault_vendor_binary = false;
         ext_mem_fd = ext_dma_buf = false;
         float16.shaderFloat16 = VK_FALSE;
         draw_indirect_count = false;
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+        want_device_fault = false;
+        fault_features.deviceFault = VK_FALSE;
+        fault_features.deviceFaultVendorBinary = VK_FALSE;
+#endif
         dci.pNext = nullptr;
         dci.enabledExtensionCount = 1;
         r = vkCreateDevice(c.gpu, &dci, nullptr, &c.device);
@@ -458,6 +483,16 @@ bool create(VkContext& c, bool system_driver) {
     vkGetDeviceQueue(c.device, c.queue_family, 0, &c.queue);
     driver::check();
     c.shader_float16 = float16.shaderFloat16;
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    if (want_device_fault) {
+        c.get_device_fault_info =
+            reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(vkGetDeviceProcAddr(c.device, "vkGetDeviceFaultInfoEXT"));
+        c.device_fault = c.get_device_fault_info != nullptr;
+        c.device_fault_vendor_binary = c.device_fault && fault_features.deviceFaultVendorBinary == VK_TRUE;
+    }
+    NVN_LOG("extensión VK_EXT_device_fault: %s (vendor_binary=%d)\n", c.device_fault ? "sí" : "no",
+            c.device_fault_vendor_binary ? 1 : 0);
+#endif
     if (draw_indirect_count) {
         c.draw_indexed_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
             vkGetDeviceProcAddr(c.device, "vkCmdDrawIndexedIndirectCountKHR"));
@@ -552,6 +587,102 @@ VkContext* vk() {
         }
     });
     return ok ? &context : nullptr;
+}
+
+namespace {
+std::atomic<bool> g_device_lost{false};
+std::atomic<bool> g_device_lost_reported{false};
+std::atomic<DeviceLostReporter> g_device_lost_reporter{nullptr};
+
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+const char* fault_address_type_name(VkDeviceFaultAddressTypeEXT t) {
+    switch (t) {
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT: return "NONE";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT: return "READ_INVALID";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT: return "WRITE_INVALID";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT: return "EXECUTE_INVALID";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT: return "IP_UNKNOWN";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT: return "IP_INVALID";
+        case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT: return "IP_FAULT";
+        default: return "UNKNOWN";
+    }
+}
+#endif
+}  // namespace
+
+bool device_lost() { return g_device_lost.load(std::memory_order_acquire); }
+
+void set_device_lost_reporter(DeviceLostReporter reporter) {
+    g_device_lost_reporter.store(reporter, std::memory_order_release);
+}
+
+void report_device_lost(const char* where) {
+    g_device_lost.store(true, std::memory_order_release);
+    if (g_device_lost_reported.exchange(true, std::memory_order_acq_rel)) return;
+    NVN_LOG("=== VK_ERROR_DEVICE_LOST (%s) ===\n", where ? where : "?");
+    std::vector<uint64_t> fault_addrs;
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    if (VkContext* c = vk(); c && c->device && c->get_device_fault_info) {
+        VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+        VkResult r = c->get_device_fault_info(c->device, &counts, nullptr);
+        if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+            constexpr size_t kMaxAddr = 32, kMaxVendor = 32;
+            constexpr VkDeviceSize kMaxBinary = 512ull << 10;
+            counts.addressInfoCount = std::min<uint32_t>(counts.addressInfoCount, kMaxAddr);
+            counts.vendorInfoCount = std::min<uint32_t>(counts.vendorInfoCount, kMaxVendor);
+            const VkDeviceSize orig_bin_size = counts.vendorBinarySize;
+            const bool want_bin = orig_bin_size > 0 && orig_bin_size <= kMaxBinary;
+            counts.vendorBinarySize = want_bin ? orig_bin_size : 0;
+            std::vector<VkDeviceFaultAddressInfoEXT> addrs(counts.addressInfoCount);
+            std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+            std::vector<uint8_t> binary(static_cast<size_t>(counts.vendorBinarySize));
+            VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+            info.pAddressInfos = addrs.empty() ? nullptr : addrs.data();
+            info.pVendorInfos = vendors.empty() ? nullptr : vendors.data();
+            info.pVendorBinaryData = binary.empty() ? nullptr : binary.data();
+            r = c->get_device_fault_info(c->device, &counts, &info);
+            if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+                info.description[VK_MAX_DESCRIPTION_SIZE - 1] = '\0';
+                NVN_LOG("device_fault: desc=\"%s\" addrs=%u vendors=%u vendor_bin=%llu\n",
+                        info.description, counts.addressInfoCount, counts.vendorInfoCount,
+                        static_cast<unsigned long long>(orig_bin_size));
+                for (uint32_t i = 0; i < counts.addressInfoCount; ++i) {
+                    const auto& a = addrs[i];
+                    fault_addrs.push_back(static_cast<uint64_t>(a.reportedAddress));
+                    NVN_LOG("device_fault addr[%u]: type=%s addr=%#llx precision=%llu\n", i,
+                            fault_address_type_name(a.addressType),
+                            static_cast<unsigned long long>(a.reportedAddress),
+                            static_cast<unsigned long long>(a.addressPrecision));
+                }
+                for (uint32_t i = 0; i < counts.vendorInfoCount; ++i) {
+                    auto v = vendors[i];
+                    v.description[VK_MAX_DESCRIPTION_SIZE - 1] = '\0';
+                    NVN_LOG("device_fault vendor[%u]: code=%#llx data=%#llx desc=\"%s\"\n", i,
+                            static_cast<unsigned long long>(v.vendorFaultCode),
+                            static_cast<unsigned long long>(v.vendorFaultData), v.description);
+                }
+                if (want_bin && counts.vendorBinarySize > 0) {
+                    mkdir("/storage/emulated/0/MHRISE-debug", 0775);
+                    if (FILE* f = fopen("/storage/emulated/0/MHRISE-debug/device_fault_vendor.bin", "wb")) {
+                        fwrite(binary.data(), 1, static_cast<size_t>(counts.vendorBinarySize), f);
+                        fclose(f);
+                        NVN_LOG("device_fault: saved vendor binary (%llu bytes) to /storage/emulated/0/MHRISE-debug/device_fault_vendor.bin\n",
+                                static_cast<unsigned long long>(counts.vendorBinarySize));
+                    }
+                }
+            } else {
+                NVN_LOG("device_fault: vkGetDeviceFaultInfoEXT(query): %s\n", vk_result_name(r));
+            }
+        } else {
+            NVN_LOG("device_fault: vkGetDeviceFaultInfoEXT(counts): %s\n", vk_result_name(r));
+        }
+    } else {
+        NVN_LOG("device_fault: unavailable on this device/driver\n");
+    }
+#endif
+    if (DeviceLostReporter fn = g_device_lost_reporter.load(std::memory_order_acquire))
+        fn(where, fault_addrs.empty() ? nullptr : fault_addrs.data(), fault_addrs.size());
+    fflush(stdout);
 }
 
 }  // namespace nvn

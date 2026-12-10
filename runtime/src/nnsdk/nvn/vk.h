@@ -49,11 +49,22 @@ struct VkContext {
     bool uma_dma_buf = false;
     uint32_t uma_memory_type = UINT32_MAX;
     PFN_vkGetMemoryFdKHR get_memory_fd = nullptr;
+    // VK_EXT_device_fault: zero-overhead fault address/vendor query on VK_ERROR_DEVICE_LOST.
+    bool device_fault = false;
+    bool device_fault_vendor_binary = false;
+#ifdef VK_EXT_DEVICE_FAULT_EXTENSION_NAME
+    PFN_vkGetDeviceFaultInfoEXT get_device_fault_info = nullptr;
+#endif
 };
 
 // Se crea en la primera llamada; nullptr si Vulkan no arranca.
 VkContext* vk();
 
 const char* vk_result_name(VkResult r);
+
+bool device_lost();
+using DeviceLostReporter = void (*)(const char* where, const uint64_t* fault_addrs, size_t addr_count);
+void set_device_lost_reporter(DeviceLostReporter reporter);
+void report_device_lost(const char* where);
 
 }  // namespace nvn

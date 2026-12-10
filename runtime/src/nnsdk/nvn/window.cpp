@@ -756,7 +756,15 @@ bool submit_present(nvn::Window& w, const nvn::ResourceRef<nvn::Texture>& source
     if (!slot.usable) return false;
     VkResult r = vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);
     if (r != VK_SUCCESS) {
-        NVN_LOG("present slot fence: %s\n", vk_result_name(r));
+        if (r == VK_ERROR_DEVICE_LOST) {
+            report_device_lost("present slot fence");
+            static std::atomic<uint64_t> lost_logs{0};
+            const uint64_t n = lost_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 3 || n % 600 == 0)
+                NVN_LOG("present slot fence: %s (x%llu)\n", vk_result_name(r), static_cast<unsigned long long>(n));
+        } else {
+            NVN_LOG("present slot fence: %s\n", vk_result_name(r));
+        }
         return false;
     }
     // Las muestras de cualquier juego de present ya terminado, no solo las de este (el de hace kPresentSlots frames): el
@@ -769,12 +777,28 @@ bool submit_present(nvn::Window& w, const nvn::ResourceRef<nvn::Texture>& source
     r = vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) w.rebuild = true;
-        NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
+        if (r == VK_ERROR_DEVICE_LOST) {
+            report_device_lost("vkAcquireNextImageKHR");
+            static std::atomic<uint64_t> lost_logs{0};
+            const uint64_t n = lost_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 3 || n % 600 == 0)
+                NVN_LOG("vkAcquireNextImageKHR: %s (x%llu)\n", vk_result_name(r), static_cast<unsigned long long>(n));
+        } else {
+            NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
+        }
         return false;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
     }
     // On a failed recording or submit, drain the acquisition before using this slot again.
     auto abandon = [&](VkResult error) {
-        NVN_LOG("present submission: %s\n", vk_result_name(error));
+        if (error == VK_ERROR_DEVICE_LOST) {
+            report_device_lost("present submission");
+            static std::atomic<uint64_t> lost_logs{0};
+            const uint64_t n = lost_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 3 || n % 600 == 0)
+                NVN_LOG("present submission: %s (x%llu)\n", vk_result_name(error), static_cast<unsigned long long>(n));
+        } else {
+            NVN_LOG("present submission: %s\n", vk_result_name(error));
+        }
         w.rebuild = true;
         slot.probe.pending = false;
         VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -852,7 +876,15 @@ void finish_present(nvn::Window& w, const SubmittedPresent& sub) {
     // Held across that wait, the lock kept NvnSubmit's submits waiting ~12 ms a frame (the game stayed near 21 fps).
     const VkResult r = w.queue_image(sub.image, sub.has_when ? &sub.when : nullptr);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
-        NVN_LOG("vkQueuePresentKHR: %s\n", vk_result_name(r));
+        if (r == VK_ERROR_DEVICE_LOST) {
+            report_device_lost("vkQueuePresentKHR");
+            static std::atomic<uint64_t> lost_logs{0};
+            const uint64_t n = lost_logs.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 3 || n % 600 == 0)
+                NVN_LOG("vkQueuePresentKHR: %s (x%llu)\n", vk_result_name(r), static_cast<unsigned long long>(n));
+        } else {
+            NVN_LOG("vkQueuePresentKHR: %s\n", vk_result_name(r));
+        }
         return;
     }
     w.presented++;
