@@ -275,8 +275,8 @@ SceneContext detect_scene(const uint8_t* base) {
                            ctx.village_no == 2 && ctx.area_no == 6 && ctx.quest_status < 2;
     ctx.elgado_outpost = candidate && settled_frames >= 60;
     // Never invoke kShadowSetter (which remaps virtual shadow memory pools) while streaming/loading; wait at least 15 settled
-    // 3D frames, and avoid restoring 256 -> 512 during frames 15..59 right as we are settling into Elgado.
-    ctx.allow_shadow_setter = !ctx.loading && settled_frames >= 15 && !(candidate && settled_frames < 60);
+    // 3D frames for manual shadow_half / shadow_quarter switches.
+    ctx.allow_shadow_setter = !ctx.loading && settled_frames >= 15;
     return ctx;
 }
 
@@ -363,7 +363,10 @@ void write_status() {
     }
 }
 
-void shadows(const uint8_t* base, bool elgado, bool allow_setter) {
+// Automatic per-scene shadow resizing (e.g. Elgado 512 -> 256 -> 512) is intentionally not done here: calling
+// kShadowSetter mid-session reallocates the shadow array texture pool entry, leaving cached static stage draws
+// bound to the orphaned old handle (e.g. Lava Caverns cave ground reading stale Elgado 256x256 shadows).
+void shadows(const uint8_t* base, bool allow_setter) {
     uint8_t* sys = object_at<uint8_t>(base, kShadowPointer);
     if (!sys) return;
     auto* size = reinterpret_cast<volatile uint32_t*>(sys + kShadowSize);
@@ -372,7 +375,7 @@ void shadows(const uint8_t* base, bool elgado, bool allow_setter) {
     const uint32_t cur = *size;
     if (!cur) return;  // not set up yet
     if (!ours || cur != ours) game_size = cur;  // the game changed it (a load, a cutscene): that's the new default
-    const uint32_t divisor = std::max(wanted_shadow_divisor(), elgado ? 2u : 1u);
+    const uint32_t divisor = wanted_shadow_divisor();
     const uint32_t target = divisor > 1 ? std::max<uint32_t>(game_size / divisor, 256) : game_size;
     g_status.shadow_seen = true;
     g_status.shadow = cur, g_status.shadow_game = game_size;
@@ -383,8 +386,7 @@ void shadows(const uint8_t* base, bool elgado, bool allow_setter) {
     if (!allow_setter) return;
     using Setter = void (*)(void*, uint32_t);
     reinterpret_cast<Setter>(const_cast<uint8_t*>(base) + kShadowSetter)(sys, target);
-    NVN_LOG("game settings: shadow maps %u -> %u (game default %u%s)\n", cur, target, game_size,
-            elgado ? ", Elgado" : "");
+    NVN_LOG("game settings: shadow maps %u -> %u (game default %u)\n", cur, target, game_size);
     ours = divisor > 1 ? target : 0;
     g_status.shadow = *size;
 }
@@ -617,7 +619,7 @@ void game_tweaks() {
     const bool elgado = scene.elgado_outpost;
     g_status.elgado = elgado;
     g_drop_stats.elgado_tweaks.store(elgado, std::memory_order_relaxed);
-    shadows(base, elgado, scene.allow_shadow_setter);
+    shadows(base, scene.allow_shadow_setter);
     model_detail(base, elgado);
     texture_detail(base);
     renderer_switches(base, elgado);
