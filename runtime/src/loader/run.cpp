@@ -89,6 +89,50 @@ double configure_game_window(Module& main, int width, int height) {
     return window_width * 9 != window_height * 16 ? double(window_width) / window_height : 0;
 }
 
+// Rise 16.0.1's AddOnContent worker thread (main+0x6c4c9bc) wakes every frame on
+// PakMgr+0x420 but throttles its DLC mount/unmount queue to once per 1000 ms.
+// With 251 DLCs processed in 64-item batches (1 initial scan + 4 mount + 4 unmount),
+// boot "Checking add-on content" idles ~8-9 s waiting on that timer.
+// Bypass the 1 s gate only while DLC work is queued (pending mount/unmount requests or
+// an active beginMount scan), and keep the exact 1.0 s tick cadence once idle.
+void configure_fast_dlc_mount(Module& main) {
+    struct Patch {
+        unsigned offset;
+        uint32_t original;
+        uint32_t replacement;
+    };
+    const Patch patches[] = {
+        // Save GetSystemTickFrequency() (1.0 s in ticks) in callee-saved x28 instead of
+        // converting to float ms; x28/w26/w27/d8 are unused outside this throttle check.
+        {0x6c4ca54, 0x9e620008u, 0xaa0003fcu},  // scvtf d8, x0           -> mov  x28, x0
+        {0x6c4ca94, 0xd2d0901cu, 0xd503201fu},  // mov   x28, #0x8480...  -> nop
+        {0x6c4ca98, 0xf2e825dcu, 0xd503201fu},  // movk  x28, #0x412e...  -> nop
+        {0x6c4cab4, 0x1e681808u, 0xd503201fu},  // fdiv  d8, d0, d8       -> nop
+        // In-place 12-instruction replacement at 0x6c4cae4..0x6c4cb10 (target 0x6c4cb20);
+        // x21 == PakMgr + 0x1868 on every path to loop top (0x6c4cad8).
+        {0x6c4cae4, 0xcb160008u, 0xb97eaaa8u},  // ldr  w8, [x21, #0x3ea8]   (PakMgr+0x5710: pending mounts)
+        {0x6c4cae8, 0x9e620100u, 0xb97ebaa9u},  // ldr  w9, [x21, #0x3eb8]   (PakMgr+0x5720: pending unmounts)
+        {0x6c4caec, 0x9e670381u, 0x2a090108u},  // orr  w8, w8, w9
+        {0x6c4caf0, 0x1e610800u, 0x35000188u},  // cbnz w8, 0x6c4cb20
+        {0x6c4caf4, 0x1e680801u, 0xb85f82a8u},  // ldur w8, [x21, #-8]       (PakMgr+0x1860: beginMount list count)
+        {0x6c4caf8, 0x9e790028u, 0x394002a9u},  // ldrb w9, [x21]            (PakMgr+0x1868: Mounted flag)
+        {0x6c4cafc, 0x1e270341u, 0x7100013fu},  // cmp  w9, #0               (Mounted == 0?)
+        {0x6c4cb00, 0x9e230100u, 0x7a400904u},  // ccmp w8, #0, #4, eq       (and beginMount count != 0?)
+        {0x6c4cb04, 0x1e210800u, 0x540000e1u},  // b.ne 0x6c4cb20
+        {0x6c4cb08, 0x1e270361u, 0xcb160008u},  // sub  x8, x0, x22          (elapsed_ticks = now - last_tick)
+        {0x6c4cb0c, 0x1e212000u, 0xeb1c011fu},  // cmp  x8, x28              (elapsed_ticks >= freq?)
+        {0x6c4cb10, 0x54000085u, 0x54000082u},  // b.hs 0x6c4cb20
+    };
+    for (const auto& p : patches)
+        if (main.seg_off[0] != 0 || p.offset + 4 > main.seg_size[0] ||
+            *reinterpret_cast<uint32_t*>(main.addr(p.offset)) != p.original) {
+            printf("[dlc] unsupported AddOnContent code; keeping stock 1s polling\n");
+            return;
+        }
+    for (const auto& p : patches) *reinterpret_cast<uint32_t*>(main.addr(p.offset)) = p.replacement;
+    printf("[dlc] fast AddOnContent queue wake enabled\n");
+}
+
 // Orden de arranque del SDK: nninitStartup (monta el heap) antes de los constructores, luego nnMain.
 // Al empezar cada hilo del juego (el principal y los de nn::os).
 void game_thread_start() {
@@ -160,6 +204,7 @@ int nier_run(const RunConfig& cfg) {
     if (!init_imports(cfg.nnsdk, err)) die(err);
     if (!load_nso(cfg.exefs + "/main", g_main, err)) die(err);
     [[maybe_unused]] const double adaptive_aspect = configure_game_window(g_main, cfg.window_width, cfg.window_height);
+    configure_fast_dlc_mount(g_main);
 #ifdef MHRISE_LUA_DEBUG
     const char* rf_base = getenv("NIER_DATA");
     if (!rf_base || !*rf_base) rf_base = getenv("NIER_INTERNO");

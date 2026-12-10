@@ -15,26 +15,25 @@
 
 namespace {
 
-std::vector<int> installed() {
-    std::vector<int> out;
-    const char* data = getenv("NIER_DATA");
-    if (rutas::get().from_file) {
-        for (const auto& [index, dir] : rutas::get().aoc) out.push_back(index);
-    } else if (DIR* d = opendir((std::string(data ? data : ".") + "/aoc").c_str())) {
-        while (const dirent* e = readdir(d)) {
-            char* end = nullptr;
-            const long n = strtol(e->d_name, &end, 10);
-            if (end != e->d_name && *end == '\0' && n > 0 && n < 4096) out.push_back(static_cast<int>(n));
+const std::vector<int>& installed() {
+    static const std::vector<int> cached = [] {
+        std::vector<int> out;
+        const char* data = getenv("NIER_DATA");
+        if (rutas::get().from_file) {
+            for (const auto& [index, dir] : rutas::get().aoc) out.push_back(index);
+        } else if (DIR* d = opendir((std::string(data ? data : ".") + "/aoc").c_str())) {
+            while (const dirent* e = readdir(d)) {
+                char* end = nullptr;
+                const long n = strtol(e->d_name, &end, 10);
+                if (end != e->d_name && *end == '\0' && n > 0 && n < 4096) out.push_back(static_cast<int>(n));
+            }
+            closedir(d);
         }
-        closedir(d);
-    }
-    std::sort(out.begin(), out.end());
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
+        std::sort(out.begin(), out.end());
         printf("[aoc] %zu DLC instalados en <datos>/aoc\n", out.size());
-    }
-    return out;
+        return out;
+    }();
+    return cached;
 }
 
 }  // namespace
@@ -45,7 +44,7 @@ int CountAddOnContent() { return static_cast<int>(installed().size()); }
 
 // Escribe hasta count índices a partir del offset-ésimo y devuelve cuántos escribió.
 int ListAddOnContent(int* out, int offset, int count) {
-    const std::vector<int> all = installed();
+    const std::vector<int>& all = installed();
     int written = 0;
     for (int k = offset; out && k >= 0 && k < static_cast<int>(all.size()) && written < count; k++) out[written++] = all[k];
     return written;

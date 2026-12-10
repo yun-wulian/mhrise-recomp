@@ -130,7 +130,7 @@ Result from_errno() {
 }
 
 void mount(const char* name, const std::string& dir, bool read_only = false, bool journaled = false) {
-    mkdir(dir.c_str(), 0775);
+    if (!read_only) mkdir(dir.c_str(), 0775);
     std::lock_guard lock(g_mounts_m);
     g_mounts[name] = Mount{dir, read_only, journaled};
     if (NVN_FLAG("verbose_log"))
