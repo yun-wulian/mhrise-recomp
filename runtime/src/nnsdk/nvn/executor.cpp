@@ -207,6 +207,19 @@ bool has_stencil(VkFormat f) {
     return f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_S8_UINT;
 }
 const char* debug_var(const char* var, uint64_t frame);  // DEPURACIÓN: más abajo
+constexpr const char* kDebugDumpDir = "/storage/emulated/0/MHRISE-debug";
+
+std::string ensure_debug_dump_dir(const char* subdir = nullptr) {
+    std::string dir = kDebugDumpDir;
+    mkdir(dir.c_str(), 0775);
+    if (FILE* f = fopen((dir + "/.nomedia").c_str(), "ab")) fclose(f);
+    if (subdir && *subdir) {
+        dir += "/";
+        dir += subdir;
+        mkdir(dir.c_str(), 0775);
+    }
+    return dir;
+}
 bool storage_capable(VkFormat f) {
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(vk()->gpu, f, &fp);
@@ -2748,7 +2761,7 @@ private:
     // DEPURACIÓN (<datos>/check_astc): tras subir una ASTC, cada mip (hasta 6) pasa a RGBA8 en la GPU y se cuentan los
     // píxeles exactamente magenta (el color de error de un bloque ASTC inválido): datos mal desentrelazados.
     void check_astc(Texture& t);
-    bool dump_raw(Texture& t, const std::string& name, const std::string& dir = "/storage/emulated/0/NieR-volcados");
+    bool dump_raw(Texture& t, const std::string& name, const std::string& dir = {});
     void dump_volume(Texture& t, const std::string& name);  // DEPURACIÓN: nivel 0 entero de una 3D/array/cubemap
     // layer < 0: las primeras capas de un array (hasta 4: las cascadas de las sombras), cada una en <name>_c<capa>.
     void dump_depth(Texture& t, const std::string& name, int layer = -1);
@@ -8297,8 +8310,7 @@ VkPipeline Executor::face_pipeline(const PipelineKey& key, uint64_t inputs, Layo
         if (!v.module || !cached_translation(v.cache_key, variant)) return VK_NULL_HANDLE;
         translated = &variant;
     }
-    const std::string dir = "/storage/emulated/0/NieR-volcados";
-    mkdir(dir.c_str(), 0775);
+    const std::string dir = ensure_debug_dump_dir();
     const std::string name = dir + "/face-f" + std::to_string(frame_) + "-d" + std::to_string(traced_draws_);
     const auto& source = translated->spirv;
     std::ofstream original(name + ".spv", std::ios::binary);
@@ -12284,10 +12296,8 @@ void Executor::read_after_dispatch(const ProgramStage& cs, uint32_t x, uint32_t 
     }
     // El estado del overlay tras cada dispatch (las primeras 24 veces): el de antes del culpable es la salida del anterior.
     // En la memoria interna, como los demás volcados (crear carpetas en la SD falla).
-    const std::string dir = "/storage/emulated/0/NieR-volcados/cara";
-    mkdir("/storage/emulated/0/NieR-volcados", 0777);
     if (read_after_logged_ <= 24) {
-        mkdir(dir.c_str(), 0777);
+        const std::string dir = ensure_debug_dump_dir("cara");
         for (auto [address, size] : ranges)
             if (const uint8_t* p = gpu(address, size)) {
                 char fname[96];
@@ -12308,7 +12318,7 @@ void Executor::read_after_dispatch(const ProgramStage& cs, uint32_t x, uint32_t 
             }
     if (any_nan && !read_after_dumped_) {
         read_after_dumped_ = true;
-        mkdir(dir.c_str(), 0777);
+        const std::string dir = ensure_debug_dump_dir("cara");
         std::string index;
         for (const ReadInput& r : inputs) {
             std::string label = r.label;
@@ -12761,7 +12771,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     std::vector<std::pair<uint64_t, uint64_t>> read_ranges;  // DEPURACIÓN (read_after_dispatch): overlays a leer
     VkDescriptorBufferInfo face_remap{};
     const bool trace_face_remap = tracing_face() && cs->print == 0x525985a9ccdd7b21ULL;
-    const std::string remap_file = trace_face_remap ? "/storage/emulated/0/NieR-volcados/normal-remap-f" +
+    const std::string remap_file = trace_face_remap ? std::string(kDebugDumpDir) + "/normal-remap-f" +
         std::to_string(frame_) + "-cs" + std::to_string(dispatches_) : std::string{};
     std::vector<ReadInput> read_inputs;
     for (const Resource& r : cs->shader.resources) {
@@ -12901,7 +12911,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                         (unsigned long long)o.producer.frame, (unsigned long long)o.producer.shader,
                         (unsigned long long)o.producer.copy_source);
             }
-            mkdir("/storage/emulated/0/NieR-volcados", 0775);
+            ensure_debug_dump_dir();
             std::ofstream guest(remap_file + ".guest.bin", std::ios::binary);
             guest.write(reinterpret_cast<const char*>(range.address), face_remap.range);
             guest.close();
@@ -13061,8 +13071,7 @@ void Executor::dump_depth(Texture& t, const std::string& name, int layer) {
     const uint32_t first = layer >= 0 ? static_cast<uint32_t>(layer) : 0;
     const uint32_t count = layer >= 0 ? 1 : std::min<uint32_t>(std::max(t.layers, 1u), 4);
     if (first >= std::max(t.layers, 1u)) return;
-    std::string dir = "/storage/emulated/0/NieR-volcados";
-    mkdir(dir.c_str(), 0775);
+    const std::string dir = ensure_debug_dump_dir();
     for (uint32_t l = first; l < first + count; l++) {
         const std::string file = layer < 0 && t.layers > 1 ? name + "_c" + std::to_string(l) : name;
         begin();
@@ -13251,8 +13260,9 @@ bool Executor::dump_raw(Texture& t, const std::string& name, const std::string& 
     finish();
     if (submitted_.load() == previous || vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         return false;
-    mkdir(dir.c_str(), 0775);
-    if (FILE* f = fopen((dir + "/" + name + ".raw").c_str(), "wb")) {
+    const std::string out_dir = dir.empty() ? ensure_debug_dump_dir() : dir;
+    if (!dir.empty()) mkdir(out_dir.c_str(), 0775);
+    if (FILE* f = fopen((out_dir + "/" + name + ".raw").c_str(), "wb")) {
         uint32_t hdr[3] = {w, h, static_cast<uint32_t>(t.vk_format)};
         const size_t bytes = size_t{w} * h * 4;
         const bool ok = fwrite(hdr, sizeof hdr, 1, f) == 1 && fwrite(src, 1, bytes, f) == bytes;
@@ -13285,8 +13295,7 @@ void Executor::dump_volume(Texture& t, const std::string& name) {
     vkCmdCopyImageToBuffer(cmd_, t.image, VK_IMAGE_LAYOUT_GENERAL, a.buffer, 1, &r);
     uint8_t* src = a.data;
     finish(true);
-    std::string dir = "/storage/emulated/0/NieR-volcados";
-    mkdir(dir.c_str(), 0775);
+    const std::string dir = ensure_debug_dump_dir();
     if (FILE* out = fopen((dir + "/" + name + ".raw").c_str(), "wb")) {
         const uint32_t hdr[4] = {w, h, d * layers, static_cast<uint32_t>(t.vk_format)};
         fwrite(hdr, sizeof hdr, 1, out);
@@ -13474,8 +13483,7 @@ void Executor::dump(Texture& t, const std::string& name, uint32_t layer, int for
     vkFreeMemory(c->device, tmp_mem, nullptr);
 
     // En la memoria interna: escribir megas en la SD (FUSE) a veces se bloquea segundos.
-    std::string dir = "/storage/emulated/0/NieR-volcados";
-    mkdir(dir.c_str(), 0775);
+    const std::string dir = ensure_debug_dump_dir();
     if (FILE* f = fopen((dir + "/" + name + ".ppm").c_str(), "wb")) {
         fprintf(f, "P6 %u %u 255\n", w, h);
         std::vector<uint8_t> rgb(size_t{w} * h * 3);

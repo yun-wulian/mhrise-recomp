@@ -11,14 +11,18 @@ import java.util.zip.ZipOutputStream;
 
 // Frame captures and the report zip, shared by Debug → Bug report and the floating capture button.
 final class BugReport {
-    static final String DUMPS = "/storage/emulated/0/NieR-volcados";  // where the runtime saves captured frames
+    static final String DUMPS = "/storage/emulated/0/MHRISE-debug";  // where the runtime saves captured frames
+    private static final String LEGACY_DUMPS = "/storage/emulated/0/NieR-volcados";
     static final String ZIP = "/storage/emulated/0/Download/mhrise-report.zip";
 
     private BugReport() {}
 
     // Clears the last capture and asks the runtime for the next frame (it deletes <data>/trazar once it's done).
     static void capture(File folder) {
-        clearDir(new File(DUMPS));
+        File dumps = new File(DUMPS);
+        clearDir(dumps);
+        ensureNomedia(dumps);
+        deleteTree(new File(LEGACY_DUMPS));
         trigger(folder, "trazar", "completa");
     }
 
@@ -49,7 +53,7 @@ final class BugReport {
                 File[] dumps = new File(DUMPS).listFiles();
                 if (dumps != null)
                     for (File f : dumps)
-                        if (f.isFile()) add(zip, f, "frame/" + f.getName());
+                        if (f.isFile() && !".nomedia".equals(f.getName())) add(zip, f, "frame/" + f.getName());
                 result = String.format(Locale.ROOT, chinese ? "报告已保存到 Download/mhrise-report.zip（%.1f MB）。" : "Report saved: Download/mhrise-report.zip (%.1f MB).",
                         out.length() / 1048576.0);
             } catch (IOException e) {
@@ -64,6 +68,20 @@ final class BugReport {
         zip.putNextEntry(new ZipEntry(name));
         Files.copy(f.toPath(), zip);
         zip.closeEntry();
+    }
+
+    private static void ensureNomedia(File dir) {
+        if (!dir.exists() && !dir.mkdirs()) return;
+        try {
+            new File(dir, ".nomedia").createNewFile();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static void deleteTree(File dir) {
+        if (!dir.exists()) return;
+        clearDir(dir);
+        dir.delete();
     }
 
     private static void clearDir(File dir) {

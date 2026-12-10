@@ -52,7 +52,7 @@ the size of the button (`CaptureButton.java`), so the rest of the screen still g
 and waits for `trazar` to disappear (green when done, grey if the game hasn't taken it within 15 seconds); hold saves the
 report. Both paths share `BugReport.java`.
 
-The frame goes to `/storage/emulated/0/NieR-volcados/`:
+The frame goes to `/storage/emulated/0/MHRISE-debug/` (with a `.nomedia` marker so Android's gallery ignores the dump images):
 
 | File | What |
 |---|---|
