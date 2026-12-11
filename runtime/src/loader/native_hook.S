@@ -12,8 +12,8 @@ rise_native_entry:
     .cfi_offset x30, -40
     str x19, [sp, #328]
     .cfi_offset x19, -56
-    mov x29, sp
-    .cfi_def_cfa_register x29
+    add x29, sp, #336
+    .cfi_def_cfa x29, 48
     stp x0, x1, [sp]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]

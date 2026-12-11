@@ -14,6 +14,8 @@
 #include <lua.hpp>
 #include <mutex>
 #include <optional>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <vector>
 
 namespace rise {
@@ -40,15 +42,31 @@ bool isa(Tdb &t, uint32_t id, uint32_t expected) {
       return true;
   return false;
 }
+uintptr_t safe_read_ptr(uintptr_t address) {
+  if (!address || address % alignof(uintptr_t))
+    return 0;
+  uintptr_t value{};
+  iovec src{reinterpret_cast<void *>(address), sizeof(value)};
+  iovec dst{&value, sizeof(value)};
+  return process_vm_readv(getpid(), &dst, 1, &src, 1, 0) == sizeof(value)
+             ? value
+             : 0;
+}
 uint32_t actual_type(Tdb &t, uintptr_t obj) {
-  auto info = *reinterpret_cast<const uintptr_t *>(obj);
+  auto info = safe_read_ptr(obj);
   if (!info)
     throw std::runtime_error("Object has no class information");
-  auto type = *reinterpret_cast<const uintptr_t *>(info);
+  auto type = safe_read_ptr(info);
   auto first = reinterpret_cast<uintptr_t>(t.types.data());
-  if (type < first || type - first >= t.types.size() || (type - first) % 72)
+  if (!type || type < first || type - first >= t.types.size() || (type - first) % 72)
     throw std::runtime_error("Object class is not in the active TDB");
-  return (type - first) / 72;
+  auto id = static_cast<uint32_t>((type - first) / 72);
+  if (!id)
+    throw std::runtime_error("Object class is not in the active TDB");
+  auto canonical = read<uintptr_t>(t.types, size_t(id) * 72 + 64);
+  if (!canonical || (canonical != info && safe_read_ptr(canonical) != type))
+    throw std::runtime_error("Object class is not in the active TDB");
+  return id;
 }
 void push_obj(lua_State *L, ReadFrame &f, uintptr_t obj, uint32_t expected) {
   if (!obj) {
