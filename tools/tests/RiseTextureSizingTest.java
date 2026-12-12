@@ -58,5 +58,92 @@ public final class RiseTextureSizingTest {
         } catch (IOException expected) {
             check(expected.getMessage().contains("512x512"));
         }
+
+        // Uncompressed RGBA8 > 256x256 auto-compresses to BC3 (fmt 29 -> 78, fmt 28 -> 77) under 4 MB.
+        byte[] rgba1024 = rgbaTexture(1024, 1024, 2, 29);
+        byte[] bc3Out = convert(dir, rgba1024, null, false);
+        ByteBuffer bc3Hdr = RisePak.le(bc3Out);
+        check(bc3Hdr.getInt(16) == 78);
+        check(bc3Hdr.getInt(20) == 1);
+        check(bc3Hdr.getShort(8) == 1024 && bc3Hdr.getShort(10) == 1024);
+        check(Byte.toUnsignedInt(bc3Hdr.get(15)) == 32);
+        check(bc3Hdr.getInt(40 + 12) + bc3Hdr.getInt(56 + 12) <= RiseTexture.MAX_POOL_TILED_BYTES);
+
+        byte[] rgbaUnorm = rgbaTexture(512, 512, 1, 28);
+        ByteBuffer bc3UnormHdr = RisePak.le(convert(dir, rgbaUnorm, null, false));
+        check(bc3UnormHdr.getInt(16) == 77);
+        check(bc3UnormHdr.getShort(8) == 512 && bc3UnormHdr.getShort(10) == 512);
+
+        // Single-mip 2048x2048 RGBA8 (16 MB raw, 4 MB even in BC3) auto-downscales 2x2 to 1024x1024 BC3.
+        byte[] rgba2048Single = rgbaTexture(2048, 2048, 1, 29);
+        ByteBuffer downHdr = RisePak.le(convert(dir, rgba2048Single, null, false));
+        check(downHdr.getInt(16) == 78);
+        check(downHdr.getShort(8) == 1024 && downHdr.getShort(10) == 1024);
+        check(downHdr.getInt(40 + 12) <= RiseTexture.MAX_POOL_TILED_BYTES);
+
+        // Small RGBA8 (<= 256x256) stays uncompressed.
+        ByteBuffer smallHdr = RisePak.le(convert(dir, rgbaTexture(64, 64, 1, 29), null, false));
+        check(smallHdr.getInt(16) == 29);
+
+        // Oversized 2048x2048 BC7 with mips drops mip 0 to fit under 4 MB pool cap.
+        byte[] bc7Large = bc7Texture(2048, 2048, 3, 99);
+        ByteBuffer bc7DropHdr = RisePak.le(convert(dir, bc7Large, null, false));
+        check(bc7DropHdr.getInt(16) == 99);
+        check(bc7DropHdr.getShort(8) == 1024 && bc7DropHdr.getShort(10) == 1024);
+        check(Byte.toUnsignedInt(bc7DropHdr.get(15)) == 32);
+
+        // Single-mip 2048x2048 BC7 (4 MB exact, no lower mip) is cleanly rejected.
+        try {
+            convert(dir, bc7Texture(2048, 2048, 1, 99), null, false);
+            throw new AssertionError("Expected 4 MB pool limit rejection for 1-mip 2048x2048 BC7");
+        } catch (IOException expected) {
+            check(expected.getMessage().contains("4 MB pool limit"));
+        }
+    }
+
+    private static byte[] rgbaTexture(int w, int h, int levels, int fmt) {
+        int bytes = 40 + 16 * levels;
+        for (int i = 0; i < levels; i++)
+            bytes += Math.max(1, w >> i) * Math.max(1, h >> i) * 4;
+        ByteBuffer b = RisePak.le(new byte[bytes]);
+        b.putInt(0x00584554).putInt(28).putShort((short) w).putShort((short) h).putShort((short) 1);
+        b.put((byte) 1).put((byte) (16 * levels)).putInt(fmt).putInt(-1);
+        int offset = 40 + 16 * levels;
+        b.position(40);
+        for (int i = 0; i < levels; i++) {
+            int mw = Math.max(1, w >> i), mh = Math.max(1, h >> i);
+            int pitch = mw * 4, size = pitch * mh;
+            b.putLong(offset).putInt(pitch).putInt(size);
+            for (int y = 0; y < mh; y++) {
+                for (int x = 0; x < mw; x++) {
+                    int p = offset + (y * mw + x) * 4;
+                    b.put(p, (byte) ((x * 255) / Math.max(1, mw - 1)));
+                    b.put(p + 1, (byte) ((y * 255) / Math.max(1, mh - 1)));
+                    b.put(p + 2, (byte) (((x ^ y) * 255) / Math.max(1, mw)));
+                    b.put(p + 3, (byte) ((x < mw / 4) ? 0 : ((x * 255) / Math.max(1, mw - 1))));
+                }
+            }
+            offset += size;
+        }
+        return b.array();
+    }
+
+    private static byte[] bc7Texture(int w, int h, int levels, int fmt) {
+        int bytes = 40 + 16 * levels;
+        for (int i = 0; i < levels; i++)
+            bytes += ((Math.max(1, w >> i) + 3) / 4) * ((Math.max(1, h >> i) + 3) / 4) * 16;
+        ByteBuffer b = RisePak.le(new byte[bytes]);
+        b.putInt(0x00584554).putInt(28).putShort((short) w).putShort((short) h).putShort((short) 1);
+        b.put((byte) 1).put((byte) (16 * levels)).putInt(fmt).putInt(-1);
+        int offset = 40 + 16 * levels;
+        b.position(40);
+        for (int i = 0; i < levels; i++) {
+            int bw = (Math.max(1, w >> i) + 3) / 4, bh = (Math.max(1, h >> i) + 3) / 4;
+            int pitch = bw * 16, size = pitch * bh;
+            b.putLong(offset).putInt(pitch).putInt(size);
+            Arrays.fill(b.array(), offset, offset + size, (byte) (0x33 + i));
+            offset += size;
+        }
+        return b.array();
     }
 }

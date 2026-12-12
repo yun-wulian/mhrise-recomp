@@ -205,6 +205,9 @@ final class PcPakConverter {
         Map<String, File> converted = PcLooseMod.convertEntries(toConvert, romfs, work, true, failedRels);
         for (String failed : failedRels) {
             unsupported++;
+            // Never pass through raw linear/oversized PC textures into a Switch PAK.
+            if (failed.toLowerCase(Locale.ROOT).endsWith(".tex.28"))
+                continue;
             RisePak.Entry raw = relToEntry.get(failed);
             if (raw != null) passthrough.add(raw);
         }
