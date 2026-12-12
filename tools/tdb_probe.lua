@@ -10,6 +10,12 @@ for _, pair in ipairs({
     assert(t:get_method("MissingMethodForProbe") == nil)
 end
 assert(sdk.find_type_definition("Missing.TypeForProbe") == nil)
+assert(sdk.missing_api_for_probe == nil)
+local ok, err = pcall(function() sdk.missing_api_for_probe() end)
+assert(not ok and err:find("missing_api_for_probe", 1, true))
+local param = assert(sdk.find_type_definition("snow.data.CustomBuildupArmorMaterialUserData.Param"))
+local clone = assert(param:get_method("MemberwiseClone()"))
+assert(clone:get_declaring_type():get_full_name() == "System.Object")
 local weapon = assert(sdk.find_type_definition("snow.player.PlayerWeaponCtrl"))
 assert(weapon:get_name() == "PlayerWeaponCtrl" and weapon:get_namespace() == "snow.player")
 local scale = assert(weapon:get_field("_bodyConstScale"))

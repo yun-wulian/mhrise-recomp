@@ -468,22 +468,12 @@ void struct_field(lua_State *L, ReadFrame &f, uint32_t id,
   }
 }
 size_t callable_signature(Tdb &d, uint32_t method) {
-  auto type = owner(d, method);
-  auto declared = d.full_name(type);
-  bool game = declared.starts_with("snow.") || declared.starts_with("via.");
-  bool collection = declared == "System.Array" ||
-                    declared.starts_with("System.Collections.Generic.") ||
-                    declared.starts_with("System.Collections.ObjectModel.ReadOnlyCollection`1<");
-  bool activator = declared == "System.Activator" &&
-                   d.prototype(method, type) == "CreateInstance(System.Type)";
-  bool type_query = (declared == "System.Object" && d.prototype(method, type) == "GetType()") ||
-                    (declared == "System.Type" && d.prototype(method, type) == "GetType(System.String)");
-  if (type < d.builtin_types && !type_query && !game && !collection && !activator && declared != "System.Math" &&
-      declared != "System.String" && declared != "System.Enum")
-    throw std::runtime_error("Not a game reflection interface: " + declared);
   auto sig = d.signature_offset(method);
-  if (!sig || !read<uint16_t>(d.byte_pool, sig + 2))
-    throw std::runtime_error("Missing managed invoker");
+  if (!sig || !read<uint16_t>(d.byte_pool, sig + 2)) {
+    auto type = owner(d, method);
+    throw std::runtime_error("Missing managed invoker: " + d.full_name(type) +
+                             "." + std::string(d.method(method, type)));
+  }
   return sig;
 }
 void normalize_hook_result(lua_State *L, ReadFrame &f, uint32_t ret,
@@ -1062,10 +1052,8 @@ int call_native_func(lua_State *L) {
   const char *name = luaL_checkstring(L, 3);
   try {
     auto method = f.db.lookup_method(type, name);
-    if (!method) {
-      lua_pushnil(L);
-      return 1;
-    }
+    if (!method)
+      throw std::runtime_error("Unknown method: " + f.db.full_name(type) + "." + name);
     return managed_call(L, f, method, method_receiver(L, f, method, 1), 4);
   } catch (const std::exception &e) {
     lua_pushstring(L, e.what());
