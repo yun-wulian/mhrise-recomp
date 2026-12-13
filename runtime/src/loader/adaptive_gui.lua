@@ -2,7 +2,7 @@
 -- adjustment to each subtree; animated positions and input stay in GUI space.
 local aspect = ...
 local stretch, contain, cover = 1, 2, 3
-local center, leftBottom, rightBottom = 4, 2, 8
+local center, leftTop, leftBottom, rightBottom = 4, 0, 2, 8
 local canvasWidth, canvasHeight = 1920, 1080
 local canvasAspect = canvasWidth / canvasHeight
 local scaleX = math.max(1, aspect / canvasAspect)
@@ -51,9 +51,9 @@ backgroundSize:set_field("h", canvasHeight * scaleY)
 
 -- Both map paper and the results screen's save backdrop start at the top left
 -- of a canvas that the view centers horizontally.
-local function fillBackdrop(rect)
+local function fillBackdrop(rect, resetX)
     rect:call("set_Size", backgroundSize)
-    if scaleX > 1 then
+    if scaleX > 1 or resetX then
         local pos = rect:call("get_Position")
         rect:call("set_Position", Vector3f.new((canvasWidth - backgroundWidth) / 2, pos.y, pos.z))
     end
@@ -75,6 +75,39 @@ local function questMap(title)
         end
         node = node:call("get_Next")
     end
+end
+
+-- The weapon and sharpness Views already use LeftTop / FitSmallRatioAxis.
+-- Keep the clock, name, gauges and buddies together in that same space.
+local function playerHud(panel)
+    adjust(panel, contain, leftTop)
+end
+
+-- Dispatch and return share pnl_otomoSpyUnit. Recon puts the backdrop directly
+-- under its own panel. Leave the scroll, route markers and selection areas alone.
+local function spyBackground(panel)
+    local node = panel:call("get_Child")
+    while node do
+        local name = node:call("get_Name")
+        if name == "tex_QuestOrder_Back" or name == "rect_shadow" then
+            -- The return page starts this rect at -300 instead of the canvas origin.
+            fillBackdrop(node, name == "rect_shadow")
+        elseif name == "pnl_Curtain" or name == "pnl_shadow" or name == "pnl_Shadow" then
+            adjust(node, stretch, center)
+        elseif name == "pnl_Bg" or name == "pnl_otomoSpyUnit" or name == "pnl_OtomoSpyUnit_Recon" then
+            spyBackground(node)
+        end
+        node = node:call("get_Next")
+    end
+end
+
+local function spyMenu(node)
+    while not node:get_type_definition():is_a("via.gui.View") do
+        local parent = node:call("get_Parent")
+        if not parent then break end
+        node = parent
+    end
+    spyBackground(node)
 end
 
 local function controller(className, field, layout)
@@ -132,6 +165,15 @@ local applyYesNo = controller("snow.gui.GuiCommonYNInfoWindow", "_YNInfoWindowPa
 local applyLobbyMap = controller("snow.gui.GuiLobbyHudMapWindow", "_MapAnimPanel", lobbyMap)
 local applyQuestMap = controller("snow.gui.GuiQuestMapDetailWindow", "MapNamePanel", questMap)
 local applyResultBackdrop = controller("snow.gui.GuiResultPayOff", "Rect_Back", fillBackdrop)
+local applyHud = controller("snow.gui.GuiHud", "_hudPanel", playerHud)
+local applySpy = {}
+for className, field in pairs({
+    ["snow.gui.fsm.otomospy.GuiOtomoSpyUnitMainControll"] = "_PnlOtomoSpyUnit",
+    ["snow.gui.fsm.otomospy.GuiOtomoSpyUnitReturn"] = "_PnlOtomoSpyUnitReturn",
+    ["snow.gui.GuiOtomoRecon"] = "_View"
+}) do
+    applySpy[className] = controller(className, field, spyMenu)
+end
 hookMapCorner("updateMapPos()", {mapCorner})
 hookMapCorner("updateMapPosForHyakuryu()", {mapCorner, rampageCampCorner})
 
@@ -197,10 +239,12 @@ if manager then
     local lobby = manager:call("get_refguiLobbyHudMapWindow")
     local detail = manager:call("get_refGuiQuestMapDetailWindow")
     local payoff = manager:call("get_refGuiResultPayOff")
+    local hud = manager:call("get_refGuiHud")
     if dialog then applyYesNo(dialog) end
     if lobby then applyLobbyMap(lobby) end
     if detail then applyQuestMap(detail) end
     if payoff then applyResultBackdrop(payoff) end
+    if hud then applyHud(hud) end
 end
 local scene = currentScene:call(nil)
 if scene then
@@ -214,8 +258,12 @@ if scene then
             fitEventFilters(owner)
         end
     end
-    local instances = scene:call("findComponents(System.Type)", sdk.typeof("snow.gui.GuiLoading"))
-    if instances then
-        for i = 0, instances:get_size() - 1 do applyLoading(instances:get_element(i)) end
+    local function applyExisting(className, apply)
+        local instances = scene:call("findComponents(System.Type)", sdk.typeof(className))
+        if instances then
+            for i = 0, instances:get_size() - 1 do apply(instances:get_element(i)) end
+        end
     end
+    applyExisting("snow.gui.GuiLoading", applyLoading)
+    for className, apply in pairs(applySpy) do applyExisting(className, apply) end
 end
