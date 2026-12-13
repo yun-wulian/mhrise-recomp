@@ -529,7 +529,7 @@ final class SettingsMenu {
 
     // A row whose value opens a drop-down, whatever the number of options (choice() flips two on a tap)
     private void pick(String title, String help, String[] options, int current, IntConsumer set) {
-        String shown = options[current];
+        String shown = current < 0 ? tr("Device default", "设备默认") : options[current];
         int paren = shown.indexOf(" (");
         row(title, (paren > 0 ? shown.substring(0, paren) : shown) + "  ▾", help, x -> dropDown(title, options, current, k -> {
             set.accept(k);
@@ -585,6 +585,13 @@ final class SettingsMenu {
                         + "Android places them.", "设备至少有三个高性能核心时，将三个主要帧处理线程绑定至大核。关闭后由 Android 调度。"),
                 "no_affinity", true);
         header(tr("Memory and shaders", "内存与着色器"));
+        String[] layouts = {"4", "6", "8"};
+        pick(tr("Game memory", "游戏内存"),
+                tr("4 GB uses the original Switch layout. Larger layouts leave more room for mods. Restart the game to apply.",
+                        "4 GB 使用原版 Switch 内存布局。较大档位为 MOD 留出更多空间。重启游戏后生效。"),
+                new String[] {"4 GB", "6 GB", "8 GB"},
+                java.util.Arrays.asList(layouts).indexOf(ini.get("memory_layout_gb")),
+                i -> ini.set("memory_layout_gb", layouts[i]));
         flag(tr("Low memory", "低内存模式"),
                 tr("Smaller caches, as on a phone with less than 5 GB (it's already like that there). Takes effect on the "
                         + "next start.", "减小缓存。内存不足 5 GB 的设备默认启用。下次启动生效。"),

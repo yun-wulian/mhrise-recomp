@@ -864,12 +864,6 @@ bool receive_message(uintptr_t* out, MessageQueueType* q, bool block) {
     return got;
 }
 
-// Lo que da una consola de venta: el g_CommandLineParameter del sdk vale argc 1, argv {"", nullptr} y nadie lo
-// cambia (SetHostArgc/SetHostArgv no tienen llamadas). nnMain pasa argv[0] a UTF-16 y se lo da al parser de
-// argumentos con argc: con argc 0 le daba un array sin rellenar y se caía en main+0x6bddcdc.
-char g_argv0[] = "";
-char* g_argv[] = {g_argv0, nullptr};
-
 }  // namespace
 
 namespace nnsdk {
@@ -1447,9 +1441,6 @@ void SetThreadNamePointer(ThreadType* type, const char* name) {
     if (t.started && !t.joined) set_pthread_name(t.pthread, t.name);
 }
 const char* GetThreadNamePointer(const ThreadType* type) { return g_threads.get(type).name; }
-
-int GetHostArgc() { return 1; }
-char** GetHostArgv() { return g_argv; }
 
 // --- TLS ---
 

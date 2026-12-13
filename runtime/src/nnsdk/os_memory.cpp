@@ -16,6 +16,9 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifdef MHRISE_EXPANDED_HEAP
+#include <sys/sysinfo.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -32,6 +35,7 @@
 #include "nnsdk/types.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/ini.h"
+#include "nnsdk/memory_layout.h"
 #include "nnsdk/nvn/flags.h"
 
 namespace nnsdk {
@@ -57,11 +61,26 @@ struct MemoryInfo {
 
 namespace {
 
-constexpr size_t kMB = 1024 * 1024;
+constexpr size_t kMB = nnsdk::MemoryLayout::MiB;
 constexpr size_t kHeapUnit = 2 * kMB;  // MemoryHeapUnitSize: el heap y su base van de 2 MB en 2 MB
 constexpr size_t kPage = 4096;
-// La memoria de una aplicación de Switch (el pool de aplicación de una consola de 4 GB, 3285 MB).
-constexpr size_t kTotalMemory = 0xCD500000;
+
+nnsdk::MemoryLayout& layout() {
+    static nnsdk::MemoryLayout selected = [] {
+        auto settings = nnsdk::ini::read();
+        uint64_t ram = 0;
+#ifdef MHRISE_EXPANDED_HEAP
+        struct sysinfo si{};
+        if (sysinfo(&si) == 0) ram = uint64_t{si.totalram} * si.mem_unit;
+        else perror("[nnsdk] sysinfo");
+#endif
+        const bool low = nnsdk::ini::on(settings, "low_memory",
+                access((nnsdk::ini::data_dir() + "/low_memory").c_str(), F_OK) == 0);
+        return nnsdk::MemoryLayout(ram, low, settings["memory_layout_gb"]);
+    }();
+    return selected;
+}
+
 // Lo que Horizon cuenta como usado antes del heap: las imágenes de main (125 MB de código, 72 MB de rodata, 98 MB de
 // data y 4 MB de bss), sdk y subsdk0.
 constexpr size_t kProgramSize = 320 * kMB;
@@ -72,7 +91,8 @@ constexpr uint32_t kResultOutOfMemory = 0x1003;  // os, 8
 size_t round_up(size_t n, size_t unit) { return (n + unit - 1) & ~(unit - 1); }
 
 std::mutex g_m;
-uintptr_t g_base = 0;   // reserva de kTotalMemory alineada a 2 MB, PROT_NONE salvo el heap
+uintptr_t g_base = 0;   // reserva alineada a 2 MB, PROT_NONE salvo el heap
+uintptr_t g_reserve_end = 0;
 uintptr_t g_map = 0;    // inicio del mmap: offset 0 del memfd
 int g_fd = -1;          // memfd de la reserva (-1: memoria anónima, sin alias)
 size_t g_heap_size = 0;
@@ -85,7 +105,8 @@ void (*g_tls_free)(void*, size_t) = nullptr;
 
 bool reserve() {
     if (g_base) return true;
-    const size_t size = kTotalMemory + kHeapUnit;
+    const size_t budget = layout().budget;
+    const size_t size = budget + kHeapUnit;
     // El memfd no ocupa nada hasta que se tocan sus páginas (como MAP_NORESERVE). <datos>/no_memfd: memoria anónima,
     // como antes (sin alias: lo que MH Rise mapea en sus pools virtuales se vería a cero).
     const bool memfd = !nnsdk::ini::on("no_memfd");
@@ -104,10 +125,15 @@ bool reserve() {
     g_fd = fd;
     g_map = reinterpret_cast<uintptr_t>(p);
     g_base = round_up(g_map, kHeapUnit);
+    g_reserve_end = g_base + budget;
     if (g_fd >= 0) nnsdk::watch::init_heap(g_map, size);
-    printf("[nnsdk] heap: %zu MB de memoria virtual reservados en 0x%lx%s\n", kTotalMemory / kMB, g_base,
+    printf("[nnsdk] heap: %zu MB de memoria virtual reservados en 0x%lx%s\n", budget / kMB, g_base,
            g_fd >= 0 ? " (memfd)" : "");
     return true;
+}
+
+bool in_reservation(uintptr_t address, size_t size) {
+    return address >= g_base && address < g_reserve_end && size <= g_reserve_end - address;
 }
 
 // Mete [address, address + size) en los huecos, uniéndolo con los vecinos.
@@ -145,7 +171,7 @@ bool nnsdk::alias_heap_pages(void* dst, const void* src, size_t size) {
     static const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t s = reinterpret_cast<uintptr_t>(src), d = reinterpret_cast<uintptr_t>(dst);
     std::lock_guard lock(g_m);
-    if (g_fd < 0 || !size || ((s | d | size) & (page - 1)) || s < g_base || s + size > g_base + kTotalMemory) return false;
+    if (g_fd < 0 || !size || ((s | d | size) & (page - 1)) || !in_reservation(s, size)) return false;
     if (mmap(dst, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd, static_cast<off_t>(s - g_map)) == MAP_FAILED)
         return false;
     watch::virtual_mapped(d, size, s);
@@ -219,7 +245,7 @@ bool nnsdk::restore_uma_pages(void* addr, size_t size) {
     off_t base_off = 0;
     {
         std::lock_guard lock(g_m);
-        if (g_fd < 0 || !size || ((a | size) & (page - 1)) || a < g_base || a + size > g_base + kTotalMemory) return false;
+        if (g_fd < 0 || !size || ((a | size) & (page - 1)) || !in_reservation(a, size)) return false;
         fd = g_fd;
         base_off = static_cast<off_t>(a - g_map);
     }
@@ -269,12 +295,15 @@ bool nnsdk::restore_uma_pages(void* addr, size_t size) {
 
 namespace nn::os {
 
+int GetHostArgc() { return layout().argc; }
+char** GetHostArgv() { return layout().argv; }
+
 void QueryMemoryInfo(MemoryInfo* info) {
     size_t stacks = 0;
     int threads = 0;
     nnsdk::thread_totals(&stacks, &threads);
     std::lock_guard lock(g_m);
-    info->total_available_memory_size = kTotalMemory;
+    info->total_available_memory_size = layout().budget;
     info->total_used_memory_size = kProgramSize + g_heap_size + stacks;
     info->total_memory_heap_size = g_heap_size;
     info->allocated_memory_heap_size = g_allocated;
@@ -286,7 +315,7 @@ void QueryMemoryInfo(MemoryInfo* info) {
 Result SetMemoryHeapSize(size_t size) {
     size = round_up(size, kHeapUnit);
     std::lock_guard lock(g_m);
-    if (size > kTotalMemory || !reserve()) return Result{kResultOutOfMemory};
+    if (size > layout().budget || !reserve()) return Result{kResultOutOfMemory};
     const uintptr_t old_end = g_base + g_heap_size, new_end = g_base + size;
     if (size > g_heap_size) {
         nnsdk::watch::BlockWrite opening(old_end,size-g_heap_size);
@@ -329,7 +358,7 @@ Result AllocateMemoryBlock(uintptr_t* out, size_t size) {
     if (left) g_free[address + want] = left;
     g_allocated += want;
     *out = address;
-    if (NVN_FLAG("verbose_log"))
+    if ((want >= 64 * kMB && layout().argc > 1) || NVN_FLAG("verbose_log"))
         printf("[nnsdk] AllocateMemoryBlock 0x%lx +%zu KB\n", address, size / 1024);
     return ResultSuccess;
 }
