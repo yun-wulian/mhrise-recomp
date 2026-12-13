@@ -1,4 +1,8 @@
 #include "loader/probe.h"
+#ifdef MHRISE_TEXTURE_PROBE
+#include "loader/imports.h"
+#include "nnsdk/nvn/texture_alloc_probe.h"
+#endif
 #ifdef MHRISE_LUA_DEBUG
 #include "loader/tdb_lua.h"
 #endif
@@ -27,6 +31,10 @@ struct Probe {
 
 Probe g_probes[64];
 uint32_t g_count = 0;
+#ifdef MHRISE_TEXTURE_PROBE
+decltype(&rise_texture_probe) texture_probe = nullptr;
+uintptr_t main_base;
+#endif
 
 // Instrucciones que dependen del pc: en el stub harían otra cosa.
 bool pc_relative(uint32_t insn) {
@@ -51,6 +59,12 @@ uint32_t branch(const void* from, const void* to, uint32_t opcode) {
 extern "C" void nier_on_probe(uint64_t id, uint64_t* regs, const uint64_t* stub) {
     if (id >= g_count) return;
     Probe& p = g_probes[id];
+#ifdef MHRISE_TEXTURE_PROBE
+    if (id < texture_diag::kSiteCount) {
+        texture_probe(p.offset, main_base, regs, stub);
+        return;
+    }
+#endif
 #ifdef MHRISE_LUA_DEBUG
     if (p.player_update) {
         on_player_update(regs[0], regs[1]);
@@ -75,7 +89,22 @@ extern "C" void nier_on_probe(uint64_t id, uint64_t* regs, const uint64_t* stub)
 bool install(Module& mod, std::string& err, size_t player_update) {
     const char* data = getenv("NIER_DATA");
     std::ifstream in(std::string(data ? data : ".") + "/sondas");
+#ifdef MHRISE_TEXTURE_PROBE
+    texture_probe = reinterpret_cast<decltype(texture_probe)>(nnsdk_symbol("rise_texture_probe"));
+    if (!texture_probe || mod.seg_off[0] != 0 || memcmp(mod.build_id, texture_diag::kBuild, sizeof mod.build_id)) {
+        err = "Texture probe needs a matching diagnostic renderer and Rise 16.0.1";
+        return false;
+    }
+    main_base = mod.addr(0);
+    for (const auto& s : texture_diag::kSites) {
+        if (s.offset + 4 > mod.seg_size[0] || *reinterpret_cast<const uint32_t*>(mod.base + s.offset) != s.instruction) {
+            err = "Texture probe site differs from the verified game build";
+            return false;
+        }
+    }
+#else
     if (!in && !player_update) return true;
+#endif
     // Al final del área de parches; los stubs de TLS van desde el principio (tls.cpp comprueba que no lleguen).
     uint8_t* area = mod.patch_area + Module::kPatchAreaSize - Module::kProbeAreaSize;
     auto* veneer = reinterpret_cast<uint32_t*>(area);
@@ -88,11 +117,16 @@ bool install(Module& mod, std::string& err, size_t player_update) {
     while (g_count < 64) {
         uint64_t offset = 0;
         unsigned limit = 40;
-        const bool player = player_update != 0;
+        bool diagnostic = false;
+#ifdef MHRISE_TEXTURE_PROBE
+        diagnostic = g_count < texture_diag::kSiteCount;
+        if (diagnostic) offset = texture_diag::kSites[g_count].offset;
+#endif
+        const bool player = !diagnostic && player_update != 0;
         if (player) {
             offset = player_update;
             player_update = 0;
-        } else {
+        } else if (!diagnostic) {
             if (!std::getline(in, line)) break;
             if (sscanf(line.c_str(), "main+%lx %u", &offset, &limit) < 1) continue;
             bool duplicate = false;
@@ -121,8 +155,9 @@ bool install(Module& mod, std::string& err, size_t player_update) {
         g_probes[id].offset = offset;
         g_probes[id].limit = limit;
         g_probes[id].player_update = player;
+        if (diagnostic) printf("[texalloc] armed main+%#lx\n", offset);
+        else printf("[sonda] puesta en main+%#lx (%u veces)\n", offset, limit);
         *site = branch(site, stub, 0x14000000);
-        printf("[sonda] puesta en main+%#lx (%u veces)\n", offset, limit);
         g_count++;
     }
     (void)err;

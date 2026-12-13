@@ -35,6 +35,9 @@
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/types.h"
+#ifdef MHRISE_TEXTURE_PROBE
+#include "nnsdk/nvn/texture_alloc_probe.h"
+#endif
 
 namespace nn {
 struct ApplicationId {
@@ -111,6 +114,9 @@ struct File {
     int fd;
     int mode;
     std::string path;  // DEPURACIÓN: para fs_trace
+#ifdef MHRISE_TEXTURE_PROBE
+    int pak = -1;
+#endif
 };
 struct Directory {
     std::vector<DirectoryEntry> entries;
@@ -357,6 +363,9 @@ Result OpenFile(FileHandle* out, const char* path, int mode) {
     log_open(path, fd >= 0);
     if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
     out->handle = new File{fd, mode, path};
+#ifdef MHRISE_TEXTURE_PROBE
+    static_cast<File*>(out->handle)->pak = texture_diag::opened(p.c_str(), fd);
+#endif
     return ResultSuccess;
 }
 void CloseFile(FileHandle h) {
@@ -387,6 +396,10 @@ Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t 
         done += n;
     }
     if (out) *out = done;
+#ifdef MHRISE_TEXTURE_PROBE
+    if (done && static_cast<File*>(h.handle)->pak >= 0)
+        texture_diag::record_read(static_cast<File*>(h.handle)->pak, offset, done);
+#endif
     // DEPURACIÓN: <datos>/fs_trace registra las primeras lecturas (ruta, offset, tamaño, leído y un hash del
     // contenido) para compararlas con el archivo de verdad en el Mac.
     static std::atomic<int> traced{0};
