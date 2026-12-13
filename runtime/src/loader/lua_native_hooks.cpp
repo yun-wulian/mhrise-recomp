@@ -538,17 +538,6 @@ uint32_t class_row(uintptr_t type) {
   auto offset = type - reinterpret_cast<uintptr_t>(db->types.data());
   return offset < db->types.size() && offset % 72 == 0 ? offset / 72 : 0;
 }
-bool has_valid_object_header(uintptr_t object) {
-  auto info = class_link(object);
-  auto type = class_link(info);
-  auto id = class_row(type);
-  if (!id)
-    return false;
-  auto row = size_t(id) * 72;
-  auto canonical = read<uintptr_t>(db->types, row + 64);
-  // Per-instance virtual tables can have a different object-info pointer.
-  return canonical && (canonical == info || class_link(canonical) == type);
-}
 uint32_t receiver_owner(const Site &site, uint32_t id) {
   for (; id; id = db->parent(id))
     if (std::binary_search(site.owners.begin(), site.owners.end(), id))
@@ -835,11 +824,7 @@ int hook_to_managed(lua_State *L) {
         // Clang/LTO dead-argument elimination can omit loading an unused `this`
         // or reference parameter at direct call sites, leaving stale non-object
         // register values (such as TDB pointers) in the slot.
-        if (!has_valid_object_header(address)) {
-          lua_pushnil(L);
-          return 1;
-        }
-        push_live_object(L, address, 0);
+        push_hook_object(L, address);
         return 1;
       }
       invocation = invocation->parent;

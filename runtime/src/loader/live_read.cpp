@@ -52,23 +52,29 @@ uintptr_t safe_read_ptr(uintptr_t address) {
              ? value
              : 0;
 }
+uint32_t validated_class(Tdb &t, uintptr_t info) {
+  auto type = safe_read_ptr(info);
+  auto first = reinterpret_cast<uintptr_t>(t.types.data());
+  if (!type || type < first || type - first >= t.types.size() || (type - first) % 72)
+    return 0;
+  auto id = static_cast<uint32_t>((type - first) / 72);
+  if (!id)
+    return 0;
+  auto canonical = read<uintptr_t>(t.types, size_t(id) * 72 + 64);
+  // Per-instance virtual tables can have a different object-info pointer.
+  return canonical && (canonical == info || safe_read_ptr(canonical) == type) ? id : 0;
+}
 uint32_t actual_type(Tdb &t, uintptr_t obj) {
   auto info = safe_read_ptr(obj);
   if (!info)
     throw std::runtime_error("Object has no class information");
-  auto type = safe_read_ptr(info);
-  auto first = reinterpret_cast<uintptr_t>(t.types.data());
-  if (!type || type < first || type - first >= t.types.size() || (type - first) % 72)
-    throw std::runtime_error("Object class is not in the active TDB");
-  auto id = static_cast<uint32_t>((type - first) / 72);
+  auto id = validated_class(t, info);
   if (!id)
-    throw std::runtime_error("Object class is not in the active TDB");
-  auto canonical = read<uintptr_t>(t.types, size_t(id) * 72 + 64);
-  if (!canonical || (canonical != info && safe_read_ptr(canonical) != type))
     throw std::runtime_error("Object class is not in the active TDB");
   return id;
 }
-void push_obj(lua_State *L, ReadFrame &f, uintptr_t obj, uint32_t expected) {
+void push_obj(lua_State *L, ReadFrame &f, uintptr_t obj, uint32_t expected,
+              uint32_t validated = 0) {
   if (!obj) {
     lua_pushnil(L);
     return;
@@ -83,7 +89,7 @@ void push_obj(lua_State *L, ReadFrame &f, uintptr_t obj, uint32_t expected) {
     }
     lua_pop(L, 1);
   }
-  auto id = actual_type(f.db, obj);
+  auto id = validated ? validated : actual_type(f.db, obj);
   if (!isa(f.db, id, expected))
     throw std::runtime_error("Unexpected runtime object type");
   auto *handle = static_cast<Object *>(lua_newuserdatauv(L, sizeof(Object), 0));
@@ -350,7 +356,7 @@ void read_box(lua_State *L, ReadFrame &f, uintptr_t value, uint32_t expected) {
     return;
   }
   if (kind == ValueKind::Reference || kind == ValueKind::Struct) {
-    push_obj(L, f, value, actual);
+    push_obj(L, f, value, actual, actual);
     return;
   }
   read_scalar(L, kind, boxed_payload(f, value, actual));
@@ -358,11 +364,12 @@ void read_box(lua_State *L, ReadFrame &f, uintptr_t value, uint32_t expected) {
 // Of the overloads named so with as many parameters as there are arguments, the one the arguments fit best: a
 // string for System.String, a number for the numeric types, a boolean for System.Boolean, nil for anything that can
 // be null; the first declared on a tie
-uint32_t pick_overload(lua_State *L, ReadFrame &f, uint32_t type, std::string_view name, int arg) {
+uint32_t pick_overload(lua_State *L, ReadFrame &f, uint32_t type, std::string_view name,
+                       int arg, std::span<const uint32_t> candidates) {
   const int count = lua_gettop(L) - arg + 1;
   uint32_t best = 0;
   int best_score = -1;
-  for (uint32_t k : f.db.overloads(type, name, count)) {
+  for (uint32_t k : candidates) {
     auto sig = f.db.signature_offset(k);
     int score = 0;
     for (int i = 0; i < count; ++i) {
@@ -945,15 +952,10 @@ int invoke(lua_State *L) {
       return get_field(L, f, obj, luaL_checkstring(L, arg));
     if (name == "set_field")
       return get_field(L, f, obj, luaL_checkstring(L, arg), arg + 1);
-    uint32_t method = 0;
-    try {
-      method = f.db.lookup_method(obj.type, std::string(name), lua_gettop(L) - arg + 1);
-    } catch (const std::runtime_error &) {
-      // Several overloads with this many parameters (BehaviorTree.setCurrentNode takes a node's hash or its name):
-      // the one whose parameters fit the arguments, as a PC mod means it; on a tie the first declared, which is
-      // what REFramework's call gets by name
-      method = pick_overload(L, f, obj.type, name, arg);
-    }
+    // Cache the candidates, but choose by this call's arguments (e.g. node hash vs name).
+    const auto &lookup = f.db.resolve_method(obj.type, name, lua_gettop(L) - arg + 1);
+    uint32_t method = lookup.candidates.empty() ? lookup.first
+        : pick_overload(L, f, obj.type, name, arg, lookup.candidates);
     if (method)
       return managed_call(L, f, method, obj.address, arg);
     // PC scripts also access an existing instance field as
@@ -1322,6 +1324,14 @@ void validate_reflection_hook(lua_State *L, uint32_t method) {
 }
 void push_live_object(lua_State *L, uintptr_t address, uint32_t expected) {
   push_obj(L, live_frame(L), address, expected);
+}
+void push_hook_object(lua_State *L, uintptr_t address) {
+  auto &f = live_frame(L);
+  const auto id = validated_class(f.db, safe_read_ptr(address));
+  if (id)
+    push_obj(L, f, address, id, id);
+  else
+    lua_pushnil(L);
 }
 int invoke_descriptor(lua_State *L) {
   try {

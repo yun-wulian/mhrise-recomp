@@ -17,6 +17,7 @@ int descriptor_function(lua_State *);
 uintptr_t live_object_address(lua_State *, int index, uint32_t expected = 0);
 bool push_cached_live_object(lua_State *, uintptr_t, uint32_t expected = 0);
 void push_live_object(lua_State *, uintptr_t, uint32_t);
+void push_hook_object(lua_State *, uintptr_t);
 bool is_live_object(lua_State *, int);
 int access_value_field(lua_State *, Tdb &, uint32_t, std::span<uint8_t>,
                        std::string_view, bool write);

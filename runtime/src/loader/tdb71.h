@@ -32,7 +32,11 @@ struct Tdb {
   uint8_t *header{};
   uint32_t builtin_types{};
   mutable std::unordered_map<std::string, uint32_t> resolved_names;
-  mutable std::map<std::tuple<uint32_t, std::string, int>, uint32_t>
+  struct MethodLookup {
+    uint32_t first = 0;
+    std::vector<uint32_t> candidates;  // Populated only for ambiguous calls, in declaration order.
+  };
+  mutable std::map<std::tuple<uint32_t, std::string, int>, MethodLookup>
       resolved_methods;
   mutable std::map<std::pair<uint32_t, std::string>, int64_t> resolved_fields;
   Bytes types, type_impls, methods, method_impls, strings, fields, field_impls,
@@ -175,18 +179,18 @@ struct Tdb {
     return {uint32_t((read<uint64_t>(types, row + 32) >> 22) & 0x3fffff),
             read<uint16_t>(impl(row), 24)};
   }
-  uint32_t lookup_method(uint32_t type, std::string name,
-                         int arity = -1) const {
+  const MethodLookup &resolve_method(uint32_t type, std::string_view requested, int arity) const {
+    auto key = std::tuple{type, std::string(requested), arity};
+    auto &name = std::get<1>(key);
     name.erase(std::remove_if(name.begin(), name.end(),
                               [](char c) { return c == ' ' || c == '\t'; }),
                name.end());
-    auto key = std::tuple{type, name, arity};
     if (auto i = resolved_methods.find(key); i != resolved_methods.end())
       return i->second;
     auto open = name.find('(');
     auto short_name = name.substr(0, open);
-    uint32_t found = 0;
-    for (uint32_t id = type; id && !found; id = parent(id)) {
+    MethodLookup result;
+    for (uint32_t id = type; id && !result.first; id = parent(id)) {
       auto [first, count] = method_range(id);
       for (uint32_t k = first; k < first + count; ++k) {
         if (method(k, id) != short_name ||
@@ -215,28 +219,25 @@ struct Tdb {
           }
           if (generic_definition)
             continue;
-          found = k;
+          result.first = k;
           break;
         }
-        if (found)
-          throw std::runtime_error("Ambiguous overload: " + name);
-        found = k;
+        if (!result.first) {
+          result.first = k;
+        } else {
+          if (result.candidates.empty())
+            result.candidates.push_back(result.first);
+          result.candidates.push_back(k);
+        }
       }
     }
-    resolved_methods.emplace(std::move(key), found);
-    return found;
+    return resolved_methods.emplace(std::move(key), std::move(result)).first->second;
   }
-  // Every overload of a name with that many parameters, nearest type first and in declaration order (for picking
-  // one by the arguments when lookup_method finds several)
-  std::vector<uint32_t> overloads(uint32_t type, std::string_view short_name, int arity) const {
-    std::vector<uint32_t> out;
-    for (uint32_t id = type; id && out.empty(); id = parent(id)) {
-      auto [first, count] = method_range(id);
-      for (uint32_t k = first; k < first + count; ++k)
-        if (method(k, id) == short_name && read<uint16_t>(byte_pool, signature_offset(k)) == arity)
-          out.push_back(k);
-    }
-    return out;
+  uint32_t lookup_method(uint32_t type, std::string_view name, int arity = -1) const {
+    const auto &result = resolve_method(type, name, arity);
+    if (!result.candidates.empty())
+      throw std::runtime_error("Ambiguous overload: " + std::string(name));
+    return result.first;
   }
   uint32_t parameter_row(size_t signature, unsigned slot) const {
     return read<uint32_t>(byte_pool, signature + 4 + 4 * slot);
