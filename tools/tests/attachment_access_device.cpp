@@ -16,6 +16,7 @@ void nvnTextureReadTexels(const void*, const TextureViewDesc*, const CopyRegion*
 void nvnTextureWriteTexels(const void*, const TextureViewDesc*, const CopyRegion*, const void*);
 int nvnCommandBufferInitialize(void*, void*);
 void nvnCommandBufferBeginRecording(void*);
+void nvnCommandBufferFenceSync(void*, void*, int, int);
 uint64_t nvnCommandBufferEndRecording(void*);
 void nvnCommandBufferCopyTextureToTexture(void*, const void*, const void*, const CopyRegion*, const void*, const void*,
                                           const CopyRegion*, int);
@@ -150,7 +151,7 @@ unsigned blend_variants(Program& paint, Program& second, Texture* scene, Texture
     rt.colors[0] = scene;
     const auto initial = g_drop_stats.pipelines_live.load();
     CommandList list;
-    list.commands = {rt, screen, cmd::Viewport{0, 0, 0, W, H}, clear(base), PolygonState{0, 1, 2, 0},
+    list.commands = {list.store_indirect(rt), screen, cmd::Viewport{0, 0, 0, W, H}, clear(base), PolygonState{0, 1, 2, 0},
                      cmd::BindProgram{&paint, 3}, ColorState{0, 0, 8, 0}, ChannelMaskState{0xf}};
     const BlendState src{0, 2, 1, 2, 1, 1, 1, 0}, dst{0, 1, 2, 1, 2, 1, 1, 0};
     auto factor = [&](unsigned slot, BlendState blend) {
@@ -174,17 +175,17 @@ unsigned blend_variants(Program& paint, Program& second, Texture* scene, Texture
     list.commands.emplace_back(ChannelMaskState{1}); draw(6);
     list.commands.emplace_back(ColorState{0, 0, 8, 0});
     list.commands.emplace_back(ChannelMaskState{0xf}); draw(7);
-    list.commands.emplace_back(cmd::SetRenderTargets{});
+    list.commands.emplace_back(list.store_indirect(cmd::SetRenderTargets{}));
     run(list);
     const auto single = g_drop_stats.pipelines_live.load() - initial;
 
     rt.count = 2;
     rt.colors[1] = aux;
-    list.commands = {rt, screen, cmd::BindProgram{&second, 2}, ColorState{3, 0, 8, 0}, ChannelMaskState{0xff}};
+    list.commands = {list.store_indirect(rt), screen, cmd::BindProgram{&second, 2}, ColorState{3, 0, 8, 0}, ChannelMaskState{0xff}};
     factor(1, src); draw(0);
     factor(0, dst); draw(1); // fragment shader exports only attachment 1
     factor(1, dst); draw(2);
-    list.commands.emplace_back(cmd::SetRenderTargets{});
+    list.commands.emplace_back(list.store_indirect(cmd::SetRenderTargets{}));
     run(list);
     const auto multiple = g_drop_stats.pipelines_live.load() - initial - single;
 
@@ -225,6 +226,21 @@ extern "C" int bench() {
         int flags;
     } mem{nullptr, bytes.data(), bytes.size(), 0};
     if (!nvnMemoryPoolInitialize(&pool, &mem) || !nvnCommandBufferInitialize(&cb, nullptr)) return 3;
+    // Abandon one recording, then check that repeated fences keep their order and replay flags.
+    int sync[2];
+    nvnCommandBufferBeginRecording(&cb);
+    nvnCommandBufferFenceSync(&cb, &sync[1], 0, 1);
+    nvnCommandBufferBeginRecording(&cb);
+    nvnCommandBufferFenceSync(&cb, &sync[0], 0, 1);
+    nvnCommandBufferFenceSync(&cb, &sync[1], 0, 0);
+    nvnCommandBufferFenceSync(&cb, &sync[0], 0, 0);
+    auto* fences = reinterpret_cast<CommandList*>(nvnCommandBufferEndRecording(&cb));
+    if (!fences || fences->fence_syncs != std::vector<void*>{&sync[0], &sync[1], &sync[0]} ||
+        fences->commands.size() != 3) return 8;
+    for (size_t i = 0; i < 3; ++i) {
+        const auto* f = std::get_if<cmd::FenceSync>(&fences->commands[i]);
+        if (!f || f->sync != fences->fence_syncs[i] || f->flags != (i == 0)) return 8;
+    }
     Texture* t[Count];
     for (int i = 0; i < Count; ++i) {
         TextureDesc d;
@@ -247,7 +263,7 @@ extern "C" int bench() {
     rt.count = 1;
     rt.colors[0] = t[Scene];
     rt.depth = t[Z];
-    seed.commands = {rt,
+    seed.commands = {seed.store_indirect(rt),
                      screen,
                      clear(base),
                      cmd::ClearDepthStencil{.75f, true, 0x5a, 255},
@@ -260,11 +276,11 @@ extern "C" int bench() {
     rt.depth = t[ZArray];
     for (int i = 0; i < 3; ++i) {
         rt.color_views[0] = rt.depth_view = slice(i);
-        seed.commands.emplace_back(rt);
+        seed.commands.emplace_back(seed.store_indirect(rt));
         seed.commands.emplace_back(clear(border));
         seed.commands.emplace_back(cmd::ClearDepthStencil{1, true, 0xa6, 255});
     }
-    seed.commands.emplace_back(cmd::SetRenderTargets{});
+    seed.commands.emplace_back(seed.store_indirect(cmd::SetRenderTargets{}));
     run(seed);
     if (getenv("ATTACHMENT_TRACE")) {
         setenv("NIER_TRAZA_LIGERA", "1", 1);
@@ -289,7 +305,7 @@ extern "C" int bench() {
     ds.front_zpass = ds.back_zpass = 3; // REPLACE, but the stencil write mask below is zero
     const cmd::Draw triangle{4, -1, 3, 0, 0, 0, 0, 1};
     CommandList effect;
-    effect.commands = {rt,
+    effect.commands = {effect.store_indirect(rt),
                        screen,
                        cmd::Viewport{0, 0, 0, W, H},
                        cmd::DepthRange{.5f, .5f},
@@ -303,7 +319,7 @@ extern "C" int bench() {
                        BlendState{0, 5, 6, 2, 1, 1, 1, 0},
                        cmd::Scissor{0, 4, 3, W - 8, H - 6},
                        triangle,
-                       cmd::SetRenderTargets{}};
+                       effect.store_indirect(cmd::SetRenderTargets{})};
     run(effect);
     const bool aux_wrote = t[Auxiliary]->owns_level(0), ds_wrote = t[Z]->content_version != ds_version;
 
@@ -342,7 +358,7 @@ extern "C" int bench() {
         rt.colors[0] = t[Result];
         rt.colors[1] = t[SampledDS];
         CommandList post;
-        post.commands = {rt,
+        post.commands = {post.store_indirect(rt),
                          screen,
                          cmd::Viewport{0, 0, 0, W, H},
                          cmd::SetPools{&images, &samplers},
@@ -354,7 +370,7 @@ extern "C" int bench() {
                          DepthStencilState{},
                          ChannelMaskState{0xff},
                          triangle,
-                         cmd::SetRenderTargets{}};
+                         post.store_indirect(cmd::SetRenderTargets{})};
         run(post);
         nvnTextureReadTexels(&keys[Result], nullptr, &full, color.data());
         nvnTextureReadTexels(&keys[SampledDS], nullptr, &full, depth.data());
@@ -396,7 +412,7 @@ extern "C" int bench() {
     replace.depth_test = 0;
     replace.front_func = replace.back_func = 8;
     CommandList change;
-    change.commands = {transition,
+    change.commands = {change.store_indirect(transition),
                        screen,
                        cmd::BindProgram{&paint, 3},
                        ds,
@@ -409,7 +425,7 @@ extern "C" int bench() {
                        cmd::Stencil{cmd::Stencil::Ref, 3, 0x81},
                        cmd::Scissor{0, W / 2, 0, W / 2, H},
                        triangle,
-                       cmd::SetRenderTargets{}};
+                       change.store_indirect(cmd::SetRenderTargets{})};
     run(change);
     nvnTextureReadTexels(&keys[Auxiliary], nullptr, &full, aux.data());
     auto live_stencil = TextureViewDesc{};
@@ -418,7 +434,8 @@ extern "C" int bench() {
     images.register_texture(2, {t[Z], {}});
     images.register_texture(3, {t[Z], live_stencil});
     CommandList read;
-    read.commands = {rt, screen, DepthStencilState{}, cmd::BindProgram{&sample, 3}, triangle, cmd::SetRenderTargets{}};
+    read.commands = {read.store_indirect(rt), screen, DepthStencilState{}, cmd::BindProgram{&sample, 3}, triangle,
+                     read.store_indirect(cmd::SetRenderTargets{})};
     run(read);
     nvnTextureReadTexels(&keys[SampledDS], nullptr, &full, depth.data());
     unsigned late_errors = 0;

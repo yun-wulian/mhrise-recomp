@@ -271,6 +271,7 @@ struct CommandList {
     std::vector<Command> commands;
     std::vector<Program*> first_binds;  // Start cold translations before replay reaches the first draw.
     std::vector<BufferRange> buffer_writes;  // CPU-replayed buffer write targets within this command list.
+    std::vector<void*> fence_syncs;  // Ticket publication follows recording order, including repeated syncs.
     // Los elementos de las SmallVector que no caben en su comando: viven lo mismo que la lista.
     std::vector<std::unique_ptr<uint64_t[]>> spilled;
     void* spill(size_t bytes) { return spilled.emplace_back(new uint64_t[(bytes + 7) / 8]).get(); }
@@ -288,6 +289,13 @@ struct CommandList {
         void* p = reinterpret_cast<uint8_t*>(inline_chunks[inline_chunk].get()) + inline_used;
         inline_used += bytes;
         return p;
+    }
+    template <typename T>
+    cmd::Indirect<T> store_indirect(const T& value) {
+        static_assert(cmd::kIsIndirectCommand<T>);
+        auto* slot = static_cast<T*>(inline_data(sizeof(T)));
+        std::memcpy(slot, &value, sizeof(T));
+        return {slot};
     }
     // Para la siguiente grabación: los trozos se reutilizan (como mucho 1 MB guardado por lista).
     void reset_inline() {

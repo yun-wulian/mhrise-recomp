@@ -393,11 +393,6 @@ uint64_t hash_bytes(const void* data, size_t size, uint64_t h = 1469598103934665
     return h ^ (h >> 33);
 }
 
-template <typename T>
-std::string key_of(const T& v) {
-    return std::string(reinterpret_cast<const char*>(&v), sizeof v);
-}
-
 // Claves de caché de tamaño fijo (sin construir strings en cada draw): se comparan y se hashean como
 // bytes, así que se crean a cero antes de rellenarlas (el relleno entre campos también cuenta).
 template <typename T>
@@ -416,6 +411,17 @@ struct ViewKeyData {
 };
 struct LayoutKeyData {
     uint64_t ids[6];  // ProgramStage::spirv_id de cada etapa (0: sin ella): el layout solo depende de lo traducido
+};
+struct RenderPassKeyData {
+    VkFormat colors[8], depth;
+    uint32_t count;
+    VkSampleCountFlagBits samples;
+    PassOps ops;
+};
+struct FramebufferKeyData {
+    VkRenderPass pass;
+    VkImageView views[9];  // Non-null attachments in pass order, zero-filled tail.
+    uint32_t width, height;
 };
 
 // --- Prioridad de NvnSubmit ---
@@ -2086,8 +2092,8 @@ private:
         int vp_min = 1 << 30, vp_max = 0;
     };
     std::map<uint32_t, DepthStat> prof_depth_rts_;
-    std::unordered_map<std::string, VkRenderPass> render_passes_;
-    std::unordered_map<std::string, VkFramebuffer> framebuffers_;
+    std::unordered_map<BytesKey<RenderPassKeyData>, VkRenderPass, BytesKeyHash<RenderPassKeyData>> render_passes_;
+    std::unordered_map<BytesKey<FramebufferKeyData>, VkFramebuffer, BytesKeyHash<FramebufferKeyData>> framebuffers_;
     std::unordered_map<BytesKey<ViewKeyData>, VkImageView, BytesKeyHash<ViewKeyData>> views_;
     std::unordered_map<BytesKey<LayoutKeyData>, Layout, BytesKeyHash<LayoutKeyData>> layouts_;
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
@@ -2607,7 +2613,8 @@ private:
     size_t pool_table_last_ = 0;
     void refresh_pool_table();
     const PoolEntry* find_pool_entry(uint64_t address);
-    bool has_clean_uma(uint64_t address, uint64_t size, VkDeviceSize align);
+    const PoolEntry* clean_uma_pool(uint64_t address, uint64_t size, VkDeviceSize align);
+    void bind_uma_range(const PoolEntry& pool, uint64_t address, uint64_t size, VkBuffer& buffer, VkDeviceSize& offset);
     bool find_uma_buffer(uint64_t address, uint64_t size, VkDeviceSize align, VkBuffer* out_buffer, VkDeviceSize* out_offset);
     void mark_uma_submit_writes(const std::vector<const CommandList*>& lists);
     void before_uma_cpu_write(uint64_t address, uint64_t size);
@@ -2788,7 +2795,7 @@ private:
                          const uint8_t** host = nullptr, const BufferRange* index_window = nullptr, bool reuse_snapshot = false,
                          VkDeviceSize storage_alignment = 0);
     uint64_t submit_index_ = 0;  // envíos ejecutados: la caché de vértices revisa una vez por envío
-    std::vector<Texture*> frame_targets_, frame_uploads_;  // para los volcados de depuración
+    std::vector<Texture*> frame_targets_;  // para los volcados de depuración
     void dump(Texture& t, const std::string& name, uint32_t layer = 0, int forced_mip = -1);
     // DEPURACIÓN (<datos>/check_astc): tras subir una ASTC, cada mip (hasta 6) pasa a RGBA8 en la GPU y se cuentan los
     // píxeles exactamente magenta (el color de error de un bloque ASTC inválido): datos mal desentrelazados.
@@ -2800,6 +2807,18 @@ private:
     void trace_draw(const cmd::Draw& d);  // DEPURACIÓN: estado completo de cada draw del frame trazado
     void dispatch(const cmd::Dispatch& v);
     VkPipeline compute_pipeline(const ProgramStage& cs, Layout& l);
+    struct Writeback {
+        uint8_t* staging;
+        uint64_t address;
+        size_t size;
+    };
+    struct DispatchScratch {
+        std::vector<BoundImage> textures;
+        std::vector<Writeback> writebacks;
+        std::vector<VkWriteDescriptorSet> writes;
+        std::vector<VkDescriptorBufferInfo> buffers;
+        std::vector<VkDescriptorImageInfo> images;
+    } dispatch_scratch_;
     std::unordered_map<uint64_t, VkPipeline> compute_pipelines_;  // por la clave (como pipelines_)
     // Claim each key once between the warm-up coordinator and the serialized submitter.
     struct PipelineBuild {
@@ -4020,7 +4039,6 @@ void Executor::retire_texture(Texture& t) {
     astc_waiting_.erase(&t);  // (an encode still away for it is dropped when it's back)
     t.astc_pending.clear();
     std::erase(frame_targets_, &t);
-    std::erase(frame_uploads_, &t);
     std::erase(linear_written_, &t);
     std::erase_if(tex_dumps_, [&](const auto& item) { return item.first == &t; });
     std::erase_if(loading_matches_, [&](const auto& b) { return b.texture == &t; });
@@ -4114,15 +4132,8 @@ void Executor::reap_retired() {
     }
     if (dead.empty()) return;
     for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
-        const std::string& key = it->first;
-        bool uses = false;
-        for (size_t o = sizeof(VkRenderPass); !uses && o + sizeof(VkImageView) + 2 * sizeof(uint32_t) <= key.size();
-             o += sizeof(VkImageView)) {
-            VkImageView v;
-            memcpy(&v, key.data() + o, sizeof v);
-            uses = dead.count(v) != 0;
-        }
-        if (!uses) {
+        const auto& views = it->first.value.views;
+        if (std::none_of(std::begin(views), std::end(views), [&](VkImageView v) { return v && dead.count(v); })) {
             ++it;
             continue;
         }
@@ -5645,7 +5656,6 @@ void Executor::upload(Texture& t) {
     }
     ++texture_events_;
     LoadTimer timer(*this, kLdUpload, t.layout.total_size());
-    if (std::find(frame_uploads_.begin(), frame_uploads_.end(), &t) == frame_uploads_.end()) frame_uploads_.push_back(&t);
     if (!t.uploaded) prof_texture_bytes_ += t.layout.total_size();  // DEPURACIÓN: memoria de texturas subidas
     // Vigilancia (ver watch_candidate), antes de leer la memoria: lo que la CPU escriba desde aquí salta y lo ve la próxima
     // revisión. Empezar a vigilar da todas las páginas por escritas: se sube entera una vez.
@@ -6138,8 +6148,13 @@ VkSampler Executor::sampler(Sampler* s) {
 
 VkRenderPass Executor::render_pass(const VkFormat* colors, uint32_t count, VkFormat depth, VkSampleCountFlagBits samples,
                                    const PassOps& ops) {
-    std::string key = std::string(reinterpret_cast<const char*>(colors), count * sizeof(VkFormat)) + key_of(depth) +
-                      key_of(samples) + key_of(ops);
+    BytesKey<RenderPassKeyData> key;
+    if (count > std::size(key.value.colors)) return VK_NULL_HANDLE;
+    std::copy_n(colors, count, key.value.colors);
+    key.value.count = count;
+    key.value.depth = depth;
+    key.value.samples = samples;
+    key.value.ops = ops;
     std::lock_guard lock(objects_mutex_);  // el hilo del precalentado también los pide
     if (auto it = render_passes_.find(key); it != render_passes_.end()) return it->second;
     std::vector<VkAttachmentDescription> atts;
@@ -6416,7 +6431,8 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
     const bool merging = planned ? !same_targets(*planned, st_.rt) : merge_passes_ && run_lists_ && merge_targets(&merged);
     const cmd::SetRenderTargets& rt = planned ? *planned : merging ? merged : st_.rt;
     VkFormat formats[8] = {};
-    std::vector<VkImageView> views;
+    BytesKey<FramebufferKeyData> fb_key;
+    uint32_t n = 0;
     // Adjunto i (en el orden de views, que es el del render pass): textura, vista y render target (-1: profundidad).
     Texture* targets[9] = {};
     ImageViewSpec target_specs[9]{};
@@ -6434,12 +6450,12 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
         VkImageView iv = view(*t, v, ViewUse::Attachment, &spec);
         if (!iv) return VK_FORMAT_UNDEFINED;
         const auto count = static_cast<VkSampleCountFlagBits>(std::max(t->desc.samples, 1));
-        if (!views.empty() && samples != count) {
+        if (n && samples != count) {
             NVN_LOG("incompatible framebuffer sample counts: %u and %u\n", unsigned(samples), unsigned(count));
             return VK_FORMAT_UNDEFINED;
         }
-        targets[views.size()] = t, target_specs[views.size()] = spec, slots[views.size()] = slot;
-        views.push_back(iv);
+        targets[n] = t, target_specs[n] = spec, slots[n] = slot;
+        fb_key.value.views[n++] = iv;
         const auto extent = mip_extent(*t, spec.range.baseMipLevel);
         width = std::min(width, extent.width);
         height = std::min(height, extent.height);
@@ -6458,21 +6474,22 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
     if (rt.depth && depth == VK_FORMAT_UNDEFINED) return false;
     if (rt.depth && std::find(frame_targets_.begin(), frame_targets_.end(), rt.depth) == frame_targets_.end())
         frame_targets_.push_back(rt.depth);
-    if (views.empty()) return false;
+    if (!n) return false;
     // El de LOAD/STORE: con él se crean los framebuffers y los pipelines (las cargas y guardados no cuentan para la
     // compatibilidad, así que valen para el que se empiece de verdad).
     VkRenderPass rp = render_pass(formats, static_cast<uint32_t>(rt.count), depth, samples);
     if (!rp) return false;
-    std::string fb_key = key_of(rp) + std::string(reinterpret_cast<const char*>(views.data()), views.size() * sizeof(VkImageView)) +
-                         key_of(width) + key_of(height);
+    fb_key.value.pass = rp;
+    fb_key.value.width = width;
+    fb_key.value.height = height;
     VkFramebuffer fb;
     if (auto it = framebuffers_.find(fb_key); it != framebuffers_.end()) {
         fb = it->second;
     } else {
         VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         fi.renderPass = rp;
-        fi.attachmentCount = static_cast<uint32_t>(views.size());
-        fi.pAttachments = views.data();
+        fi.attachmentCount = n;
+        fi.pAttachments = fb_key.value.views;
         fi.width = width;
         fi.height = height;
         fi.layers = 1;
@@ -6487,7 +6504,6 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
         }
         framebuffers_[fb_key] = fb;
     }
-    const uint32_t n = static_cast<uint32_t>(views.size());
     // A framebuffer binding alone transfers no ownership. Color attachment LOAD and
     // partial clears must see guest memory even on the image's first use.
     for (uint32_t i = 0; i < n; ++i) {
@@ -9854,7 +9870,7 @@ void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
             VkDeviceSize off = 0;
             const VkDeviceSize ssbo_align_pre = std::max<VkDeviceSize>(context.props.limits.minStorageBufferOffsetAlignment, 16);
             if (range.size >= kMirrorMin && !find_overlay(range.address, std::min<uint64_t>(range.size, kStagingChunk), &off) &&
-                !(uma_ssbo_ && has_clean_uma(range.address, std::min<uint64_t>(range.size, context.props.limits.maxStorageBufferRange), ssbo_align_pre)))
+                !(uma_ssbo_ && clean_uma_pool(range.address, std::min<uint64_t>(range.size, context.props.limits.maxStorageBufferRange), ssbo_align_pre)))
                 mirror(range.address, range.size, &off);
         }
     }
@@ -9945,6 +9961,8 @@ void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
     // GPU-generated arguments can supply both the first vertex and the base instance.
     const bool known_vertices = !gpu_args && !gpu_index;
     bool uma_direct_vertices = false;
+    const PoolEntry* direct_pools[kMaxVertexBuffers]{};
+    const uint64_t pool_generation = pool_table_generation_;
     uint32_t first_vertex = 0;
     uint64_t vertex_count = uint32_t(d.count);
     int32_t vertex_offset = d.base_vertex;
@@ -9959,7 +9977,9 @@ void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
                 const BufferRange r = st_.vertex_buffers[a.stream];
                 if (!r.address || a.offset >= r.size) continue;
                 checked_streams |= (1u << a.stream);
-                if (overlay_maybe_in(r.address, r.size) || !has_clean_uma(r.address, r.size, 1)) {
+                if (!overlay_maybe_in(r.address, r.size))
+                    direct_pools[a.stream] = clean_uma_pool(r.address, r.size, 1);
+                if (!direct_pools[a.stream]) {
                     uma_direct_vertices = false;
                     break;
                 }
@@ -10033,7 +10053,14 @@ void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
                     range.size = last * stream.stride + tail;
             }
             bool from_gpu = false;
-            if (!read_vertex_stream(range, !known, source.buffer, source.offset, from_gpu, !writes_storage)) {
+            // All streams passed the full-range overlay and UMA checks above. Instanced
+            // streams can use a smaller range, so record the read only after clipping.
+            if (uma_direct_vertices && range.size && pool_table_generation_ == pool_generation &&
+                g_memory_pools.generation() == pool_generation && direct_pools[a.stream]) {
+                note_read(0, range.address, range.size);
+                bind_uma_range(*direct_pools[a.stream], range.address, range.size, source.buffer, source.offset);
+                ++uma_vb_hits_;
+            } else if (!read_vertex_stream(range, !known, source.buffer, source.offset, from_gpu, !writes_storage)) {
                 skip_draw(10);
                 return;
             }
@@ -11277,47 +11304,43 @@ bool Executor::pool_range(uint64_t address, uint64_t* start, uint64_t* size) {
     return found;
 }
 
-bool Executor::has_clean_uma(uint64_t address, uint64_t size, VkDeviceSize align) {
-    if (!address || !size || NVN_FLAG("no_uma")) return false;
+const Executor::PoolEntry* Executor::clean_uma_pool(uint64_t address, uint64_t size, VkDeviceSize align) {
+    if (!address || !size || NVN_FLAG("no_uma")) return nullptr;
     const PoolEntry* e = find_pool_entry(address);
-    if (!e || !e->uma_buffer || !e->uma_track) return false;
+    if (!e || !e->uma_buffer || !e->uma_track) return nullptr;
     const uint64_t offset = address - e->start;
-    if (size > e->size - offset || offset > UINT32_MAX || (align > 1 && (offset % align) != 0)) return false;
+    if (size > e->size - offset || offset > UINT32_MAX || (align > 1 && (offset % align) != 0)) return nullptr;
     const UmaPoolTrack& track = *e->uma_track;
-    if (!track.has_page_table) return true;
+    if (!track.has_page_table) return e;
     const size_t p0 = static_cast<size_t>(offset >> 12);
     const size_t p1 = std::min<size_t>((offset + size - 1) >> 12, track.pages.size() - 1);
     for (size_t p = p0; p <= p1; ++p) {
         if (track.pages[p].pending_submit == submit_index_ || track.pages[p].dynamic_until_frame >= frame_)
-            return false;
+            return nullptr;
     }
-    return true;
+    return e;
+}
+
+void Executor::bind_uma_range(const PoolEntry& pool, uint64_t address, uint64_t size,
+                              VkBuffer& buffer, VkDeviceSize& offset) {
+    buffer = pool.uma_buffer;
+    offset = address - pool.start;
+    UmaPoolTrack& track = *pool.uma_track;
+    const uint64_t gpu_submit = submitted_.load(std::memory_order_relaxed) + 1;
+    if (!track.has_page_table) {
+        track.pool_last_read_submit = gpu_submit;
+        return;
+    }
+    const size_t p0 = static_cast<size_t>(offset >> 12);
+    const size_t p1 = std::min<size_t>((offset + size - 1) >> 12, track.pages.size() - 1);
+    for (size_t p = p0; p <= p1; ++p) track.pages[p].last_read_submit = gpu_submit;
 }
 
 bool Executor::find_uma_buffer(uint64_t address, uint64_t size, VkDeviceSize align, VkBuffer* out_buffer,
                                VkDeviceSize* out_offset) {
-    if (!address || !size || NVN_FLAG("no_uma")) return false;
-    const PoolEntry* e = find_pool_entry(address);
-    if (!e || !e->uma_buffer || !e->uma_track) return false;
-    const uint64_t offset = address - e->start;
-    if (size > e->size - offset || offset > UINT32_MAX || (align > 1 && (offset % align) != 0)) return false;
-    UmaPoolTrack& track = *e->uma_track;
-    const uint64_t gpu_submit = submitted_.load(std::memory_order_relaxed) + 1;
-    if (!track.has_page_table) {
-        track.pool_last_read_submit = gpu_submit;
-        *out_buffer = e->uma_buffer;
-        *out_offset = offset;
-        return true;
-    }
-    const size_t p0 = static_cast<size_t>(offset >> 12);
-    const size_t p1 = std::min<size_t>((offset + size - 1) >> 12, track.pages.size() - 1);
-    for (size_t p = p0; p <= p1; ++p) {
-        if (track.pages[p].pending_submit == submit_index_ || track.pages[p].dynamic_until_frame >= frame_)
-            return false;
-    }
-    for (size_t p = p0; p <= p1; ++p) track.pages[p].last_read_submit = gpu_submit;
-    *out_buffer = e->uma_buffer;
-    *out_offset = offset;
+    const PoolEntry* pool = clean_uma_pool(address, size, align);
+    if (!pool) return false;
+    bind_uma_range(*pool, address, size, *out_buffer, *out_offset);
     return true;
 }
 
@@ -12891,7 +12914,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         }
     }
 
-    std::vector<BoundImage> textures;
+    auto& [textures, writebacks, writes, buffers, images] = dispatch_scratch_;
+    textures.clear();
     AccessScope dispatch_access{VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0};
     for (const Resource& r : cs->shader.resources) {
         dispatch_access.access |= r.kind == Resource::UniformBuffer ? VK_ACCESS_UNIFORM_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
@@ -12938,17 +12962,14 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         memcpy(driver + kComputeStorageBase + 16 * k + 8, &size, 4);
     }
 
-    struct Writeback {
-        uint8_t* staging;
-        uint64_t address;
-        size_t size;
-    };
-    std::vector<Writeback> writebacks;
     VkDescriptorSet set = descriptor_set(l.set);
     if (!set) return skipped("sin descriptor set");
-    std::vector<VkWriteDescriptorSet> writes;
-    std::vector<VkDescriptorBufferInfo> buffers;
-    std::vector<VkDescriptorImageInfo> images;
+    writebacks.clear();
+    writes.clear();
+    buffers.clear();
+    images.clear();
+    // Keep the buffer/image pointers stored in writes valid through vkUpdateDescriptorSets.
+    writes.reserve(cs->shader.resources.size());
     buffers.reserve(cs->shader.resources.size());
     images.reserve(cs->shader.resources.size());
     const VkPhysicalDeviceLimits& limits = vk()->props.limits;
@@ -14604,7 +14625,6 @@ void Executor::dump_frame(Texture* presented) {
     if (frame_ == trace_frame_ + 2) fflush(stdout);
     if (log_state_ && frame_ % 30 == 0 && !small_state_.empty()) log_small_state("cada 30 frames");
     frame_targets_.clear();
-    frame_uploads_.clear();
     if (frame_ % 300 == 0)  // los args de frames viejos ya no sirven
         for (auto it = culled_draws_.begin(); it != culled_draws_.end();)
             it = frame_ - it->second.frame > 2 ? culled_draws_.erase(it) : std::next(it);
@@ -15305,9 +15325,8 @@ public:
                 while (host_sync_tickets_.size() > 256) host_sync_tickets_.erase(host_sync_tickets_.begin());
             }
         }
-        for (const CommandList* list : lists)  // los NVNsync de dentro de las listas: este envío
-            for (const Command& c : list->commands)
-                if (const auto* f = std::get_if<cmd::FenceSync>(&c)) sync_signal_at(f->sync, ticket);
+        for (const CommandList* list : lists)
+            for (void* sync : list->fence_syncs) sync_signal_at(sync, ticket);
         if (!async()) {
             drain_locked(lock);
             lock.unlock();
@@ -15511,8 +15530,7 @@ private:
         if (!ok) {
             if (host_sync) sync_fail_at(host_sync, ticket);
             for (const auto* list : lists)
-                for (const auto& c : list->commands)
-                    if (const auto* f = std::get_if<cmd::FenceSync>(&c)) sync_fail_at(f->sync, ticket);
+                for (void* sync : list->fence_syncs) sync_fail_at(sync, ticket);
         }
         const uint64_t gpu = g_executor.last_submit();
         std::lock_guard lock(m_);

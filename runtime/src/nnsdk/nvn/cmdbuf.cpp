@@ -137,6 +137,7 @@ CommandList* new_list(size_t hint) {
         list->commands.clear();
         list->first_binds.clear();
         list->buffer_writes.clear();
+        list->fence_syncs.clear();
         list->spilled.clear();
         list->reset_inline();
         return list;
@@ -173,13 +174,13 @@ void add(CommandList& list, T&& c) {
         if (c.address) list.buffer_writes.push_back({c.address, 4});
     } else if constexpr (std::is_same_v<CmdT, cmd::ReportCounter>) {
         if (c.address) list.buffer_writes.push_back({c.address, 16});
+    } else if constexpr (std::is_same_v<CmdT, cmd::FenceSync>) {
+        list.fence_syncs.push_back(c.sync);
     }
     if (list.commands.size() == list.commands.capacity()) [[unlikely]]
         grow(list);
     if constexpr (cmd::kIsIndirectCommand<CmdT>) {
-        auto* slot = static_cast<CmdT*>(list.inline_data(sizeof(CmdT)));
-        std::memcpy(slot, &c, sizeof(CmdT));
-        list.commands.emplace_back(std::in_place_type<cmd::Indirect<CmdT>>, cmd::Indirect<CmdT>{slot});
+        list.commands.emplace_back(list.store_indirect(c));
     } else {
         list.commands.emplace_back(std::in_place_type<CmdT>, std::forward<T>(c));
     }

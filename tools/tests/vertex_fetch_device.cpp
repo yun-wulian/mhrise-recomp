@@ -118,7 +118,7 @@ bool pan() {
             VertexStreamState stream{4, 0};
             BufferRange vb{uintptr_t(data), sizeof data};
             CommandList list;
-            list.commands = {z,
+            list.commands = {list.store_indirect(z),
                              cmd::Viewport{0, 0, 0, 16, 16},
                              cmd::Scissor{0, 0, 0, 16, 16},
                              cmd::DepthRange{0, 1},
@@ -134,12 +134,12 @@ bool pan() {
                              cmd::BindVertexStreams{{&stream, 1, no_spill}},
                              cmd::BindVertexBuffers{0, {&vb, 1, no_spill}},
                              tri,
-                             rt,
+                             list.store_indirect(rt),
                              cmd::ClearColor{0, {0, 0, 1, 1}, 15},
                              equal,
                              cmd::BindProgram{&paint, 3},
                              tri,
-                             cmd::SetRenderTargets{}};
+                             list.store_indirect(cmd::SetRenderTargets{})};
             execute({&list});
             wait_idle();
             std::array<Pixel, 256> pixels{};
@@ -203,7 +203,7 @@ bool indirect_indices(Program& paint, const cmd::SetRenderTargets& target, void*
     // after that GPU write, including the test whose index data starts past 24 MiB.
     list.commands.emplace_back(cmd::ClearBuffer{uintptr_t(gpu_args + 2), sizeof(uint32_t), prefix + first});
     write(args + 1, &gpu_count, 1);
-    list.commands.emplace_back(target);
+    list.commands.emplace_back(list.store_indirect(target));
     list.commands.emplace_back(cmd::Viewport{0, 0, 0, 16, 8});
     list.commands.emplace_back(cmd::Scissor{0, 0, 0, 16, 8});
     list.commands.emplace_back(cmd::ClearColor{0, {}, 15});
@@ -245,7 +245,7 @@ bool indirect_indices(Program& paint, const cmd::SetRenderTargets& target, void*
             draw_column(9);
         }
     }
-    list.commands.emplace_back(cmd::SetRenderTargets{});
+    list.commands.emplace_back(list.store_indirect(cmd::SetRenderTargets{}));
     execute({&list});
     wait_idle();
     const CopyRegion all{0, 0, 0, 16, 8, 1};
@@ -343,7 +343,7 @@ bool uniform_snapshots(const cmd::SetRenderTargets& target, void* texture, bool 
     const BufferRange uniform{uintptr_t(&guest), sizeof(guest)};
     CommandList list;
     auto& commands = list.commands;
-    commands = {target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::ClearColor{0, {}, 15},
+    commands = {list.store_indirect(target), cmd::Viewport{0, 0, 0, 16, 8}, cmd::ClearColor{0, {}, 15},
                 PolygonState{0, 1, 2, 0}, ColorState{0, 0, 8, 0}, ChannelMaskState{15},
                 cmd::BindUniformBuffers{1, 0, {&uniform, 1, [&](size_t n) { return list.spill(n); }}},
                 cmd::ClearBuffer{uintptr_t(&constants), sizeof(constants), c1},
@@ -389,7 +389,7 @@ bool uniform_snapshots(const cmd::SetRenderTargets& target, void* texture, bool 
         for (int row = y; row < y + 4; ++row)
             for (int k = 0; k < 4; ++k) expected[row * 16 + x + k] = {storage_size, c1, handles[k], c3};
     }
-    commands.emplace_back(cmd::SetRenderTargets{});
+    commands.emplace_back(list.store_indirect(cmd::SetRenderTargets{}));
     execute({&list});
     wait_idle();
     std::array<Words, 128> pixels{};
@@ -440,22 +440,22 @@ bool particle_storage_windows(Program& writer, const cmd::SetRenderTargets& targ
         list.commands.emplace_back(cmd::Draw{4, -1, 3, 0, 0, 0, record, 1});
     };
     CommandList before;
-    before.commands = {target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::ClearColor{0, {}, 15},
+    before.commands = {before.store_indirect(target), cmd::Viewport{0, 0, 0, 16, 8}, cmd::ClearColor{0, {}, 15},
                        PolygonState{0, 1, 2, 0}, ColorState{0, 0, 8, 0}, ChannelMaskState{15},
                        cmd::BindProgram{&paint, 3}};
     draw(before, {base, 5120}, slice / sizeof(Words), 0);
-    before.commands.emplace_back(cmd::SetRenderTargets{});
+    before.commands.emplace_back(before.store_indirect(cmd::SetRenderTargets{}));
     execute({&init, &before});
     wait_idle();
 
     ring[update / sizeof(Words)].fill(upload);
     CommandList after;
-    after.commands = {cmd::ClearBuffer{base + update + sizeof(Words), 896 - sizeof(Words), 0}, target};
+    after.commands = {cmd::ClearBuffer{base + update + sizeof(Words), 896 - sizeof(Words), 0}, after.store_indirect(target)};
     draw(after, {base + slice, 1120}, 0, 4);
     draw(after, {base, 5120}, update / sizeof(Words), 8);
     after.commands.emplace_back(cmd::ClearBuffer{base + update + sizeof(Words), sizeof(Words), command});
     draw(after, {base, 5120}, update / sizeof(Words) + 1, 12);
-    after.commands.emplace_back(cmd::SetRenderTargets{});
+    after.commands.emplace_back(after.store_indirect(cmd::SetRenderTargets{}));
     execute({&after});
     wait_idle();
     std::array<Words, 128> pixels{};
@@ -471,12 +471,12 @@ bool particle_storage_windows(Program& writer, const cmd::SetRenderTargets& targ
            bad[0], bad[1], bad[2], bad[3]);
     // Reusing a mixed read across draws is safe only while the GPU slice is also unchanged.
     CommandList refresh;
-    refresh.commands = {target};
+    refresh.commands = {refresh.store_indirect(target)};
     draw(refresh, {base, 5120}, slice / sizeof(Words), 0);
     refresh.commands.insert(refresh.commands.end(), init.commands.begin(), init.commands.end());
     refresh.commands.emplace_back(cmd::BindProgram{&paint, 3});
     draw(refresh, {base, 5120}, slice / sizeof(Words), 4);
-    refresh.commands.emplace_back(cmd::SetRenderTargets{});
+    refresh.commands.emplace_back(refresh.store_indirect(cmd::SetRenderTargets{}));
     execute({&refresh});
     wait_idle();
     nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
@@ -488,9 +488,9 @@ bool particle_storage_windows(Program& writer, const cmd::SetRenderTargets& targ
     printf("particle SSBO before/after GPU rewrite: %u/64 pixels incorrect\n", refresh_bad);
 
     CommandList shared;
-    shared.commands = {target, cmd::BindProgram{&alias, 3}, cmd::BindStorageBuffer{0, 1, {base + slice, 1120}}};
+    shared.commands = {shared.store_indirect(target), cmd::BindProgram{&alias, 3}, cmd::BindStorageBuffer{0, 1, {base + slice, 1120}}};
     draw(shared, {base, 5120}, slice / sizeof(Words), 0);
-    shared.commands.emplace_back(cmd::SetRenderTargets{});
+    shared.commands.emplace_back(shared.store_indirect(cmd::SetRenderTargets{}));
     execute({&init, &shared});
     wait_idle();
     nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
@@ -525,7 +525,7 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
     VertexAttribState attrs[5]{};
     attrs[4].format = 0x2f;
     CommandList list;
-    list.commands = {target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
+    list.commands = {list.store_indirect(target), cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
                      cmd::ClearColor{0, {}, 15}, PolygonState{0, 1, 2, 0}, ColorState{0, 0, 8, 0},
                      ChannelMaskState{15}, cmd::BindVertexAttribs{{attrs, 5, no_spill}}};
     std::vector<Words> expected;
@@ -558,7 +558,7 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
         draw(8, i, false, false, i != 1);
         draw(8, i, false, true, i != 1);
     }
-    list.commands.emplace_back(cmd::SetRenderTargets{});
+    list.commands.emplace_back(list.store_indirect(cmd::SetRenderTargets{}));
     execute({&list});
     wait_idle();
     const CopyRegion all{0, 0, 0, 16, 8, 1};
@@ -585,11 +585,11 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
     const VertexStreamState stream{sizeof(Words), 0};
     CommandList sample;
     sample.commands = {cmd::BindProgram{&writer, 32}, part, cmd::Dispatch{1, 1, 1}, cmd::Barrier{~0},
-                       target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
+                       sample.store_indirect(target), cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
                        cmd::BindProgram{&paint, 3}, cmd::BindVertexAttribs{{attrs, 5, no_spill}},
                        cmd::BindVertexStreams{{&stream, 1, no_spill}},
                        cmd::BindVertexBuffers{0, {&vertices, 1, no_spill}},
-                       cmd::Draw{4, -1, 3, 0, 0, 0, 0, 1}, cmd::SetRenderTargets{}};
+                       cmd::Draw{4, -1, 3, 0, 0, 0, 0, 1}, sample.store_indirect(cmd::SetRenderTargets{})};
     execute({&sample});
     wait_idle();
     nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
@@ -609,7 +609,7 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
     CommandList produce, transfer;
     produce.commands = {cmd::BindProgram{&writer, 32}, cmd::BindStorageBuffer{5, 0, {upload_addr, 512}},
                         cmd::Dispatch{128, 1, 1}, cmd::Barrier{~0}};
-    transfer.commands = {cmd::CopyBuffer{upload_addr + 256, remap_addr, sizeof(remap)}, target,
+    transfer.commands = {cmd::CopyBuffer{upload_addr + 256, remap_addr, sizeof(remap)}, transfer.store_indirect(target),
                          cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 8, 8},
                          cmd::BindProgram{&paint, 3}, cmd::BindVertexAttribs{{attrs, 5, no_spill}},
                          cmd::BindVertexStreams{{&stream, 1, no_spill}}};
@@ -619,7 +619,7 @@ bool overlay_windows(Program& paint, const cmd::SetRenderTargets& target, void* 
         transfer.commands.emplace_back(cmd::BindVertexBuffers{0, {&chunk, 1, no_spill}});
         transfer.commands.emplace_back(cmd::Draw{4, -1, 3, 0, 0, 0, 0, 1});
     }
-    transfer.commands.emplace_back(cmd::SetRenderTargets{});
+    transfer.commands.emplace_back(transfer.store_indirect(cmd::SetRenderTargets{}));
     execute({&produce, &transfer});
     wait_idle();
     nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
@@ -715,7 +715,7 @@ bool vertex_state(Program& p, const cmd::SetRenderTargets& target, void* texture
     VertexStreamState streams[] = {{16, 1}, {0, 0}};
     const BufferRange first[] = {{uintptr_t(a.data()), sizeof(a)}, {uintptr_t(a.data()), sizeof(a)}};
     CommandList list;
-    list.commands = {target, cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
+    list.commands = {list.store_indirect(target), cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
                      cmd::ClearColor{0, {}, 15}, cmd::BindProgram{&p, 3},
                      cmd::BindVertexAttribs{{attrs, 5, no_spill}}, cmd::BindVertexStreams{{streams, 2, no_spill}},
                      cmd::BindVertexBuffers{0, {first, 2, no_spill}}};
@@ -750,12 +750,12 @@ bool vertex_state(Program& p, const cmd::SetRenderTargets& target, void* texture
     attrs[4].stream = 1;
     list.commands.emplace_back(cmd::BindVertexAttribs{{attrs, 5, no_spill}});
     stripe(list, 2, true);
-    list.commands.emplace_back(cmd::SetRenderTargets{});
+    list.commands.emplace_back(list.store_indirect(cmd::SetRenderTargets{}));
     execute({&list});
     CommandList resume;
-    resume.commands.emplace_back(target);
+    resume.commands.emplace_back(resume.store_indirect(target));
     stripe(resume, 2, true);  // same NVN bindings on a fresh Vulkan command buffer
-    resume.commands.emplace_back(cmd::SetRenderTargets{});
+    resume.commands.emplace_back(resume.store_indirect(cmd::SetRenderTargets{}));
     execute({&resume});
     wait_idle();
     const CopyRegion all{0, 0, 0, 16, 8, 1};
@@ -827,7 +827,7 @@ extern "C" int bench() {
         VertexStreamState stream{sizeof(Words), 0};
         BufferRange vb{uintptr_t(vertices.data()), sizeof(vertices)};
         CommandList list;
-        list.commands = {target,
+        list.commands = {list.store_indirect(target),
                          cmd::Viewport{0, 0, 0, 16, 8},
                          cmd::Scissor{0, 0, 0, 16, 8},
                          cmd::ClearColor{0, {}, 15},
@@ -839,7 +839,7 @@ extern "C" int bench() {
                          cmd::BindVertexStreams{{&stream, 1, no_spill}},
                          cmd::BindVertexBuffers{0, {&vb, 1, no_spill}},
                          cmd::Draw{4, -1, 3, 0, 0, 0, 0, 1},
-                         cmd::SetRenderTargets{}};
+                         list.store_indirect(cmd::SetRenderTargets{})};
         execute({&list});
         wait_idle();
         CopyRegion all{0, 0, 0, 16, 8, 1};
@@ -889,11 +889,11 @@ extern "C" int bench() {
         streams[layout.stream] = {layout.stride, layout.divisor};
         BufferRange vb{uintptr_t(records[i].data()), records[i].size()};
         CommandList list;
-        list.commands = {target, cmd::ClearColor{0, {}, 15}, cmd::BindProgram{&p, 3},
+        list.commands = {list.store_indirect(target), cmd::ClearColor{0, {}, 15}, cmd::BindProgram{&p, 3},
                          cmd::BindVertexAttribs{{attrs, 5, no_spill}},
                          cmd::BindVertexStreams{{streams, layout.stream + 1u, no_spill}},
                          cmd::BindVertexBuffers{layout.stream, {&vb, 1, no_spill}},
-                         cmd::Draw{4, -1, 3, 0, 0, 0, 1, 1}, cmd::SetRenderTargets{}};
+                         cmd::Draw{4, -1, 3, 0, 0, 0, 1, 1}, list.store_indirect(cmd::SetRenderTargets{})};
         execute({&list});
         wait_idle();
         CopyRegion all{0, 0, 0, 16, 8, 1};
