@@ -6,6 +6,7 @@
 #include "loader/lua_values.h"
 #include <algorithm>
 #include <android/log.h>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <lua.hpp>
@@ -166,36 +167,124 @@ Layout describe(uint32_t method) {
   out.stack_bytes = (stack + 15) & ~size_t(15);
   return out;
 }
+template <class T, size_t N> struct SmallArray {
+  std::array<T, N> head{};
+  size_t count = 0;
+  std::vector<T> tail;
+  bool empty() const noexcept { return count == 0; }
+  size_t size() const noexcept { return count; }
+  T &front() { return head[0]; }
+  const T &front() const { return head[0]; }
+  T &operator[](size_t i) { return i < N ? head[i] : tail[i - N]; }
+  const T &operator[](size_t i) const { return i < N ? head[i] : tail[i - N]; }
+  void push_back(const T &v) {
+    if (count < N)
+      head[count] = v;
+    else
+      tail.push_back(v);
+    ++count;
+  }
+  void push_back(T &&v) {
+    if (count < N)
+      head[count] = std::move(v);
+    else
+      tail.push_back(std::move(v));
+    ++count;
+  }
+  template <class... Args> void emplace_back(Args &&...args) {
+    if (count < N)
+      head[count] = T(std::forward<Args>(args)...);
+    else
+      tail.emplace_back(std::forward<Args>(args)...);
+    ++count;
+  }
+  void resize(size_t n, const T &value = T{}) {
+    while (count < n)
+      push_back(value);
+    if (n < count) {
+      if (n <= N) {
+        tail.clear();
+        for (size_t i = n; i < std::min(count, N); ++i)
+          head[i] = T{};
+      } else {
+        tail.resize(n - N);
+      }
+      count = n;
+    }
+  }
+  void clear() {
+    for (size_t i = 0; i < std::min(count, N); ++i)
+      head[i] = T{};
+    tail.clear();
+    count = 0;
+  }
+};
 struct Invocation {
   const Layout &layout() const { return callbacks.front()->layout; }
   uint64_t generation{};
-  std::vector<std::shared_ptr<Subscriber>> callbacks;
-  std::vector<int> storage;
-  std::vector<int> held_objects;
-  std::vector<uint8_t> stack;
-  std::vector<std::pair<uintptr_t, Type>> buffers;
-  std::unordered_map<uintptr_t, uint32_t> objects;
-  int args = LUA_NOREF;
+  SmallArray<std::shared_ptr<Subscriber>, 4> callbacks;
+  SmallArray<int, 4> storage;
+  SmallArray<int, 4> held_objects;
+  alignas(16) uint8_t inline_stack[64]{};
+  std::vector<uint8_t> heap_stack;
+  SmallArray<std::pair<uintptr_t, Type>, 4> buffers;
+  SmallArray<uintptr_t, 8> objects;
   Invocation *parent{};
   int top{};
   ~Invocation();
+  uint8_t *prepare_stack(size_t bytes) {
+    if (bytes <= sizeof(inline_stack))
+      return inline_stack;
+    heap_stack.resize(bytes);
+    return heap_stack.data();
+  }
   bool has_buffer(uintptr_t p, const Type &t) const {
-    for (const auto &[address, known] : buffers)
+    for (size_t i = 0; i < buffers.size(); ++i) {
+      const auto &[address, known] = buffers[i];
       if (p == address && t.id == known.id && t.kind == known.kind)
         return true;
+    }
     return false;
+  }
+  bool has_object(uintptr_t p) const {
+    for (size_t i = 0; i < objects.size(); ++i)
+      if (objects[i] == p)
+        return true;
+    return false;
+  }
+  void record_object(uintptr_t p) {
+    if (p && !has_object(p))
+      objects.push_back(p);
+  }
+  bool has_lua_refs() const {
+    for (size_t i = 0; i < storage.size(); ++i)
+      if (storage[i] != LUA_NOREF)
+        return true;
+    return !held_objects.empty();
+  }
+  void release_refs_locked() {
+    if (generation == epoch) {
+      for (size_t i = 0; i < storage.size(); ++i) {
+        if (storage[i] != LUA_NOREF) {
+          luaL_unref(vm, LUA_REGISTRYINDEX, storage[i]);
+          storage[i] = LUA_NOREF;
+        }
+      }
+      for (size_t i = 0; i < held_objects.size(); ++i)
+        luaL_unref(vm, LUA_REGISTRYINDEX, held_objects[i]);
+    } else {
+      for (size_t i = 0; i < storage.size(); ++i)
+        storage[i] = LUA_NOREF;
+    }
+    held_objects.clear();
   }
 };
 thread_local Invocation *current = nullptr;
 Invocation::~Invocation() {
-  std::lock_guard lock(lua_mutex());
-  if (generation != epoch)
+  if (!has_lua_refs())
     return;
-  for (int ref : storage)
-    luaL_unref(vm, LUA_REGISTRYINDEX, ref);
-  for (int ref : held_objects)
-    luaL_unref(vm, LUA_REGISTRYINDEX, ref);
-  luaL_unref(vm, LUA_REGISTRYINDEX, args);
+  std::lock_guard lock(lua_mutex());
+  release_refs_locked();
 }
 uint64_t raw_at(const Argument &arg, const NativeFrame &f) {
   uint64_t value{};
@@ -258,33 +347,43 @@ void execute(Invocation &inv, size_t n, int ref, int argument) {
                                  ? lua_tostring(vm, -1)
                                  : "Non-string Lua hook error");
 }
-void build_arguments(Invocation &inv, NativeFrame &frame) {
-  const auto &result = inv.layout().result;
+int build_arguments(Invocation &inv, NativeFrame &frame, bool push_table) {
+  const auto &layout = inv.layout();
+  const auto &result = layout.result;
   // Win64 exposes the caller's aggregate result buffer before the context.
   // AArch64 keeps it separately in x8.
   bool hidden = result.kind == Kind::Value && result.size != 1 &&
                 result.size != 2 && result.size != 4 && result.size != 8;
   if (result.kind == Kind::Value && frame.x[8])
     inv.buffers.emplace_back(frame.x[8], result);
-  lua_createtable(vm, inv.layout().args.size() + hidden, 0);
-  if (hidden) {
-    push_bits(vm, frame.x[8]);
-    lua_rawseti(vm, -2, 1);
+  int table = 0;
+  if (push_table) {
+    lua_createtable(vm, layout.args.size() + hidden, 0);
+    table = lua_gettop(vm);
+    if (hidden) {
+      push_bits(vm, frame.x[8]);
+      lua_rawseti(vm, table, 1);
+    }
   }
-  for (size_t i = 0; i < inv.layout().args.size(); ++i) {
-    const auto &a = inv.layout().args[i];
+  for (size_t i = 0; i < layout.args.size(); ++i) {
+    const auto &a = layout.args[i];
     auto value = raw_at(a, frame);
     if (a.type.kind == Kind::Reference && value)
-      inv.objects.emplace(value, a.type.id);
+      inv.record_object(value);
     if ((a.type.kind == Kind::Value || a.type.kind == Kind::ByRef) && value)
       inv.buffers.emplace_back(value, a.type);
-    push_bits(vm, value);
-    lua_rawseti(vm, -2, i + 1 + hidden);
+    if (push_table) {
+      push_bits(vm, value);
+      lua_rawseti(vm, table, i + 1 + hidden);
+    }
   }
-  inv.args = luaL_ref(vm, LUA_REGISTRYINDEX);
+  return table;
 }
 uint64_t changed_argument(Invocation &inv, const Argument &a, int value,
                           uint64_t original) {
+  if (lua_islightuserdata(vm, value) &&
+      reinterpret_cast<uintptr_t>(lua_touserdata(vm, value)) == original)
+    return original;
   uint64_t v;
   if ((a.type.kind == Kind::Float || a.type.kind == Kind::Double) &&
       lua_type(vm, value) == LUA_TNUMBER) {
@@ -310,12 +409,11 @@ uint64_t changed_argument(Invocation &inv, const Argument &a, int value,
   if (a.type.kind == Kind::Reference && v) {
     if (is_live_object(vm, value)) {
       live_object_address(vm, value, a.type.id);
-      inv.objects.emplace(v, a.type.id);
+      inv.record_object(v);
       lua_pushvalue(vm, value);
       inv.held_objects.push_back(luaL_ref(vm, LUA_REGISTRYINDEX));
     } else {
-      auto it = inv.objects.find(v);
-      if (it == inv.objects.end()) {
+      if (!inv.has_object(v)) {
         if (!push_cached_live_object(vm, v, a.type.id))
           throw std::runtime_error(
               "Unknown managed object in replacement argument");
@@ -326,25 +424,33 @@ uint64_t changed_argument(Invocation &inv, const Argument &a, int value,
   }
   return v;
 }
-bool before(Invocation &inv, NativeFrame &frame) {
+bool before(Invocation &inv, NativeFrame &frame, int original, size_t pre_count) {
   bool skip = false;
-  auto count = inv.layout().args.size();
-  std::vector<uint64_t> pending(count);
+  const auto &args_layout = inv.layout().args;
+  const size_t count = args_layout.size();
+  const size_t slots = lua_rawlen(vm, original);
+  const size_t hidden = slots - count;
+  uint64_t inline_pending[16];
+  std::vector<uint64_t> heap_pending;
+  uint64_t *pending = inline_pending;
+  if (count > 16) {
+    heap_pending.resize(count);
+    pending = heap_pending.data();
+  }
   for (size_t n = 0; n < inv.callbacks.size(); ++n) {
     auto &s = *inv.callbacks[n];
     if (!s.enabled || s.pre == LUA_NOREF)
       continue;
     int top = lua_gettop(vm);
     try {
-      lua_rawgeti(vm, LUA_REGISTRYINDEX, inv.args);
-      int original = lua_gettop(vm);
-      size_t slots = lua_rawlen(vm, original);
-      size_t hidden = slots - count;
-      lua_createtable(vm, slots, 0);
-      int draft = lua_gettop(vm);
-      for (size_t i = 1; i <= slots; ++i) {
-        lua_rawgeti(vm, original, i);
-        lua_rawseti(vm, draft, i);
+      int draft = original;
+      if (pre_count > 1) {
+        lua_createtable(vm, slots, 0);
+        draft = lua_gettop(vm);
+        for (size_t i = 1; i <= slots; ++i) {
+          lua_rawgeti(vm, original, i);
+          lua_rawseti(vm, draft, i);
+        }
       }
       execute(inv, n, s.pre, draft);
       auto action = pre_action(vm);
@@ -354,17 +460,24 @@ bool before(Invocation &inv, NativeFrame &frame) {
           throw std::runtime_error("Cannot redirect caller-owned return storage");
         lua_pop(vm, 1);
       }
+      bool any_changed = false;
       for (size_t i = 0; i < count; ++i) {
+        uint64_t orig = raw_at(args_layout[i], frame);
         lua_rawgeti(vm, draft, i + 1 + hidden);
-        pending[i] =
-            changed_argument(inv, inv.layout().args[i], lua_gettop(vm),
-                             raw_at(inv.layout().args[i], frame));
+        uint64_t next =
+            changed_argument(inv, args_layout[i], lua_gettop(vm), orig);
         lua_pop(vm, 1);
+        pending[i] = next;
+        any_changed |= (next != orig);
       }
-      for (size_t i = 0; i < count; ++i) {
-        put_at(inv.layout().args[i], frame, pending[i]);
-        push_bits(vm, pending[i]);
-        lua_rawseti(vm, original, i + 1 + hidden);
+      if (any_changed) {
+        for (size_t i = 0; i < count; ++i) {
+          put_at(args_layout[i], frame, pending[i]);
+          if (pre_count > 1) {
+            push_bits(vm, pending[i]);
+            lua_rawseti(vm, original, i + 1 + hidden);
+          }
+        }
       }
       skip |= action == PreHookResult::SkipOriginal;
     } catch (const std::exception &e) {
@@ -394,7 +507,7 @@ void after(Invocation &inv, NativeFrame &frame) {
   const auto &t = inv.layout().result;
   uint64_t result = result_bits(inv.layout(), frame);
   if (t.kind == Kind::Reference && result)
-    inv.objects.emplace(result, t.id);
+    inv.record_object(result);
   for (size_t n = inv.callbacks.size(); n > 0; --n) {
     auto &s = *inv.callbacks[n - 1];
     if (!s.enabled || s.post == LUA_NOREF)
@@ -704,33 +817,50 @@ void dispatch_native(NativeFrame &frame) {
   Invocation invocation;
   frame.original = site.patch.original;
   frame.stack_size = site.stack_bytes;
-  invocation.stack.resize(frame.stack_size);
-  if (frame.stack_size)
-    memcpy(invocation.stack.data(),
-           reinterpret_cast<const void *>(frame.caller_sp), frame.stack_size);
-  frame.stack_copy = invocation.stack.data();
+  if (frame.stack_size) {
+    uint8_t *dst = invocation.prepare_stack(frame.stack_size);
+    memcpy(dst, reinterpret_cast<const void *>(frame.caller_sp),
+           frame.stack_size);
+    frame.stack_copy = dst;
+  } else {
+    frame.stack_copy = nullptr;
+  }
   bool skip = false;
+  bool has_post = false;
+  bool need_post_lock = false;
   {
     std::lock_guard lock(lua_mutex());
     invocation.generation = epoch;
     uint32_t owner = site.owners.empty() ? 0 :
         receiver_owner(site, class_row(class_link(class_link(frame.x[1]))));
-    for (auto &s : site.subscribers)
-      if (s->enabled && s->epoch == epoch && (site.owners.empty() || owner == s->owner))
+    size_t pre_count = 0;
+    for (auto &s : site.subscribers) {
+      if (s->enabled && s->epoch == epoch &&
+          (site.owners.empty() || owner == s->owner)) {
         invocation.callbacks.push_back(s);
-    invocation.storage.resize(invocation.callbacks.size(), LUA_NOREF);
+        if (s->pre != LUA_NOREF)
+          ++pre_count;
+        if (s->post != LUA_NOREF)
+          has_post = true;
+      }
+    }
     if (!invocation.callbacks.empty()) {
+      invocation.storage.resize(invocation.callbacks.size(), LUA_NOREF);
       ++native_depth;
       ActiveCall active(invocation);
       invocation.top = lua_gettop(vm);
       try {
-        build_arguments(invocation, frame);
-        skip = before(invocation, frame);
+        int args_table = build_arguments(invocation, frame, pre_count > 0);
+        if (pre_count > 0)
+          skip = before(invocation, frame, args_table, pre_count);
       } catch (const std::exception &e) {
         log_message(ANDROID_LOG_ERROR, e.what());
       }
       lua_settop(vm, invocation.top);
       --native_depth;
+      need_post_lock = has_post || !invocation.held_objects.empty();
+      if (!need_post_lock)
+        invocation.release_refs_locked();
     }
   }
   if (!skip)
@@ -741,9 +871,10 @@ void dispatch_native(NativeFrame &frame) {
     if (invocation.layout().result.kind == Kind::Value && frame.x[8])
       memset(reinterpret_cast<void *>(frame.x[8]), 0, invocation.layout().result.size);
   }
-  {
+  if (need_post_lock) {
     std::lock_guard lock(lua_mutex());
-    if (invocation.generation == epoch && !invocation.callbacks.empty()) {
+    if (has_post && invocation.generation == epoch &&
+        !invocation.callbacks.empty()) {
       ++native_depth;
       ActiveCall active(invocation);
       int top = lua_gettop(vm);
@@ -751,6 +882,7 @@ void dispatch_native(NativeFrame &frame) {
       lua_settop(vm, top);
       --native_depth;
     }
+    invocation.release_refs_locked();
   }
 }
 int hook_native_field(lua_State *L) {
@@ -760,7 +892,8 @@ int hook_native_field(lua_State *L) {
   try {
     auto p = bits(L, 1);
     for (auto inv = current; inv; inv = inv->parent) {
-      for (const auto &[address, t] : inv->buffers) {
+      for (size_t i = 0; i < inv->buffers.size(); ++i) {
+        const auto &[address, t] = inv->buffers[i];
         if (address != p)
           continue;
         push_type_definition(L, *db, t.id);
@@ -820,7 +953,7 @@ int hook_to_managed(lua_State *L) {
       return 1;
     auto *invocation = current;
     while (invocation) {
-      if (invocation->objects.contains(address)) {
+      if (invocation->has_object(address)) {
         // Clang/LTO dead-argument elimination can omit loading an unused `this`
         // or reference parameter at direct call sites, leaving stale non-object
         // register values (such as TDB pointers) in the slot.
@@ -840,7 +973,7 @@ int hook_to_ptr(lua_State *L) {
   try {
     auto value = bits(L, 1);
     if (current && is_live_object(L, 1)) {
-      current->objects.emplace(value, 0);
+      current->record_object(value);
       lua_pushvalue(L, 1);
       current->held_objects.push_back(luaL_ref(L, LUA_REGISTRYINDEX));
     }

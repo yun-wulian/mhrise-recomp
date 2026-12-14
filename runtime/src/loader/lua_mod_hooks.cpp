@@ -122,6 +122,8 @@ int *mod_lua::swap_hook_storage(int *ref) {
   return old;
 }
 bool mod_lua::has_reflection_hooks(uint32_t method) {
+  if (reflection.empty())
+    return false;
   auto it = reflection.find(method);
   return it != reflection.end() && !it->second.empty();
 }

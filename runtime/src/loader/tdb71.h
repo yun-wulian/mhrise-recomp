@@ -2,12 +2,13 @@
 #include <vector>
 #include "loader/nso.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
-#include <map>
+#include <functional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
-#include <tuple>
 #include <unordered_map>
 
 namespace rise {
@@ -29,16 +30,102 @@ template <class T> T read(Bytes data, size_t offset) {
 // offsets remain valid after initialization; native method offsets become
 // available then.
 struct Tdb {
+  struct StringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string &s) const noexcept {
+      return (*this)(std::string_view(s));
+    }
+  };
+  struct FieldKey {
+    uint32_t type;
+    std::string name;
+  };
+  struct FieldKeyView {
+    uint32_t type;
+    std::string_view name;
+  };
+  struct FieldKeyHash {
+    using is_transparent = void;
+    static size_t combine(uint32_t type, std::string_view name) noexcept {
+      size_t h = std::hash<std::string_view>{}(name);
+      return h ^ (size_t(type) * 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+    }
+    size_t operator()(const FieldKey &k) const noexcept {
+      return combine(k.type, k.name);
+    }
+    size_t operator()(const FieldKeyView &k) const noexcept {
+      return combine(k.type, k.name);
+    }
+  };
+  struct FieldKeyEq {
+    using is_transparent = void;
+    bool operator()(const FieldKey &a, const FieldKey &b) const noexcept {
+      return a.type == b.type && a.name == b.name;
+    }
+    bool operator()(const FieldKey &a, const FieldKeyView &b) const noexcept {
+      return a.type == b.type && a.name == b.name;
+    }
+    bool operator()(const FieldKeyView &a, const FieldKey &b) const noexcept {
+      return a.type == b.type && a.name == b.name;
+    }
+  };
+  struct MethodKey {
+    uint32_t type;
+    std::string name;
+    int arity;
+  };
+  struct MethodKeyView {
+    uint32_t type;
+    std::string_view name;
+    int arity;
+  };
+  struct MethodKeyHash {
+    using is_transparent = void;
+    static size_t combine(uint32_t type, std::string_view name,
+                          int arity) noexcept {
+      size_t h = std::hash<std::string_view>{}(name);
+      size_t k = (size_t(type) << 16) ^ size_t(static_cast<uint32_t>(arity));
+      return h ^ (k * 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
+    }
+    size_t operator()(const MethodKey &k) const noexcept {
+      return combine(k.type, k.name, k.arity);
+    }
+    size_t operator()(const MethodKeyView &k) const noexcept {
+      return combine(k.type, k.name, k.arity);
+    }
+  };
+  struct MethodKeyEq {
+    using is_transparent = void;
+    bool operator()(const MethodKey &a, const MethodKey &b) const noexcept {
+      return a.type == b.type && a.arity == b.arity && a.name == b.name;
+    }
+    bool operator()(const MethodKey &a, const MethodKeyView &b) const noexcept {
+      return a.type == b.type && a.arity == b.arity && a.name == b.name;
+    }
+    bool operator()(const MethodKeyView &a, const MethodKey &b) const noexcept {
+      return a.type == b.type && a.arity == b.arity && a.name == b.name;
+    }
+  };
   uint8_t *header{};
   uint32_t builtin_types{};
-  mutable std::unordered_map<std::string, uint32_t> resolved_names;
+  mutable std::unordered_map<std::string, uint32_t, StringHash, std::equal_to<>>
+      resolved_names;
   struct MethodLookup {
     uint32_t first = 0;
     std::vector<uint32_t> candidates;  // Populated only for ambiguous calls, in declaration order.
   };
-  mutable std::map<std::tuple<uint32_t, std::string, int>, MethodLookup>
+  mutable std::unordered_map<MethodKey, MethodLookup, MethodKeyHash, MethodKeyEq>
       resolved_methods;
-  mutable std::map<std::pair<uint32_t, std::string>, int64_t> resolved_fields;
+  mutable std::unordered_map<FieldKey, int64_t, FieldKeyHash, FieldKeyEq>
+      resolved_fields;
+  mutable std::vector<uint8_t> cached_value_kinds;
+  mutable uint32_t cached_enum_type = UINT32_MAX;
+  mutable uint32_t cached_valuetype_type = UINT32_MAX;
+  mutable uint32_t cached_array_type = UINT32_MAX;
+  mutable uint32_t cached_string_type = UINT32_MAX;
   Bytes types, type_impls, methods, method_impls, strings, fields, field_impls,
       parameters, byte_pool, initializers;
   explicit Tdb(const Module &main) {
@@ -108,8 +195,8 @@ struct Tdb {
            (vt ? *reinterpret_cast<const int32_t *>(vt - 8) : 0);
   }
   int64_t lookup_field(uint32_t type, std::string_view name) const {
-    auto key = std::pair{type, std::string(name)};
-    if (auto i = resolved_fields.find(key); i != resolved_fields.end())
+    if (auto i = resolved_fields.find(FieldKeyView{type, name});
+        i != resolved_fields.end())
       return i->second;
     int64_t found = -1;
     for (auto id = type; id && found < 0; id = parent(id)) {
@@ -120,13 +207,13 @@ struct Tdb {
           break;
         }
     }
-    resolved_fields.emplace(std::move(key), found);
+    resolved_fields.emplace(FieldKey{type, std::string(name)}, found);
     return found;
   }
   uint32_t find(std::string_view full) const {
-    std::string key(full);
-    if (auto it = resolved_names.find(key); it != resolved_names.end())
+    if (auto it = resolved_names.find(full); it != resolved_names.end())
       return it->second;
+    std::string key(full);
     if (full.ends_with("[]")) {
       auto element = find(full.substr(0, full.size() - 2));
       auto id =
@@ -162,6 +249,26 @@ struct Tdb {
     resolved_names.emplace(std::move(key), 0);
     return 0;
   }
+  uint32_t enum_type() const {
+    if (cached_enum_type == UINT32_MAX)
+      cached_enum_type = find("System.Enum");
+    return cached_enum_type;
+  }
+  uint32_t valuetype_type() const {
+    if (cached_valuetype_type == UINT32_MAX)
+      cached_valuetype_type = find("System.ValueType");
+    return cached_valuetype_type;
+  }
+  uint32_t array_type() const {
+    if (cached_array_type == UINT32_MAX)
+      cached_array_type = find("System.Array");
+    return cached_array_type;
+  }
+  uint32_t string_type() const {
+    if (cached_string_type == UINT32_MAX)
+      cached_string_type = find("System.String");
+    return cached_string_type;
+  }
   std::string_view method(size_t id, uint32_t owner) const {
     auto row = slice(methods, id * 12, 12);
     if ((read<uint32_t>(row, 0) & id_mask) != owner)
@@ -180,12 +287,17 @@ struct Tdb {
             read<uint16_t>(impl(row), 24)};
   }
   const MethodLookup &resolve_method(uint32_t type, std::string_view requested, int arity) const {
-    auto key = std::tuple{type, std::string(requested), arity};
-    auto &name = std::get<1>(key);
-    name.erase(std::remove_if(name.begin(), name.end(),
-                              [](char c) { return c == ' ' || c == '\t'; }),
-               name.end());
-    if (auto i = resolved_methods.find(key); i != resolved_methods.end())
+    std::string normalized;
+    std::string_view name = requested;
+    if (requested.find_first_of(" \t") != std::string_view::npos) {
+      normalized.assign(requested);
+      normalized.erase(std::remove_if(normalized.begin(), normalized.end(),
+                                      [](char c) { return c == ' ' || c == '\t'; }),
+                       normalized.end());
+      name = normalized;
+    }
+    if (auto i = resolved_methods.find(MethodKeyView{type, name, arity});
+        i != resolved_methods.end())
       return i->second;
     auto open = name.find('(');
     auto short_name = name.substr(0, open);
@@ -197,7 +309,7 @@ struct Tdb {
             (arity >= 0 &&
              read<uint16_t>(byte_pool, signature_offset(k)) != arity))
           continue;
-        if (open != name.npos) {
+        if (open != std::string_view::npos) {
           auto p = prototype(k, id);
           p.erase(std::remove(p.begin(), p.end(), ' '), p.end());
           if (p != name)
@@ -231,7 +343,11 @@ struct Tdb {
         }
       }
     }
-    return resolved_methods.emplace(std::move(key), std::move(result)).first->second;
+    std::string owned_name =
+        normalized.empty() ? std::string(name) : std::move(normalized);
+    return resolved_methods
+        .emplace(MethodKey{type, std::move(owned_name), arity}, std::move(result))
+        .first->second;
   }
   uint32_t lookup_method(uint32_t type, std::string_view name, int arity = -1) const {
     const auto &result = resolve_method(type, name, arity);
