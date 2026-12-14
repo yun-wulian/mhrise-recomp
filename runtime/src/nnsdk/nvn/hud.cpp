@@ -7,6 +7,7 @@
 
 #include <atomic>
 #ifdef __ANDROID__
+#include <jni.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "nnsdk/host.h"
+#include "nnsdk/nvn/battery_power.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
@@ -52,8 +54,10 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
 constexpr uint32_t kW = 44, kH = 26;       // en píxeles del swapchain (1920x1080): solo el número, que no estorbe
 constexpr int32_t kX = 8, kY = 8;          // esquina superior izquierda
 // The overlay with its other lines: a box at most this big (scale-2 text, 12 x 20 pixels a character and a line)
-constexpr uint32_t kStatsW = 360, kStatsH = 170;
-constexpr int kStatsLines = 8;
+constexpr int kStatsLines = 9;
+constexpr uint32_t kStatsW = 360, kStatsH = 20 * kStatsLines + 10;
+std::atomic<bool> g_power_requested{false};
+std::atomic<BatteryPower> g_power{};
 std::atomic<int> g_building{0};  // pipelines in the background threads (shader_queued / shader_done)
 // El panel de ajustes (ver hud.h): un cajón que sale del borde derecho, de un tercio del ancho de la pantalla y toda su
 // altura, con una fila por ajuste.
@@ -129,7 +133,7 @@ class Hud {
 public:
     static bool stats_enabled() {
         return !NVN_FLAG("no_hud_frametime") || !NVN_FLAG("no_hud_cpu") || !NVN_FLAG("no_hud_gpu") || !NVN_FLAG("no_hud_ram") ||
-               !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
+               !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_power") || !NVN_FLAG("no_hud_shaders");
     }
     void sync_hidden_flag() {
         if (const bool file = NVN_FLAG("no_fps"); !flag_seen_ || file != flag_) flag_seen_ = true, flag_ = hidden_ = file;
@@ -185,7 +189,7 @@ public:
         const bool stats = stats_enabled();
         if (!hidden_ && stats) {
             const int stats_scale = compact ? 1 : 2;
-            const uint32_t min_w = compact ? 180 : kStatsW, min_h = compact ? 85 : kStatsH;
+            const uint32_t min_w = compact ? kStatsW / 2 : kStatsW, min_h = compact ? kStatsH / 2 : kStatsH;
             if (extent.width >= static_cast<uint32_t>(ox) + min_w &&
                 extent.height >= static_cast<uint32_t>(oy) + min_h &&
                 reserve(uploads.counter, kStatsW, kStatsH)) {
@@ -546,6 +550,13 @@ private:
     // Everything the lines show, twice a second (a few small reads: nothing next to a frame)
     void sample(int64_t now) {
         if (sampled_at_ && now - sampled_at_ < 500'000'000) return;
+        const bool power_on = !NVN_FLAG("no_hud_power");
+        auto reading = g_power.exchange({}, std::memory_order_relaxed);
+        if (!power_on || !sampled_at_ || now - sampled_at_ > PowerMeter::expiry)
+            reading = {BatteryPower::Unavailable};
+        power_.update(reading, now);
+        power_valid_ = power_.format(power_text_, sizeof power_text_);
+        g_power_requested.store(power_on, std::memory_order_relaxed);
         char buf[512];
         if (!NVN_FLAG("no_hud_cpu")) {
             uint64_t ticks = 0;
@@ -632,6 +643,10 @@ private:
         if (!NVN_FLAG("no_hud_ram")) {
             snprintf(lines[n].text, sizeof lines[n].text, "RAM %.1f GB  %.1f/%.1f", ram_app_, ram_used_, ram_total_);
             lines[n++].color = ram_total_ > 0 && ram_used_ > ram_total_ * 0.9f ? kWarn : kText;
+        }
+        if (!NVN_FLAG("no_hud_power")) {
+            memcpy(lines[n].text, power_text_, sizeof power_text_);
+            lines[n++].color = power_valid_ ? kText : kDim;
         }
         if (!NVN_FLAG("no_hud_heat")) {  // (Android's thermal headroom: 100 % is where it starts to throttle hard)
             const float h = nvn::thermal_headroom();
@@ -723,6 +738,9 @@ private:
     bool panel_bgra_ = false;
     // What the overlay's lines show, read twice a second (sample)
     int64_t sampled_at_ = 0;
+    PowerMeter power_;
+    char power_text_[32] = "POWER N/A";
+    bool power_valid_ = false;
     uint64_t cpu_ticks_ = 0;  // the process's user + system time, in clock ticks, at sampled_at_
     int cpu_ = -1, gpu_ = -1, gpu_source_ = -2;  // % (-1: can't be read here); gpu_source_ -2: not looked yet
     float ram_app_ = 0.0f, ram_used_ = 0.0f, ram_total_ = 0.0f;  // GB
@@ -752,6 +770,19 @@ private:
 Hud g_hud;
 
 }  // namespace
+
+#ifdef __ANDROID__
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_iamwilmar_mhriseport_GameActivity_00024RuntimeLifecycle_powerRequested(JNIEnv*, jclass) {
+    return g_power_requested.exchange(false, std::memory_order_relaxed);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_iamwilmar_mhriseport_GameActivity_00024RuntimeLifecycle_powerSample(
+        JNIEnv*, jclass, jint plugged, jint status, jint microamps, jint millivolts) {
+    g_power.store(BatteryPower::from_android(plugged, status, microamps, millivolts), std::memory_order_relaxed);
+}
+#endif
 
 void real_frame(int64_t now_ns) { g_hud.real_frame(now_ns); }
 void shader_queued() { g_building.fetch_add(1, std::memory_order_relaxed); }
