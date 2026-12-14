@@ -45,6 +45,7 @@
 
 #include "nnsdk/nvn/astc.h"
 #include "nnsdk/nvn/bcn.h"
+#include "nnsdk/nvn/device_loss_trace.h"
 #include "nnsdk/nvn/resource_access.h"
 #include "nnsdk/nvn/texture_view.h"
 #include "nnsdk/nvn/driver_pipeline_cache.h"
@@ -1298,7 +1299,9 @@ private:
     // instead of the CPU picking it apart 16 bytes at a time. For levels whose rows are whole 16-byte sectors and that
     // are uploaded as they are (not decoded or re-encoded on the CPU, not checked for missing ASTC blocks).
     bool unswizzle_on_gpu();
-    bool gpu_unswizzle(const LevelLayout& lv, uint32_t bpb, const uint8_t* src, const Staging::Alloc& out);
+    bool gpu_unswizzle(const Texture& t, uint32_t level, uint32_t layer, const uint8_t* src, const Staging::Alloc& out);
+    void trace_upload(char kind, const Texture& t, uint32_t level, uint32_t layer, uint32_t gx, uint32_t gy,
+                      const VkDescriptorBufferInfo& src, const VkDescriptorBufferInfo& dst);
     VkDescriptorSetLayout unswizzle_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout unswizzle_layout_ = VK_NULL_HANDLE;
     VkPipeline unswizzle_pipeline_ = VK_NULL_HANDLE;
@@ -1458,6 +1461,13 @@ private:
         uint64_t memo_key = ~uint64_t{0};
         int16_t memo_slot = -1;
     };
+    static void trace_images(fault::Submission& trace, const std::vector<BoundImage>& images) {
+        for (const auto& image : images) {
+            const bool storage = image.r->kind == Resource::Image;
+            const auto* t = storage && image.storage_target ? image.storage_target : image.tex;
+            if (t) trace.bind(storage ? 'I' : 'T', image.r->binding, t->serial, t->vk_format, uint8_t(image.s));
+        }
+    }
     struct SampledTexMemo {
         uint64_t epoch = 0;
         uint64_t key = ~uint64_t{0};
@@ -1628,8 +1638,6 @@ private:
         bool pending = false;
         uint64_t submit = 0;
         int waiters = 0;  // hilos esperando su fence fuera de los locks: hasta que salgan no se reinicia
-        uint64_t rec_frame = 0, rec_staging_bytes = 0;
-        uint32_t rec_draws = 0, rec_dispatches = 0, rec_op_begin = 0, rec_op_end = 0;
         // Informes TIMESTAMP de este envío: su valor lo escribe la GPU (vkCmdWriteTimestamp) y se copia a la memoria
         // del juego cuando el envío termina (note_completed), antes de que el juego lo vea terminado.
         VkQueryPool queries = VK_NULL_HANDLE;
@@ -1726,19 +1734,7 @@ private:
     void crumb_end();
     void crumb_stage(const ProgramStage* s);
     void crumb_report(const char* why = "GPU perdida");
-    // Always-on, zero-GPU-command CPU ring + lightweight state summary dumped once on VK_ERROR_DEVICE_LOST.
-    static constexpr uint32_t kFaultOps = 64;
-    struct FaultOp {
-        uint64_t submit = 0, frame = 0;
-        uint64_t shader_a = 0, shader_b = 0;
-        uint64_t aux = 0;
-        uint32_t count = 0;
-        uint16_t w = 0, h = 0;
-        uint8_t kind = 0;   // 'P' pass, 'C' compute, 'S' snapshot, 'M' mixed_indices
-        uint8_t flags = 0;
-    };
-    std::array<FaultOp, kFaultOps> fault_ops_{};
-    std::atomic<uint32_t> fault_op_seq_{0};
+    fault::History<kInFlight> fault_history_;
     uint32_t submit_dispatches_ = 0;
     struct {
         uint64_t compact_count = 0, compact_frame = 0, compact_submit = 0;
@@ -1748,14 +1744,7 @@ private:
         const char* last_retry_reason = nullptr;
         uint64_t mixed_cache_hits = 0, mixed_cache_misses = 0;
     } fault_diag_;
-    void record_fault_op(uint8_t kind, uint64_t shader_a, uint64_t shader_b, uint32_t count,
-                         uint16_t w, uint16_t h, uint8_t flags = 0, uint64_t aux = 0) {
-        const uint32_t seq = fault_op_seq_.load(std::memory_order_relaxed);
-        fault_ops_[seq & (kFaultOps - 1)] = {submitted_.load(std::memory_order_relaxed) + 1, frame_,
-                                             shader_a, shader_b, aux, count, w, h, kind, flags};
-        fault_op_seq_.store(seq + 1, std::memory_order_release);
-    }
-    void report_device_lost_state(const char* where, const uint64_t* fault_addrs, size_t addr_count);
+    void report_device_lost_state(const char* where, uint64_t submit, const uint64_t* fault_addrs, size_t addr_count);
     int64_t reserve_margin_ns();
     int64_t reserve_margin_ = 2000000;
     std::chrono::steady_clock::time_point reserve_next_{};
@@ -2461,7 +2450,7 @@ private:
         TexelReadback(Texture& t, const Texture::TexelWrite& r)
             : texture(&t), region(r), row(size_t{r.box.width} * t.layout.bytes_per_block),
               slice(row * r.box.height), layer_bytes(slice * r.box.depth) {}
-        void record(VkCommandBuffer cmd, const Staging::Alloc& allocation);
+        void record(VkCommandBuffer cmd, const Staging::Alloc& allocation, fault::Submission& trace, bool fence_copy);
         void publish() const;
     };
     bool prepare_texel_readback(Texture& t);
@@ -3277,8 +3266,8 @@ bool Executor::init() {
     crumbs_barriers_ = !NVN_FLAG("breadcrumbs_light");
     static Executor* s_fault_executor = nullptr;
     s_fault_executor = this;
-    set_device_lost_reporter([](const char* where, const uint64_t* addrs, size_t count) {
-        if (s_fault_executor) s_fault_executor->report_device_lost_state(where, addrs, count);
+    set_device_lost_reporter([](const char* where, uint64_t submit, const uint64_t* addrs, size_t count) {
+        if (s_fault_executor) s_fault_executor->report_device_lost_state(where, submit, addrs, count);
     });
     ready_ = true;
     return true;
@@ -3289,7 +3278,7 @@ void Executor::wait_slot(InFlight& f) {
     auto t0 = std::chrono::steady_clock::now();
     const auto result = vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX);
     if (result == VK_ERROR_DEVICE_LOST) {
-        report_device_lost("wait_slot");
+        report_device_lost("wait_slot", f.submit);
         crumb_report();
     }
     // Con migas: el último envío ya acabó y aun así una empezó y no acabó. El driver abortó ese trabajo sin perder el
@@ -3336,10 +3325,13 @@ void Executor::begin() {
     for (int k = 1; k < kInFlight; k++) {
         InFlight& o = inflight_[(cur_ + k) % kInFlight];
         if (o.pending && !running) {
-            if (vkGetFenceStatus(vk()->device, o.fence) == VK_SUCCESS)
+            const auto status = vkGetFenceStatus(vk()->device, o.fence);
+            if (status == VK_SUCCESS)
                 wait_slot(o);  // no bloquea: ya acabó
-            else
+            else {
+                if (status == VK_ERROR_DEVICE_LOST) report_device_lost("begin(poll)", o.submit);
                 running = true;  // los posteriores tampoco
+            }
         }
         if (!o.pending && o.staging.bytes() > kStagingChunk) {
             o.staging.reset();
@@ -3362,12 +3354,7 @@ void Executor::begin() {
     cmd_ = f.cmd;
     submit_draws_ = draws_;
     submit_dispatches_ = 0;
-    f.rec_frame = frame_;
-    f.rec_draws = 0;
-    f.rec_dispatches = 0;
-    f.rec_staging_bytes = 0;
-    f.rec_op_begin = fault_op_seq_.load(std::memory_order_relaxed);
-    f.rec_op_end = f.rec_op_begin;
+    fault_history_.begin(submitted_.load(std::memory_order_relaxed) + 1, frame_);
     bound_graphics_ = VK_NULL_HANDLE;  // un command buffer nuevo no tiene nada enlazado
     bound_set0_ = VK_NULL_HANDLE;
     bound_set0_layout_ = VK_NULL_HANDLE;
@@ -3427,10 +3414,6 @@ void Executor::finish(bool wait) {
     readback_pending_ = NVN_FLAG("use_return") || any_cpu_reads_;  // las copias de lectura de este envío, al principio del siguiente
     vkEndCommandBuffer(cmd_);
     InFlight& f = inflight_[cur_];
-    f.rec_draws = static_cast<uint32_t>(draws_ - submit_draws_);
-    f.rec_dispatches = submit_dispatches_;
-    f.rec_staging_bytes = f.staging.used();
-    f.rec_op_end = fault_op_seq_.load(std::memory_order_relaxed);
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd_;
@@ -3442,6 +3425,8 @@ void Executor::finish(bool wait) {
         fence_cv_.wait(lock, [&] { return f.waiters == 0; });
         vkResetFences(c->device, 1, &f.fence);
     }
+    fault_history_.seal(cur_, reinterpret_cast<uint64_t>(f.fence), static_cast<uint32_t>(draws_ - submit_draws_),
+                        submit_dispatches_, f.staging.used());
     VkResult r;
     {
         std::unique_lock qlock(vk_queue_mutex(), std::defer_lock);
@@ -3456,7 +3441,7 @@ void Executor::finish(bool wait) {
     if (r != VK_SUCCESS) {
         f.fence_copy = {};
         if (r == VK_ERROR_DEVICE_LOST) {
-            report_device_lost("vkQueueSubmit");
+            report_device_lost("vkQueueSubmit", submitted_.load(std::memory_order_relaxed) + 1);
             static std::atomic<uint64_t> lost_logs{0};
             const uint64_t n = lost_logs.fetch_add(1, std::memory_order_relaxed) + 1;
             if (n <= 3 || n % 600 == 0)
@@ -3871,78 +3856,81 @@ void Executor::crumb_report(const char* why) {
     }
 }
 
-void Executor::report_device_lost_state(const char* where, const uint64_t* fault_addrs, size_t addr_count) {
-    const uint64_t submitted = submitted_.load(std::memory_order_acquire);
+void Executor::report_device_lost_state(const char* where, uint64_t submit, const uint64_t* fault_addrs, size_t addr_count) {
     const uint64_t completed = completed_.load(std::memory_order_acquire);
+    const auto snapshot = fault_history_.take(completed, submit);
+    const uint64_t submitted = submitted_.load(std::memory_order_acquire);
     const uint64_t deferred = deferred_submit_.load(std::memory_order_acquire);
-    std::unique_lock<std::recursive_mutex> lock(g_mutex, std::try_to_lock);
-    const bool locked = lock.owns_lock();
-    if (locked) crumb_report("VK_ERROR_DEVICE_LOST");
-    NVN_LOG("device_lost_ctx: where=%s locked=%d frame=%llu submitted=%llu completed=%llu deferred=%llu "
-            "recording=%d in_pass=%d overlays=%zu(%.1fMB) mirrors=%zu feedback=%zu clears=%zu(bindless=%u)\n",
-            where ? where : "?", locked ? 1 : 0, static_cast<unsigned long long>(frame_),
-            static_cast<unsigned long long>(submitted), static_cast<unsigned long long>(completed),
-            static_cast<unsigned long long>(deferred), recording_ ? 1 : 0, in_render_pass_ ? 1 : 0,
-            locked ? overlays_.size() : 0u, locked ? overlay_used_ / 1048576.0 : 0.0,
-            locked ? mirrors_.size() : 0u, locked ? feedback_copies_.size() : 0u,
-            locked ? pending_clears_.size() : 0u, locked ? pending_bindless_clears_ : 0u);
-    NVN_LOG("device_lost_diag: compactions=%llu(last f=%llu sub=%llu %llu->%llu gpu_kept=%llu gpu_lost=%llu %.1fMB wait=%lluus copy=%lluus) "
-            "fb_retries=%llu(last f=%llu why=%s) mixed_idx=%llu/%llu fault_addrs=%zu\n",
-            static_cast<unsigned long long>(fault_diag_.compact_count),
-            static_cast<unsigned long long>(fault_diag_.compact_frame),
-            static_cast<unsigned long long>(fault_diag_.compact_submit),
-            static_cast<unsigned long long>(fault_diag_.compact_before),
-            static_cast<unsigned long long>(fault_diag_.compact_restored),
-            static_cast<unsigned long long>(fault_diag_.compact_gpu_kept),
-            static_cast<unsigned long long>(fault_diag_.compact_gpu_lost),
-            fault_diag_.compact_used_bytes / 1048576.0,
-            static_cast<unsigned long long>(fault_diag_.compact_wait_us),
-            static_cast<unsigned long long>(fault_diag_.compact_copy_us),
-            static_cast<unsigned long long>(fault_diag_.feedback_retries),
-            static_cast<unsigned long long>(fault_diag_.last_retry_frame),
-            fault_diag_.last_retry_reason ? fault_diag_.last_retry_reason : "-",
-            static_cast<unsigned long long>(fault_diag_.mixed_cache_hits),
-            static_cast<unsigned long long>(fault_diag_.mixed_cache_misses), addr_count);
-    (void)fault_addrs;
-    if (std::unique_lock<std::mutex> flock(fence_mutex_, std::try_to_lock); flock.owns_lock()) {
-        for (int i = 0; i < kInFlight; ++i) {
-            const InFlight& f = inflight_[i];
-            if (!f.pending && f.submit <= completed) continue;
-            NVN_LOG("device_lost_slot[%d]: pending=%d submit=%llu frame=%llu draws=%u disp=%u staging=%.1fKB ops=%u..%u fence_copy=%d\n",
-                    i, f.pending ? 1 : 0, static_cast<unsigned long long>(f.submit),
-                    static_cast<unsigned long long>(f.rec_frame), f.rec_draws, f.rec_dispatches,
-                    f.rec_staging_bytes / 1024.0, f.rec_op_begin, f.rec_op_end, f.fence_copy.data ? 1 : 0);
+    char context[640], diagnostics[512] = "device_lost_diag: executor busy\n";
+    {
+        // The first observer can be a presentation thread or a fence waiter.
+        // Never wait on the executor, or inspect live resources without its lock.
+        std::unique_lock lock(g_mutex, std::try_to_lock);
+        const bool locked = lock.owns_lock();
+        snprintf(context, sizeof context, "device_lost_ctx: where=%s observed_submit=%llu locked=%d "
+                 "submitted=%llu completed=%llu deferred=%llu slots=%zu fault_addrs=%zu\n",
+                 where ? where : "?", (unsigned long long)submit, locked, (unsigned long long)submitted,
+                 (unsigned long long)completed, (unsigned long long)deferred, snapshot.count, addr_count);
+        if (locked) {
+            crumb_report("VK_ERROR_DEVICE_LOST");
+            const size_t used = strlen(context);
+            snprintf(context + used, sizeof context - used, "frame=%llu recording=%d in_pass=%d "
+                     "overlays=%zu(%.1fMB) mirrors=%zu feedback=%zu clears=%zu(bindless=%u) "
+                     "deferred_sync=%p ticket=%llu\n", (unsigned long long)frame_, recording_, in_render_pass_,
+                     overlays_.size(), overlay_used_ / 1048576.0, mirrors_.size(), feedback_copies_.size(),
+                     pending_clears_.size(), pending_bindless_clears_, deferred ? deferred_sync_ : nullptr,
+                     (unsigned long long)(deferred ? deferred_ticket_ : 0));
+            snprintf(diagnostics, sizeof diagnostics, "device_lost_diag: compactions=%llu(last f=%llu sub=%llu %llu->%llu gpu_kept=%llu gpu_lost=%llu %.1fMB wait=%lluus copy=%lluus) "
+                        "fb_retries=%llu(last f=%llu why=%s) mixed_idx=%llu/%llu fault_addrs=%zu\n",
+                        static_cast<unsigned long long>(fault_diag_.compact_count),
+                        static_cast<unsigned long long>(fault_diag_.compact_frame),
+                        static_cast<unsigned long long>(fault_diag_.compact_submit),
+                        static_cast<unsigned long long>(fault_diag_.compact_before),
+                        static_cast<unsigned long long>(fault_diag_.compact_restored),
+                        static_cast<unsigned long long>(fault_diag_.compact_gpu_kept),
+                        static_cast<unsigned long long>(fault_diag_.compact_gpu_lost),
+                        fault_diag_.compact_used_bytes / 1048576.0,
+                        static_cast<unsigned long long>(fault_diag_.compact_wait_us),
+                        static_cast<unsigned long long>(fault_diag_.compact_copy_us),
+                        static_cast<unsigned long long>(fault_diag_.feedback_retries),
+                        static_cast<unsigned long long>(fault_diag_.last_retry_frame),
+                        fault_diag_.last_retry_reason ? fault_diag_.last_retry_reason : "-",
+                        static_cast<unsigned long long>(fault_diag_.mixed_cache_hits),
+                        static_cast<unsigned long long>(fault_diag_.mixed_cache_misses), addr_count);
         }
     }
-    const uint32_t end_seq = fault_op_seq_.load(std::memory_order_acquire);
-    const uint32_t shown = std::min<uint32_t>(end_seq, 28);
-    const uint32_t begin_seq = end_seq - shown;
-    NVN_LOG("device_lost_ops: showing %u recent ops (%u..%u, completed<=%llu)\n",
-            shown, begin_seq, end_seq, static_cast<unsigned long long>(completed));
-    for (uint32_t seq = begin_seq; seq < end_seq; ++seq) {
-        const FaultOp op = fault_ops_[seq & (kFaultOps - 1)];
-        const char mark = op.submit > completed ? '*' : ' ';
-        if (op.kind == 'P') {
-            NVN_LOG("  %c[%u] sub=%llu f=%llu PASS %ux%u c=%u d=%u m=%u clr=%u draws=%u last_vs=%016llx last_fs=%016llx\n",
-                    mark, seq, static_cast<unsigned long long>(op.submit), static_cast<unsigned long long>(op.frame),
-                    op.w, op.h, (op.flags >> 3) & 0xFu, op.flags & 1u, (op.flags >> 1) & 1u, (op.flags >> 2) & 1u,
-                    op.count, static_cast<unsigned long long>(op.shader_a), static_cast<unsigned long long>(op.shader_b));
-        } else if (op.kind == 'C') {
-            NVN_LOG("  %c[%u] sub=%llu f=%llu COMP %ux%ux%u ind=%u(%#llx) cs=%016llx\n",
-                    mark, seq, static_cast<unsigned long long>(op.submit), static_cast<unsigned long long>(op.frame),
-                    op.w, op.h, op.count, op.flags & 1u, static_cast<unsigned long long>(op.aux),
-                    static_cast<unsigned long long>(op.shader_a));
-        } else if (op.kind == 'S') {
-            NVN_LOG("  %c[%u] sub=%llu f=%llu SNAP tex=%llu v=%llu %ux%u fmt=%u bindless=%u\n",
-                    mark, seq, static_cast<unsigned long long>(op.submit), static_cast<unsigned long long>(op.frame),
-                    static_cast<unsigned long long>(op.shader_a), static_cast<unsigned long long>(op.shader_b),
-                    op.w, op.h, op.count, op.flags & 1u);
-        } else if (op.kind == 'M') {
-            NVN_LOG("  %c[%u] sub=%llu f=%llu MIX_IDX addr=%#llx size=%llu parts=%u cacheable=%u\n",
-                    mark, seq, static_cast<unsigned long long>(op.submit), static_cast<unsigned long long>(op.frame),
-                    static_cast<unsigned long long>(op.shader_a), static_cast<unsigned long long>(op.shader_b),
-                    op.count, op.flags & 1u);
-        }
+    NVN_LOG("%s%s", context, diagnostics);
+    // Preserve the detailed report across a restart (log.txt is truncated on launch).
+    const char* data = getenv("NIER_DATA");
+    const std::string path = std::string(data ? data : ".") + "/vulkan_device_lost.log";
+    FILE* file = fopen(path.c_str(), "a");
+    if (!file) NVN_LOG("device_lost: cannot open %s (%s), using log.txt\n", path.c_str(), strerror(errno));
+    FILE* out = file ? file : stdout;
+    const auto& props = vk()->props;
+    fprintf(out, "\n=== VK_ERROR_DEVICE_LOST epoch=%lld pid=%d gpu=%s driver=%#x ===\n%s%s",
+            (long long)time(nullptr), getpid(), props.deviceName, props.driverVersion, context, diagnostics);
+    for (size_t i = 0; i < addr_count; ++i)
+        fprintf(out, "fault_addr[%zu]=%#llx\n", i, (unsigned long long)fault_addrs[i]);
+    fprintf(out, "bindings: kind stage.binding=value/size; U=uniform S=storage (guest address/bytes) "
+                 "V=vertex stream.location (guest address/bytes) T=sampled I=image A=color Z=depth "
+                 "(texture serial/format) H=extra shader hash; u/s=compute uniform/storage (VkBuffer/bytes) "
+                 "O=compute byte offset X=index (VkBuffer/offset)\n");
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        const auto& item = snapshot.items[i];
+        const auto& s = *item.data;
+        const char* state = s.id < completed ? "observed-completed" : s.id == completed ? "last-completed"
+                          : s.id > submitted ? "attempt" : "pending";
+        NVN_LOG("device_lost_slot[%zu]: %s submit=%llu frame=%llu draws=%u disp=%u ops=%u bindings=%u\n",
+                item.index, state, (unsigned long long)s.id, (unsigned long long)s.frame, s.draws,
+                s.dispatches, s.count, s.bindings);
+        fprintf(out, "slot=%zu state=%s ", item.index, state);
+        s.dump(out);
+    }
+    fputs("=== end device loss ===\n", out);
+    if (file) {
+        const bool failed = ferror(file);
+        if (fclose(file) != 0 || failed) NVN_LOG("device_lost: failed writing %s\n", path.c_str());
+        else NVN_LOG("device_lost: saved %s\n", path.c_str());
     }
 }
 
@@ -4260,7 +4248,7 @@ bool Executor::wait_submit_fence(uint64_t submit, uint64_t timeout_ns) {
                     return true;
                 }
                 if (status < 0) {
-                    if (status == VK_ERROR_DEVICE_LOST) report_device_lost("wait_submit_fence(poll)");
+                    if (status == VK_ERROR_DEVICE_LOST) report_device_lost("wait_submit_fence(poll)", submit);
                     if (const auto p = deferred_submit_.load(); p && p <= submit) sync_fail_at(deferred_sync_, deferred_ticket_);
                     return false;
                 }
@@ -4283,6 +4271,7 @@ bool Executor::wait_submit_fence(uint64_t submit, uint64_t timeout_ns) {
     const auto now = std::chrono::steady_clock::now();
     const uint64_t left = now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
     const VkResult r = left ? vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, left) : vkGetFenceStatus(vk()->device, fence);
+    if (r == VK_ERROR_DEVICE_LOST) report_device_lost("wait_submit_fence", submit);
     {
         std::lock_guard lock(fence_mutex_);
         if (r == VK_SUCCESS) note_completed(submit);
@@ -4292,7 +4281,6 @@ bool Executor::wait_submit_fence(uint64_t submit, uint64_t timeout_ns) {
         }
         if (--slot->waiters == 0) fence_cv_.notify_all();
     }
-    if (r == VK_ERROR_DEVICE_LOST) report_device_lost("wait_submit_fence");
     return r == VK_SUCCESS;
 }
 
@@ -4832,6 +4820,7 @@ void Executor::apply(const Command& c) {
             } else if constexpr (std::is_same_v<T, cmd::PatchSize>) {
                 st_.patch_size = v.size;
             } else if constexpr (std::is_same_v<T, cmd::FenceSync>) {
+                if (recording_) fault_history_.current().record('F', reinterpret_cast<uint64_t>(v.sync), 0, 0, 0, v.flags);
                 ++feedback_epoch_;
                 if (v.flags && !virtual_writes_.empty()) {
                     if (!publish_virtual_pool(nullptr, nullptr, Visibility::CpuFence)) cpu_publication_ok_ = false;
@@ -4854,6 +4843,7 @@ void Executor::apply(const Command& c) {
                 // Si el origen lo escribió la GPU (overlay), la copia se hace en la GPU: p. ej. NieR copia el número
                 // de balas que cuenta un compute al instanceCount de un draw indirecto.
                 if (!v.size || v.src == v.dst) return;
+                if (recording_) fault_history_.current().record('B', v.src, v.dst, v.size);
                 std::vector<uint8_t> snapshot;
                 const auto source = copy_from_overlay(v.src, v.dst, v.size, snapshot);
                 if (source == BufferCopySource::Error) {
@@ -5511,9 +5501,23 @@ bool Executor::unswizzle_on_gpu() {
 #endif
 }
 
+void Executor::trace_upload(char kind, const Texture& t, uint32_t level, uint32_t layer, uint32_t gx, uint32_t gy,
+                            const VkDescriptorBufferInfo& src, const VkDescriptorBufferInfo& dst) {
+    ++submit_dispatches_;
+    auto& trace = fault_history_.current();
+    trace.record(kind, t.serial, t.vk_format, level, layer, gx, gy, 1);
+    for (uint16_t i = 0; i < 2; ++i) {
+        const auto& buffer = i ? dst : src;
+        trace.bind('s', i, reinterpret_cast<uint64_t>(buffer.buffer), buffer.range, uint8_t(Stage::Compute));
+        trace.bind('O', i, buffer.offset, 0, uint8_t(Stage::Compute));
+    }
+}
+
 // The level as it is (src, lv.size bytes) into staging, and a dispatch that writes its rows to out. false: nothing was
 // recorded (no staging or set), and the caller unswizzles on the CPU.
-bool Executor::gpu_unswizzle(const LevelLayout& lv, uint32_t bpb, const uint8_t* src, const Staging::Alloc& out) {
+bool Executor::gpu_unswizzle(const Texture& t, uint32_t level, uint32_t layer, const uint8_t* src, const Staging::Alloc& out) {
+    const auto& lv = t.layout.levels[level];
+    const uint32_t bpb = t.layout.bytes_per_block;
     const VkDeviceSize align = std::max<VkDeviceSize>(vk()->props.limits.minStorageBufferOffsetAlignment, 16);
     Staging::Alloc tiled = staging_->alloc(lv.size, align);
     const VkDescriptorSet set = tiled.data ? descriptor_set(unswizzle_set_layout_) : VK_NULL_HANDLE;
@@ -5543,6 +5547,7 @@ bool Executor::gpu_unswizzle(const LevelLayout& lv, uint32_t bpb, const uint8_t*
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, unswizzle_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd_, unswizzle_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
     vkCmdDispatch(cmd_, gx, gy, 1);
+    trace_upload('U', t, level, layer, gx, gy, in, to);
     prof_gpu_unswizzled_++;
     return true;
 }
@@ -5586,7 +5591,9 @@ bool Executor::bc_gpu_decode(const Texture& t, const LevelLayout& lv, VkBuffer b
             vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bc_layout_, 0, 1, &set, 0, nullptr);
             vkCmdPushConstants(cmd_, bc_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
             note_gpu_work();
-            vkCmdDispatch(cmd_, (static_cast<uint32_t>(pitch / 4) + 7) / 8, (rows + 7) / 8, 1);
+            const uint32_t gx = (static_cast<uint32_t>(pitch / 4) + 7) / 8, gy = (rows + 7) / 8;
+            vkCmdDispatch(cmd_, gx, gy, 1);
+            trace_upload('K', t, level, layer, gx, gy, src, dst);
             any = true;
             VkBufferImageCopy r{};
             r.bufferOffset = out.offset;
@@ -5751,7 +5758,7 @@ void Executor::upload(Texture& t) {
             // cada carga va a la RAM), 2 cargas de 8 bytes por bloque de cada nivel ASTC subido.
             // <datos>/upload_v1: como antes (copia trozo a trozo y bloques a cero releídos del staging).
             size_t zeros = 0;
-            const bool gpu_done = gpu_rows && gpu_unswizzle(lv, bpb, src, a);
+            const bool gpu_done = gpu_rows && gpu_unswizzle(t, level, layer, src, a);
             if (upload_v1) {
                 if (L.linear) {
                     for (uint32_t y = 0; y < lv.height_blocks; y++)
@@ -6617,10 +6624,11 @@ bool Executor::ensure_render_pass(bool full_area, const cmd::SetRenderTargets* p
     }
     note_gpu_work();
     vkCmdBeginRenderPass(cmd_, &bi, VK_SUBPASS_CONTENTS_INLINE);
-    record_fault_op('P', 0, 0, 0, static_cast<uint16_t>(std::min<uint32_t>(width, 65535)),
-                    static_cast<uint16_t>(std::min<uint32_t>(height, 65535)),
-                    static_cast<uint8_t>((rt.depth ? 1u : 0u) | (merging ? 2u : 0u) | (load_clear ? 4u : 0u) |
-                                         ((static_cast<uint32_t>(rt.count) & 0xFu) << 3)));
+    auto& trace = fault_history_.current();
+    trace.record('P', area.extent.width, area.extent.height, area.offset.x, area.offset.y, width, height, rt.count,
+                 (rt.depth ? 1u : 0u) | (merging ? 2u : 0u) | (load_clear ? 4u : 0u));
+    for (uint32_t i = 0; i < n; ++i)
+        trace.bind(slots[i] < 0 ? 'Z' : 'A', std::max(0, int(slots[i])), targets[i]->serial, target_specs[i].format);
     targets_changed_ = false;
     if (fallback && load_clear)
         for (uint32_t i = 0; i < n; i++)
@@ -6984,6 +6992,7 @@ void Executor::copy_texture(const cmd::CopyTexture& c) {
         note_cube_write(*c.dst, c.dst_view, "copia", c.src, 0, frame_);
     note_gpu_work();
     plan.record(cmd_, src->image, c.dst->image);
+    fault_history_.current().record('T', src->serial, c.dst->serial, 0, 0, sr.baseMipLevel, dr.baseMipLevel);
     record_texture_write(*c.dst, dr, "CopyTexture");
     if (loading_log_)
         fprintf(loading_log_, "image_copy after_draw=%llu source=%llu destination=%llu src_mip=%u dst_mip=%u\n",
@@ -7698,9 +7707,8 @@ Texture* Executor::snapshot_texture(Texture& source, const Resource* resource, u
     }
     vkCmdCopyImage(cmd_, source.image, VK_IMAGE_LAYOUT_GENERAL, dst.image, VK_IMAGE_LAYOUT_GENERAL,
                    static_cast<uint32_t>(regions.size()), regions.data());
-    record_fault_op('S', source.serial, source.content_version, static_cast<uint32_t>(source.vk_format),
-                    static_cast<uint16_t>(std::min<int>(source.desc.width, 65535)),
-                    static_cast<uint16_t>(std::min<int>(source.desc.height, 65535)), bindless_attachment ? 1u : 0u);
+    fault_history_.current().record('S', source.serial, source.content_version, 0, 0, source.desc.width,
+                                    source.desc.height, source.vk_format, bindless_attachment);
     if (hunt_.start_ns) ++hunt_.feedback_copies;
     order.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     order.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -10697,14 +10705,27 @@ void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
                   static_cast<uint32_t>(d.base_instance));
     }
     if (writes_storage) storage_since_barrier_ = true;
-    if (const uint32_t seq = fault_op_seq_.load(std::memory_order_relaxed); seq > 0) {
-        auto& op = fault_ops_[(seq - 1) & (kFaultOps - 1)];
-        if (op.kind == 'P') {
-            ++op.count;
-            op.shader_a = vs->print;
-            if (const auto* fs = st_.stages[static_cast<int>(Stage::Fragment)]) op.shader_b = fs->print;
-        }
+    auto& trace = fault_history_.current();
+    const auto* fragment = st_.stages[static_cast<int>(Stage::Fragment)];
+    trace.record('D', vs->print, fragment ? fragment->print : 0, d.index_address, in.indirect,
+                 d.count, d.instances, 0, d.index_type + 1);
+    if (d.index_type >= 0 && bound_index_)
+        trace.bind('X', bound_index_type_, reinterpret_cast<uint64_t>(bound_index_), bound_index_offset_);
+    for (Stage s : {Stage::Geometry, Stage::TessControl, Stage::TessEval})
+        if (const auto* stage = st_.stages[static_cast<int>(s)])
+            trace.bind('H', 0, stage->print, 0, uint8_t(s));
+    for (uint32_t used = vertex_inputs; used;) {
+        const auto k = take_location(used);
+        if (k >= st_.attribs.size() || st_.attribs[k].stream >= kMaxVertexBuffers) continue;
+        const auto stream = st_.attribs[k].stream;
+        const auto& vb = st_.vertex_buffers[stream];
+        trace.bind('V', k, vb.address, vb.size, stream);
     }
+    for (const auto& b : plan.buffers)
+        if (const auto* range = b.guest_binding)
+            trace.bind(b.resource->kind == Resource::UniformBuffer ? 'U' : 'S', b.resource->binding,
+                       range->address, range->size, b.stage);
+    trace_images(trace, textures);
     note_pass_writes();
     if (hunt_.start_ns)
         for (const auto& proof : proofs) hunt_.inactive_feedback_runs += proof.runs;
@@ -11763,7 +11784,7 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
             *buffer = mixed_indices_.buffer;
             *offset = mixed_indices_.offset;
             ++fault_diag_.mixed_cache_misses;
-            record_fault_op('M', address, size, static_cast<uint32_t>(parts.size()), 0, 0, cacheable ? 1u : 0u);
+            fault_history_.current().record('M', address, size, 0, 0, parts.size(), 0, 0, cacheable);
             if (hunt_.detailed()) ++hunt_.merged_indices;
             return true;
         }
@@ -13201,8 +13222,15 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     // sabemos si el juego cuenta con eso para un compute; por si acaso, la completa.
     if (fragments_barrier_open_) full_barrier();
     ++submit_dispatches_;
-    record_fault_op('C', cs->print, 0, z, static_cast<uint16_t>(std::min<uint32_t>(x, 65535)),
-                    static_cast<uint16_t>(std::min<uint32_t>(y, 65535)), gpu_groups ? 1u : 0u, v.indirect);
+    auto& trace = fault_history_.current();
+    trace.record('C', cs->print, v.indirect, 0, 0, x, y, z, gpu_groups != VK_NULL_HANDLE);
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        const auto& buffer = buffers[i];
+        trace.bind(writes[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ? 'u' : 's',
+                   writes[i].dstBinding, reinterpret_cast<uint64_t>(buffer.buffer), buffer.range, uint8_t(Stage::Compute));
+        trace.bind('O', writes[i].dstBinding, buffer.offset, 0, uint8_t(Stage::Compute));
+    }
+    trace_images(trace, textures);
     if (gpu_groups)
         vkCmdDispatchIndirect(cmd_, gpu_groups, gpu_groups_offset);
     else
@@ -14674,7 +14702,8 @@ bool Executor::stage_fence_copy() {
     flush_clears(&t);
     note_gpu_work();
     sync_image(cmd_, t.image, {t.aspect, hint.mip, 1, hint.layer, 1}, prior_writes, transfer_read);
-    copy.record(cmd_, a);
+    copy.order = entry->second;
+    copy.record(cmd_, a, fault_history_.current(), true);
     sync_memory(cmd_, transfer_read, later_access); // later writes must not overtake this read
     sync_memory(cmd_, transfer_write, {VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT});
     slot.fence_copy = {t.serial, t.content_version, entry->second, hint.mip, hint.layer, a.data};
@@ -14691,7 +14720,7 @@ bool Executor::publish_fence_copy(TexelReadback& copy, bool& used) {
         const auto t0 = std::chrono::steady_clock::now();
         const VkResult wr = vkWaitForFences(vk()->device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
         if (wr != VK_SUCCESS) {
-            if (wr == VK_ERROR_DEVICE_LOST) report_device_lost("publish_fence_copy");
+            if (wr == VK_ERROR_DEVICE_LOST) report_device_lost("publish_fence_copy", slot.submit);
             return false;
         }
         const auto t1 = std::chrono::steady_clock::now();
@@ -15046,7 +15075,8 @@ bool Executor::publish_virtual_pool(void* key, Texture* only, Visibility visibil
     return true;
 }
 
-void Executor::TexelReadback::record(VkCommandBuffer cmd, const Staging::Alloc& allocation) {
+void Executor::TexelReadback::record(VkCommandBuffer cmd, const Staging::Alloc& allocation, fault::Submission& trace,
+                                     bool fence_copy) {
     data = allocation.data;
     const auto& t = *texture;
     const auto& lv = t.layout.levels[region.level];
@@ -15059,6 +15089,10 @@ void Executor::TexelReadback::record(VkCommandBuffer cmd, const Staging::Alloc& 
     copy.imageExtent = {std::min(box.width * t.layout.block_w, lv.width - x),
                         std::min(box.height * t.layout.block_h, lv.height - y), box.depth};
     vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, allocation.buffer, 1, &copy);
+    trace.record('R', t.serial, t.content_version, order, layer_bytes * region.layers,
+                 region.level, region.layer, region.layers, fence_copy);
+    const auto& extent = copy.imageExtent;
+    trace.bind('R', extent.depth, (uint64_t{extent.width} << 32) | extent.height, t.vk_format);
 }
 
 void Executor::TexelReadback::publish() const {
@@ -15099,7 +15133,7 @@ bool Executor::readback_texels(std::vector<TexelReadback>& copies, bool defer) {
                 note_gpu_work();
                 sync_memory(cmd_, prior_writes, transfer_read);
             }
-            copy.record(cmd_, a);
+            copy.record(cmd_, a, fault_history_.current(), false);
             bytes += size;
         }
         sync_memory(cmd_, transfer_write, {VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT});
@@ -15118,7 +15152,7 @@ bool Executor::readback_texels(std::vector<TexelReadback>& copies, bool defer) {
         const bool same_submit = submitted_.load() == previous;
         const VkResult wr = same_submit ? VK_ERROR_UNKNOWN : vkWaitForFences(vk()->device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
         if (same_submit || wr != VK_SUCCESS) {
-            if (wr == VK_ERROR_DEVICE_LOST) report_device_lost("readback_texels");
+            if (wr == VK_ERROR_DEVICE_LOST) report_device_lost("readback_texels", slot.submit);
             if (device_lost()) {
                 static std::atomic<uint64_t> lost_logs{0};
                 const uint64_t n = lost_logs.fetch_add(1, std::memory_order_relaxed) + 1;

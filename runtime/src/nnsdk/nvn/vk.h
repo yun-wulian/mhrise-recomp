@@ -63,8 +63,8 @@ VkContext* vk();
 const char* vk_result_name(VkResult r);
 
 bool device_lost();
-using DeviceLostReporter = void (*)(const char* where, const uint64_t* fault_addrs, size_t addr_count);
+using DeviceLostReporter = void (*)(const char* where, uint64_t submit, const uint64_t* fault_addrs, size_t addr_count);
 void set_device_lost_reporter(DeviceLostReporter reporter);
-void report_device_lost(const char* where);
+void report_device_lost(const char* where, uint64_t submit = 0);
 
 }  // namespace nvn

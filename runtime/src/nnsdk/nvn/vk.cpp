@@ -616,7 +616,7 @@ void set_device_lost_reporter(DeviceLostReporter reporter) {
     g_device_lost_reporter.store(reporter, std::memory_order_release);
 }
 
-void report_device_lost(const char* where) {
+void report_device_lost(const char* where, uint64_t submit) {
     g_device_lost.store(true, std::memory_order_release);
     if (g_device_lost_reported.exchange(true, std::memory_order_acq_rel)) return;
     NVN_LOG("=== VK_ERROR_DEVICE_LOST (%s) ===\n", where ? where : "?");
@@ -681,7 +681,7 @@ void report_device_lost(const char* where) {
     }
 #endif
     if (DeviceLostReporter fn = g_device_lost_reporter.load(std::memory_order_acquire))
-        fn(where, fault_addrs.empty() ? nullptr : fault_addrs.data(), fault_addrs.size());
+        fn(where, submit, fault_addrs.empty() ? nullptr : fault_addrs.data(), fault_addrs.size());
     fflush(stdout);
 }
 
