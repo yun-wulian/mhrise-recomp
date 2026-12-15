@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x=1) in;
+layout(std430, binding=0) writeonly buffer Arguments { uint words[]; };
+void main() {
+    uint arg = 0x5035acu / 4u + gl_GlobalInvocationID.x * 64u;
+    words[arg] = 3;
+    words[arg + 1] = 1;
+    words[arg + 2] = 0;
+    words[arg + 3] = 0;
+    words[arg + 4] = 0;
+    if (gl_GlobalInvocationID.x == 0) words[0x504cf4u / 4u] = 1;
+}

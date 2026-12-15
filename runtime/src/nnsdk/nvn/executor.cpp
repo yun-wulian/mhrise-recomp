@@ -46,6 +46,7 @@
 #include "nnsdk/nvn/astc.h"
 #include "nnsdk/nvn/bcn.h"
 #include "nnsdk/nvn/device_loss_trace.h"
+#include "nnsdk/nvn/indirect_shadow.h"
 #include "nnsdk/nvn/resource_access.h"
 #include "nnsdk/nvn/texture_view.h"
 #include "nnsdk/nvn/driver_pipeline_cache.h"
@@ -776,8 +777,14 @@ uint64_t astc_disk_hash(const uint8_t* p, size_t size) {
 }
 
 uint64_t vertex_hash(const uint8_t* p, size_t size) {
-    if (size > kDigestChunk) return fingerprint::sampled<2048, 256>(p, size, prefetch_hashes());
+    if (size > kDigestChunk) return fingerprint::sampled<kSampleStep, kSampleTail>(p, size, prefetch_hashes());
     return level_chunk_hash(p, size);
+}
+
+// The same sampled stripes as range_hash, using the vertex cache's SIMD path.
+uint64_t overlay_hash(const uint8_t* p, size_t size) {
+    static_assert(kFullRangeHash == kDigestChunk && kSampleWidth == XXH_STRIPE_LEN);
+    return size > kFullRangeHash ? vertex_hash(p, size) : range_hash(p, size);
 }
 
 // Layer-major subresource order, shared by upload and the full-content checks.
@@ -2297,6 +2304,7 @@ private:
         uint64_t written = 0, readback_submit = 0, written_back = 0;
         uint64_t device_update = 0;  // includes copies and patches that do not request guest writeback
         uint64_t revision = 0;  // distinguishes writes even within one Vulkan submission
+        IndirectShadow* indirect = nullptr;  // owned by indirect_shadows_ until retirement
         VkBuffer readback = VK_NULL_HANDLE;
         VkDeviceSize readback_offset = 0;
         uint8_t* readback_data = nullptr;
@@ -2399,6 +2407,9 @@ private:
     int readback_cur_ = 0;
     std::atomic<uint64_t> prof_written_back_{0};
     std::map<uint64_t, Overlay> overlays_;
+    std::map<uint64_t, IndirectShadow> indirect_shadows_;
+    void refresh_indirect_args();
+    const Overlay* indirect_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset, const cmd::Draw* draw = nullptr);
     // Espejos en la GPU de buffers grandes que los shaders solo leen. MH Rise lee por frame SSBO de 24 y 18 MB que casi
     // no cambian (una página de 64 KB por frame en uno, nada en el otro) y se copiaban enteros al staging en cada draw
     // o compute que los enlazaba (~10 veces por frame, 270 MB); además, pasados los 16 MB de un trozo de staging se
@@ -2634,6 +2645,7 @@ private:
     void note_erase(uint64_t start, const Overlay& o);
     // lost = false: lo suyo ya está en otro overlay (una unión lo copió): ni se cuenta ni se dice que se pierde.
     std::map<uint64_t, Overlay>::iterator erase_overlay(std::map<uint64_t, Overlay>::iterator it, bool lost = true) {
+        if (it->second.indirect) indirect_shadows_.erase(it->first);
         {
             std::lock_guard lock(wb_mutex_);
             wb_state_.erase(it->first);
@@ -2706,7 +2718,7 @@ private:
     uint64_t prof_overlay_new_bytes_ = 0, prof_overlay_reused_bytes_ = 0;
     uint64_t prof_compactions_ = 0, prof_compact_wait_us_ = 0, prof_compact_copy_us_ = 0;
     // Overlay que contiene [address, address+size), con el desplazamiento de address en su buffer.
-    const Overlay* find_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset);
+    Overlay* find_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset);
     // DEPURACIÓN (watch_nan): el overlay que toca [address, address + size) sin contenerlo entero (llamar si
     // find_overlay falló), o nullptr.
     const std::pair<const uint64_t, Overlay>* partial_overlay(uint64_t address, uint64_t size);
@@ -3614,6 +3626,14 @@ void Executor::compact_overlays() {
         filter_overlay(k.address, o.size, +1);
         restored++;
     }
+    for (auto it = indirect_shadows_.begin(); it != indirect_shadows_.end();) {
+        auto restored_overlay = overlays_.find(it->first);
+        if (restored_overlay == overlays_.end()) it = indirect_shadows_.erase(it);
+        else {
+            restored_overlay->second.indirect = &it->second;
+            ++it;
+        }
+    }
     for (auto it = provenance_.begin(); it != provenance_.end();)  // DEPURACIÓN (watch_nan)
         it = overlays_.count(it->first) ? std::next(it) : provenance_.erase(it);
     {  // el estado de devolución de los que no se conservaron: hasta entregar lo que tengan pendiente
@@ -4169,7 +4189,7 @@ void Executor::deliver_write_backs(uint64_t up_to) {
                 auto& pd = prof_delivered_[w.address];
                 pd.first = w.size, pd.second += w.size;
             }
-            delivered_hash_[w.address] = range_hash(game, w.size);
+            delivered_hash_[w.address] = overlay_hash(game, w.size);
             continue;
         }
         bool opened = false, cpu_rewrote = false;
@@ -4209,7 +4229,7 @@ void Executor::deliver_write_backs(uint64_t up_to) {
         if (cpu_rewrote)
             delivered_hash_.erase(w.address);
         else if (opened)
-            delivered_hash_[w.address] = range_hash(game, w.size);
+            delivered_hash_[w.address] = overlay_hash(game, w.size);
     }
     pending_wb_.resize(keep);
     if (wb_orphans_) {  // los de overlays que la compactación no conservó, cuando ya no les queda nada que entregar
@@ -4383,6 +4403,7 @@ bool Executor::run(const std::vector<const CommandList*>& lists, const FlushedRa
     mark_uma_submit_writes(lists);
     begin();
     for (const auto& [start, end] : flushed) flush_mapped(start, end - start);
+    if (!indirect_shadows_.empty()) refresh_indirect_args();
     drain_texel_writes();
     apply_astc_results();
     mirrors_dirty_by_cmd_ = false;
@@ -9585,7 +9606,7 @@ void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
         }
     }
     if (d.indirect && exact_args.empty()) {
-        if (const Overlay* o = find_overlay(d.indirect, args_size, &gpu_args_offset)) {
+        if (const Overlay* o = indirect_overlay(d.indirect, args_size, &gpu_args_offset, &d)) {
             gpu_args = o->buffer;
             if (o->data) args_host = o->data + (gpu_args_offset - o->offset);
         } else if (!gather_overlays(d.indirect, args_size, &gpu_args, &gpu_args_offset, &args_host)) {
@@ -9610,7 +9631,7 @@ void Executor::draw(const cmd::Draw& in, const char* feedback_retry) {
     if (multi) {
         if (!exact_args.empty()) {
             multi_draws = exact_count;
-        } else if (const Overlay* o = find_overlay(d.draw_count, 4, &count_offset)) {
+        } else if (const Overlay* o = indirect_overlay(d.draw_count, 4, &count_offset)) {
             // Without draw-indirect-count, a count no GPU work wrote is the game's own, set on the CPU: read from its
             // memory (below, exactly) rather than drawing every draw up to max_draws
             if (o->writers || !count_fallback) {
@@ -10858,7 +10879,14 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
 }
 
 bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
-    if (watch_overlays_ && o.watched) {  // vigilado: sin páginas escritas por la CPU desde la última revisión, sigue igual
+    if (o.indirect && o.indirect->watchable && !watch_overlays_) {
+        // Use the existing physical-page tickets to avoid a sparse scan of
+        // an entire arena when no CPU address (including aliases) wrote it.
+        overlay_watch_runs_.clear();
+        const auto state = nnsdk::watch::collect_blocks(address, o.size, o.watch_keys, overlay_watch_runs_);
+        if (state == nnsdk::watch::BlockResult::silent ||
+            (state == nnsdk::watch::BlockResult::collected && overlay_watch_runs_.empty())) return true;
+    } else if (watch_overlays_ && o.watched) {  // vigilado: sin páginas escritas por la CPU desde la última revisión, sigue igual
         overlay_watch_runs_.clear();
         nnsdk::watch::collect(address, o.size, o.watch_keys, &overlay_watch_runs_);
         if (overlay_watch_runs_.empty()) {
@@ -10872,7 +10900,7 @@ bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
         o.watched = true;
     }
     const auto prof_t0 = prof_now();
-    const bool same = range_hash(reinterpret_cast<const uint8_t*>(address), o.size) == o.cpu_hash;
+    const bool same = overlay_hash(reinterpret_cast<const uint8_t*>(address), o.size) == o.cpu_hash;
     if (prof_timing_) {
         fine_.ov_hashes++;
         fine_.ov_hash_bytes += o.size;
@@ -10880,15 +10908,72 @@ bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
     }
     if (same) return true;
     std::lock_guard lock(wb_mutex_);
-    const uint64_t now = range_hash(reinterpret_cast<const uint8_t*>(address), o.size);
+    const uint64_t now = overlay_hash(reinterpret_cast<const uint8_t*>(address), o.size);
     if (now == o.cpu_hash) return true;
     auto it = delivered_hash_.find(address);
-    if (it == delivered_hash_.end() || it->second != now) return false;
+    if (it == delivered_hash_.end() || it->second != now) {
+        // A caller may retry this check before erasing the overlay. A ticket
+        // for the rejected contents cannot validate that retry.
+        if (o.indirect) o.watch_keys.clear();
+        return false;
+    }
     o.cpu_hash = now;  // lo entregamos nosotros: la GPU sigue mandando
     return true;
 }
 
-const Executor::Overlay* Executor::find_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset) {
+const Executor::Overlay* Executor::indirect_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset,
+                                                    const cmd::Draw* draw) {
+    auto* o = find_overlay(address, size, offset);
+    if (!o) return nullptr;
+    const uint64_t base = address - (*offset - o->offset);
+    if (o->size > kFullRangeHash && !write_back_on_ && !o->cpu_reads && patch_overlays_ && !(base & 3)) {
+        if (!o->indirect) {
+            o->indirect = &indirect_shadows_.try_emplace(base, o->size).first->second;
+            o->indirect->watchable = nnsdk::watch::watchable(base, o->size);
+        }
+        const bool multi = draw && draw->draw_count;
+        o->indirect->observe(reinterpret_cast<const uint8_t*>(base), address - base, size,
+                             multi ? draw->stride : 0, multi ? (draw->index_type < 0 ? 16 : 20) : 0);
+    }
+    return o;
+}
+
+// Apply direct CPU changes before this submission's producers run. Reads of
+// mapped writebacks have a separate ownership protocol in deliver_write_backs.
+void Executor::refresh_indirect_args() {
+    bool changed = false;
+    for (auto it = indirect_shadows_.begin(); it != indirect_shadows_.end();) {
+        const uint64_t base = it->first;
+        auto entry = overlays_.find(base);
+        uint64_t pool = 0, bytes = 0;
+        if (entry == overlays_.end() || write_back_on_ || entry->second.cpu_reads || !patch_overlays_ ||
+            !pool_range(base, &pool, &bytes) || entry->second.size > bytes - (base - pool)) {
+            if (entry != overlays_.end()) entry->second.indirect = nullptr;
+            it = indirect_shadows_.erase(it);
+            continue;
+        }
+        Overlay& o = entry->second;
+        if (deferred_submit_.load(std::memory_order_acquire) && touches_deferred(base, o.size)) {
+            ++it;
+            continue;
+        }
+        const auto* guest = reinterpret_cast<const uint8_t*>(base);
+        it->second.changes(guest, [&](size_t offset, size_t size, const uint8_t* words) {
+            if (!changed) {
+                barrier();
+                changed = true;
+            }
+            note_gpu_work();
+            vkCmdUpdateBuffer(cmd_, o.buffer, o.offset + offset, size, words);
+            o.revision = ++overlay_revision_;
+            o.device_update = submitted_.load(std::memory_order_relaxed) + 1;
+        });
+        ++it;
+    }
+    if (changed) barrier();
+}
+
+Executor::Overlay* Executor::find_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset) {
     if (overlays_.empty() || !address || !overlay_filter_[overlay_slot(address >> 16)]) return nullptr;
     auto it = overlays_.upper_bound(address);
     if (it == overlays_.begin()) return nullptr;
@@ -11482,7 +11567,7 @@ bool Executor::materialize_index_parameters(cmd::Draw& draw, size_t bytes, std::
     auto source = [&](uint64_t address, size_t size, const uint8_t*& host) {
         VkBuffer buffer{};
         VkDeviceSize offset = 0;
-        if (const Overlay* overlay = find_overlay(address, size, &offset)) {
+        if (const Overlay* overlay = indirect_overlay(address, size, &offset, address == draw.indirect ? &draw : nullptr)) {
             host = overlay->data + (offset - overlay->offset);
             needs_wait |= overlay->device_update > index_params_visible_;
         } else {
@@ -12051,7 +12136,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         po.data = pa.data + pskew;
         po.size = pc.size;
         po.slot_offset = pa.offset, po.slot_size = piece_slot, po.slot_data = pa.data;
-        po.cpu_hash = range_hash(reinterpret_cast<const uint8_t*>(pc.start), pc.size);
+        po.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(pc.start), pc.size);
         po.checked = submit_index_;
         po.writers = pc.writers;
         po.producer = pc.producer;
@@ -12082,7 +12167,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         o.data = a.data + skew;
         o.size = size;
         o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
-        o.cpu_hash = range_hash(reinterpret_cast<const uint8_t*>(address), size);
+        o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(address), size);
         o.checked = submit_index_;
         o.writers = writers;  // sigue siendo de la GPU (otra unión, compactación)
         o.written = written;
@@ -12182,7 +12267,7 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
     o.size = size;
     o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
     filter_overlay(address, size, +1);
-    o.cpu_hash = range_hash(reinterpret_cast<const uint8_t*>(address), size);
+    o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(address), size);
     o.checked = submit_index_;
     *offset = o.offset;
     if (vigilar_nan_) {  // DEPURACIÓN: quién lo crea y lo que copia de la memoria del juego
@@ -12747,6 +12832,7 @@ void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t 
     o.revision = ++overlay_revision_;
     o.device_update = submitted_.load(std::memory_order_relaxed) + 1;
     const uint64_t start = it->first;
+    if (o.indirect) o.indirect->acknowledge(reinterpret_cast<const uint8_t*>(start), address - start, size);
     split_why_ = "parche de overlay (escritura de la CPU)";
     if (hunt_.start_ns) {
         ++hunt_.overlay_patches;
@@ -12775,7 +12861,8 @@ void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t 
         if (auto w = wb_state_.find(start); w != wb_state_.end() && w->second.base.size() == o.size)
             memcpy(w->second.base.data() + (address - start), reinterpret_cast<const void*>(address), size);
         delivered_hash_.erase(start);
-        o.cpu_hash = range_hash(reinterpret_cast<const uint8_t*>(start), o.size);
+        if (touches_range_hash(o.size, address - start, size))
+            o.cpu_hash = overlay_hash(reinterpret_cast<const uint8_t*>(start), o.size);
     }
     o.checked = submit_index_;
     if (vigilar_nan_) {  // DEPURACIÓN
@@ -12804,7 +12891,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     VkBuffer gpu_groups = VK_NULL_HANDLE;
     VkDeviceSize gpu_groups_offset = 0;
     if (v.indirect) {
-        if (const Overlay* o = find_overlay(v.indirect, 12, &gpu_groups_offset)) gpu_groups = o->buffer;
+        if (const Overlay* o = indirect_overlay(v.indirect, 12, &gpu_groups_offset)) gpu_groups = o->buffer;
         const auto* a = reinterpret_cast<const uint32_t*>(v.indirect);
         if (!gpu_groups) x = a[0], y = a[1], z = a[2];
         static int logged_source = 0;
