@@ -71,7 +71,8 @@ thread_local bool t_cache_only = false, t_cache_missed = false;
 // 3: butterflies by 1..3 in pixel shaders become quad swaps (runtime/eden: EmitShuffleButterfly).
 // 4: Options::warp_barriers.
 // 5: those quad swaps also where the other subgroup operations are off (ARM's driver).
-constexpr uint32_t kKeyVersion = 5;
+// 6: tessellation control outputs always have an invocation ID.
+constexpr uint32_t kKeyVersion = 6;
 
 // <datos>/spirv.bin: se empieza a leer con el primer programa del juego, bastante antes de su primer draw.
 // <datos>/no_spirv_cache al arrancar: sin fichero (y, en vivo, sin buscar ni guardar: se traduce todo como antes).
