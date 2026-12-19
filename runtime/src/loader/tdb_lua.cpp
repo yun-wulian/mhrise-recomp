@@ -1,6 +1,7 @@
 #include "loader/tdb_lua.h"
 #include "adaptive_gui.h"
 #include "loader/hud_layout.h"
+#include "loader/mod_sound.h"
 #include "loader/application_lua.h"
 #include "loader/class_injector.h"
 #include "loader/imports.h"
@@ -549,6 +550,7 @@ bool initialize_resident(const Module &main, const fs::path &directory,
   mod_lua::open_imgui(L);
   mod_lua::open_values(L);
   mod_lua::open_data(L, directory.parent_path(), resident_roots);
+  mod_lua::add_sound_player(L, directory.parent_path());
   lua_getglobal(L, "package");
   const auto &roots = resident_roots;
   std::string search;
