@@ -149,6 +149,7 @@ final class SettingsMenu {
             b.setBackground(plate(on ? 0xFF3E2616 : ROW, on ? 2 : 1, 2));
             b.setOnClickListener(v -> {
                 section = k;
+                questsOpen = false;
                 build();
                 scroll.scrollTo(0, 0);
             });
@@ -1890,7 +1891,21 @@ final class SettingsMenu {
                 }));
     }
 
+    private boolean questsOpen;
+    private String questPack;
+
+    void showQuests() {
+        section = 10;
+        questsOpen = true;
+        build();
+        show();
+    }
+
     private void buildMods() {
+        if (questsOpen && folder != null) {
+            buildQuests();
+            return;
+        }
         header(tr("Mods", "MOD"));
         if (GameActivity.luaBuild(activity)) {
             action(tr("MOD UI", "MOD 界面"), tr("Open script controls.", "打开 MOD 脚本的控制界面。"), () -> {
@@ -1959,6 +1974,22 @@ final class SettingsMenu {
                     })));
         }
 
+        if (GameActivity.luaBuild(activity)) {
+            header(tr("Custom quests", "自定义任务"));
+            List<QuestPacks.Pack> packs = QuestPacks.list(folder);
+            int quests = 0, on = 0;
+            for (QuestPacks.Pack p : packs)
+                for (QuestPacks.Quest q : p.quests) {
+                    quests++;
+                    if (p.on && q.on) on++;
+                }
+            action(tr("Quest Loader", "任务加载器"),
+                    packs.isEmpty() ? tr("Custom quests made for Quest Loader (.json files), added from the files, an archive or a "
+                            + "folder. None yet.", "为 Quest Loader 制作的自定义任务（.json 文件），可从文件、压缩包或文件夹添加。目前没有。")
+                            : quests + tr(" quest(s) in ", " 个任务，") + packs.size() + tr(" pack(s), ", " 个任务包，") + on + tr(" on.", " 个已开启。"),
+                    () -> openQuests(null));
+        }
+
         String buildId = ModFiles.buildId(folder);
         header(tr("Cheats", "金手指"));
         note(buildId != null
@@ -1993,6 +2024,104 @@ final class SettingsMenu {
     }
 
     // ---- rows -----------------------------------------------------------------------------------------------------------
+
+    private void openQuests(String pack) {
+        questsOpen = true;
+        questPack = pack;
+        build();
+        scroll.scrollTo(0, 0);
+    }
+
+    // Quests load with the scripts: the runtime reloads them in place, else (no runtime yet) the next start does
+    private void questsChanged() {
+        activity.modsChanged(false, true);
+        build();
+    }
+
+    // Mods & cheats → Custom quests (QuestPacks): the packs, or one pack's quests
+    private void buildQuests() {
+        List<QuestPacks.Pack> packs = QuestPacks.list(folder);
+        QuestPacks.Pack open = null;
+        for (QuestPacks.Pack p : packs)
+            if (p.name.equals(questPack)) open = p;
+        if (open != null) {
+            buildQuestPack(open);
+            return;
+        }
+        questPack = null;
+        action(tr("‹ Back to mods", "‹ 返回 MOD"), tr("Mods & cheats.", "MOD 与金手指。"), () -> {
+            questsOpen = false;
+            build();
+            scroll.scrollTo(0, 0);
+        });
+        header(tr("Custom quests", "自定义任务"));
+        if (activity.restartPending)
+            action(tr("Restart to apply your changes", "重启以应用更改"),
+                    tr("The scripts aren't running yet, so the quests load when the game starts.", "脚本尚未运行，任务将在游戏启动时加载。"), this::askRestart);
+        note(tr("Import a quest pack, then enable individual quests. Quests bundled with mods follow the mod's switch.",
+                "导入任务包后可单独开关任务。MOD 自带的任务跟随 MOD 启停。"));
+        flag(tr("Quest Loader in the MOD UI", "MOD 界面中的 Quest Loader"),
+                tr("Manage and export quests in the MOD UI. Restart to apply.",
+                        "在 MOD 界面管理和导出任务，重启后生效。"),
+                "no_quest_loader_ui", true);
+        String[] from = {tr("From files or an archive", "从文件或压缩包"), tr("From a folder", "从文件夹")};
+        action(tr("Add quests", "添加任务"),
+                tr("Select JSON files, a ZIP, 7z, RAR or TAR archive, or a folder with spawn files.",
+                        "选择 JSON 文件、ZIP、7z、RAR、TAR 压缩包或含刷怪点文件的目录。"),
+                () -> dropDown(tr("Add quests", "添加任务"), from, -1, i -> {
+                    dialog.dismiss();
+                    activity.importQuests(i == 1);
+                }));
+        java.util.Map<Long, List<String>> clashes = QuestPacks.clashes(packs);
+        for (java.util.Map.Entry<Long, List<String>> e : clashes.entrySet())
+            note(tr("Quest ", "任务 ") + e.getKey() + tr(" is in ", " 同时存在于 ") + android.text.TextUtils.join(", ", e.getValue())
+                    + tr(": only one of them reaches the counter. Turn the others off.", "：只有一个会出现在柜台，请关闭其他。"));
+        if (packs.isEmpty()) note(tr("No quest packs yet.", "尚无任务包。"));
+        for (QuestPacks.Pack p : packs) {
+            int on = 0;
+            for (QuestPacks.Quest q : p.quests) if (q.on) on++;
+            String what = p.quests.size() + tr(" quest(s), ", " 个任务，") + on + tr(" on", " 个开启")
+                    + (p.spawns > 0 ? ", " + p.spawns + tr(" spawn file(s)", " 个刷怪点文件") : "");
+            toggle(p.name, what + tr(". Turns the whole pack on or off.", "。开启或关闭整个任务包。"), () -> p.on ? 1 : 0, v -> {
+                if (!QuestPacks.setOn(p, v != 0))
+                    android.widget.Toast.makeText(activity, tr("Couldn't rename ", "无法重命名 ") + p.dir.getName(),
+                            android.widget.Toast.LENGTH_LONG).show();
+                questsChanged();
+            });
+            action(tr("    Quests in ", "    任务包内容：") + p.name, tr("Each quest on or off, or remove the pack.", "单独开启或关闭任务，或移除任务包。"),
+                    () -> openQuests(p.name));
+        }
+    }
+
+    private void buildQuestPack(QuestPacks.Pack p) {
+        action(tr("‹ All quest packs", "‹ 全部任务包"), tr("Custom quests.", "自定义任务。"), () -> openQuests(null));
+        header(p.name);
+        if (activity.restartPending)
+            action(tr("Restart to apply your changes", "重启以应用更改"),
+                    tr("The scripts aren't running yet, so the quests load when the game starts.", "脚本尚未运行，任务将在游戏启动时加载。"), this::askRestart);
+        toggle(tr("This pack", "此任务包"), tr("Off: none of its quests or spawns load.", "关闭后其中的任务和刷怪点都不会加载。"),
+                () -> p.on ? 1 : 0, v -> {
+                    if (!QuestPacks.setOn(p, v != 0))
+                        android.widget.Toast.makeText(activity, tr("Could not update pack", "无法更新任务包"),
+                                android.widget.Toast.LENGTH_LONG).show();
+                    questsChanged();
+                });
+        note(p.dir.getPath() + (p.spawns > 0 ? tr(". Spawn files: ", "。刷怪点文件：") + p.spawns + tr(", in spawn/stage.", "，位于 spawn/stage。") : "."));
+        for (QuestPacks.Quest q : p.quests)
+            toggle("[" + q.id + "] " + q.name, q.file.getName(), () -> q.on ? 1 : 0, v -> {
+                if (!QuestPacks.setOn(q, v != 0))
+                    android.widget.Toast.makeText(activity, tr("Couldn't rename ", "无法重命名 ") + q.file.getName(),
+                            android.widget.Toast.LENGTH_LONG).show();
+                questsChanged();
+            });
+        action(tr("Remove this pack", "移除此任务包"), tr("Deletes the pack's folder and its files.", "删除该任务包的目录及其文件。"),
+                () -> dropDown(tr("Delete ", "删除 ") + p.name + "?", new String[] {tr("Keep it", "保留"), tr("Delete it", "删除")}, -1, k -> {
+                    if (k == 1 && QuestPacks.delete(p)) {
+                        questPack = null;
+                        questsChanged();
+                    } else build();
+                }));
+    }
 
     private void header(String title) {
         TextView t = text(title, 18, GOLD, true);
@@ -2252,7 +2381,7 @@ final class SettingsMenu {
         "resolution_432", "resolution_480", "resolution_576", "resolution_648", "resolution_720", "shadow_cache",
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
         "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
-        "hud_layout", "hud_parts_editing", "cpu_profile",
+        "hud_layout", "hud_parts_editing", "cpu_profile", "no_quest_loader_ui",
     };
 
     private boolean has(String name) {

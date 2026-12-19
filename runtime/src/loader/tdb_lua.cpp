@@ -2,6 +2,7 @@
 #include "adaptive_gui.h"
 #include "loader/hud_layout.h"
 #include "loader/mod_sound.h"
+#include "loader/quest_loader.h"
 #include "loader/application_lua.h"
 #include "loader/class_injector.h"
 #include "loader/imports.h"
@@ -21,6 +22,7 @@
 #include <set>
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <jni.h>
@@ -350,6 +352,7 @@ struct PlayerProbe {
   Tdb tdb;
   fs::path script, request;
   uint32_t manager_id, player_id;
+  std::atomic<int64_t> retry_reload_ms{0};
   std::atomic<unsigned> pending{
       0}; // bit 0: player probe; bit 1: yun data probe
 
@@ -523,6 +526,25 @@ bool load_scripts(lua_State *L, const fs::path &directory) {
       report(("Loaded " + path.filename().string()).c_str());
     }
   };
+  if (resident_frame && directory.filename() == "autorun") {
+    const auto hooks = mod_lua::checkpoint();
+    const auto events = mod_lua::event_checkpoint(L);
+    mod_lua::set_loading_script("quest_loader");
+    std::string message;
+    try {
+      ok = mod_lua::load_quests(L, directory.parent_path(), message);
+    } catch (const std::exception &e) {
+      ok = false;
+      message = std::string("Quest Loader: ") + e.what();
+    }
+    mod_lua::set_loading_script({});
+    if (!ok) {
+      mod_lua::rollback(L, hooks);
+      mod_lua::rollback_events(L, events);
+      mod_lua::script_error(message);
+    }
+    if (!message.empty()) report(message.c_str(), !ok);
+  }
   if (adaptive_gui_aspect > 0 && resident_frame && directory.filename() == "autorun")
     load("adaptive_gui.lua", [&] {
       const int status = luaL_loadbufferx(L, kAdaptiveGui, sizeof(kAdaptiveGui) - 1,
@@ -639,6 +661,10 @@ size_t prepare_player_probe(const Module &main, const fs::path &directory) {
     return 0;
   }
 }
+static int64_t reload_clock_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 void poll_player_request() {
   if (!player_probe)
     return;
@@ -647,10 +673,12 @@ void poll_player_request() {
   if (unlink((player_probe->request.parent_path() / "yun.request").c_str()) ==
       0)
     player_probe->pending.fetch_or(2);
-  if (unlink(
-          (player_probe->request.parent_path() / "reload.request").c_str()) ==
-      0)
+  auto retry = player_probe->retry_reload_ms.load();
+  if (unlink((player_probe->request.parent_path() / "reload.request").c_str()) == 0 ||
+      (retry && reload_clock_ms() >= retry)) {
+    player_probe->retry_reload_ms.store(0);
     player_probe->pending.fetch_or(4);
+  }
   if (unlink(
           (player_probe->request.parent_path() / "config.request").c_str()) ==
       0)
@@ -703,6 +731,12 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
       if (mod_lua::native_hooks_in_flight() ||
           (resident_vm && lua_getstack(resident_vm.get(), 0, &activation))) {
         p.pending.fetch_or(pending);
+        return;
+      }
+      if (resident_vm && mod_lua::defer_quest_reset(resident_vm.get())) {
+        // Don't remove a pack's quests or spawn hooks during a hunt.
+        p.retry_reload_ms.store(reload_clock_ms() + 1000);
+        if (pending & ~4u) p.pending.fetch_or(pending & ~4u);
         return;
       }
       auto dir = p.script.parent_path();
@@ -811,8 +845,11 @@ bool run_tdb_autorun(Module &main, const fs::path &directory, double adaptive_as
     auto roots = mod_lua::framework_roots(directory.parent_path());
     adaptive_gui_aspect = adaptive_aspect;
     if (adaptive_aspect <= 0 && !nnsdk::ini::on("object_explorer") && !nnsdk::ini::on("hud_layout") &&
+        !mod_lua::has_quest_packs(directory.parent_path()) &&
         std::none_of(roots.begin(), roots.end(), [](const auto &r) {
-          return fs::is_directory(r / "autorun") || fs::is_directory(r / "classinjector");
+          return fs::is_directory(r / "autorun") || fs::is_directory(r / "classinjector") ||
+                 fs::is_directory(r / "quests") || fs::is_directory(r / "data/quests") ||
+                 fs::is_regular_file(r / "data/quest_icon_mappings.json");
         })) {
       report("No autorun directory");
       return false;

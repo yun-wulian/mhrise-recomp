@@ -622,7 +622,9 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         if (!luaBuild(this)) return false;
         File folder = SettingsMenu.gameFolder(this);
         if (folder == null) return false;
-        if (new Ini(folder).on("object_explorer")) return true;
+        Ini ini = new Ini(folder);
+        if (ini.on("object_explorer")) return true;
+        if (!ini.on("no_quest_loader_ui") && QuestPacks.any(folder)) return true;
         if (new File(folder, "reframework/autorun").isDirectory()) return true;
         try {
             for (ModFiles.Mod m : ModFiles.list(folder))
@@ -657,6 +659,51 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
                 .putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/x-zip-compressed",
                         "application/octet-stream"});
         start(i, IMPORT_LAYOUT);
+    }
+
+    private static final int QUEST_FILES = 56, QUEST_FOLDER = 57;
+
+    // Settings → Mods & cheats → Custom quests: quest files or archives (one or several), or a folder (QuestPacks)
+    void importQuests(boolean folder) {
+        if (folder) start(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), QUEST_FOLDER);
+        else start(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), QUEST_FILES);
+    }
+
+    private void questsPicked(int request, Intent result) {
+        File data = SettingsMenu.gameFolder(this);
+        java.util.List<Uri> uris = new java.util.ArrayList<>();
+        if (result != null) {
+            if (result.getClipData() != null)
+                for (int i = 0; i < result.getClipData().getItemCount(); i++) uris.add(result.getClipData().getItemAt(i).getUri());
+            else if (result.getData() != null) uris.add(result.getData());
+        }
+        if (uris.isEmpty() || data == null) {
+            new SettingsMenu(this, controls).showQuests();
+            return;
+        }
+        boolean zh = MenuLanguage.usesChinese(this);
+        Toast.makeText(this, zh ? "正在添加任务…" : "Adding quests…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String done;
+            boolean success = false;
+            try {
+                done = (zh ? "已添加任务：" : "Quests added: ") + (request == QUEST_FOLDER
+                        ? QuestPacks.importFolder(getContentResolver(), uris.get(0), data)
+                        : QuestPacks.importFiles(getContentResolver(), uris, data));
+                success = true;
+            } catch (java.io.IOException | RuntimeException e) {
+                done = (zh ? "添加任务失败：" : "Could not add quests: ") + e.getMessage();
+            }
+            final String msg = done;
+            final boolean added = success;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (added) modsChanged(false, true);  // (the scripts reload with them, when they're running)
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                new SettingsMenu(this, controls).showQuests();
+            });
+        }, "QuestImport").start();
     }
 
     // Settings → Mods & cheats: a mod's zip or a cheat file, copied into the mods folder (ModFiles), then the menu again
@@ -908,6 +955,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
         if (request == IMPORT_MOD || request == IMPORT_CHEATS || request == IMPORT_DRIVER || request == IMPORT_DLL) {
             importInto(request, uri);
+        } else if (request == QUEST_FILES || request == QUEST_FOLDER) {
+            questsPicked(request, result == RESULT_OK ? data : null);
         } else if (request == SAVE_ZIP || request == SAVE_FOLDER || request == CONVERT_ZIP || request == CONVERT_FOLDER
                 || request == LEARN_ZIP || request == LEARN_FOLDER) {
             savePicked(request, uri);

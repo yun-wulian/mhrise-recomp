@@ -28,6 +28,9 @@ public final class ModReloadImportTest {
         Files.createDirectories(ModFiles.modsDir(data.toFile()).toPath());
         String pak = "romfs/re_chunk_000.pak.patch_016.pak";
         var script = install(data, "script", "reframework/autorun/example.lua");
+        var quests = install(data, "quests", "reframework/quests/test.json", "reframework/quests/spawn/stage/s.json");
+        if (!quests.scripts || quests.gameFiles || !QuestPacks.any(data.toFile()))
+            throw new AssertionError("Quest-only mod was not registered");
         var resource = install(data, "resource", pak);
         var mixed = install(data, "mixed", pak, "reframework/data/LuaBoneSystem/model.json");
         if (!script.scripts || script.gameFiles || resource.scripts || !resource.gameFiles ||

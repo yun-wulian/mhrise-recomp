@@ -633,6 +633,24 @@ uintptr_t method_argument(lua_State *L, ReadFrame &f, int index,
   write_scalar(L, index, kind, scratch);
   return 0;
 }
+// A reference field takes a new object the way the game's own stores do: the object gains a reference, the slot
+// swaps atomically, and the one it held loses the field's reference. REFramework does the same, and scripts written
+// for it set arrays and strings into fields.
+void store_reference(lua_State *L, ReadFrame &f, uint32_t type, std::span<uint8_t> bytes, int arg) {
+  slice(bytes, 0, sizeof(uintptr_t));
+  if (reinterpret_cast<uintptr_t>(bytes.data()) % alignof(uintptr_t))
+    throw std::runtime_error("Misaligned reference field");
+  auto value = method_argument(L, f, arg, type, true);
+  auto *slot = reinterpret_cast<uintptr_t *>(bytes.data());
+  if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == value)
+    return;
+  if (value)
+    reinterpret_cast<void (*)(uintptr_t)>(f.main.addr(0x6b43e80))(value);
+  Object old{__atomic_exchange_n(slot, value, __ATOMIC_ACQ_REL), 0, f.main.addr(0x6b44408)};
+  if (old.address)
+    queue_release(old);
+}
+
 // Keep a real managed Object[1] behind each typed ref. The VM then owns both
 // the old and the replacement reference across calls, including aliased slots.
 Object ref_array(lua_State *L, ReadFrame &f, int index) {
@@ -858,6 +876,8 @@ int get_field(lua_State *L, ReadFrame &f, Object obj, std::string_view name,
       engine_context(f);
       if (kind == ValueKind::Struct)
         struct_field(L, f, field.type, bytes, write_arg);
+      else if (kind == ValueKind::Reference || kind == ValueKind::String)
+        store_reference(L, f, field.type, bytes, write_arg);
       else
         write_field_scalar(L, write_arg, kind, bytes);
       return 0;
