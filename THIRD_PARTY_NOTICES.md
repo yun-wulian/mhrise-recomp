@@ -7,6 +7,7 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
 | [Eden](https://git.eden-emu.dev/eden-emu/eden) | Shader recompiler (`src/shader_recompiler`, `src/common`) at commit 060026dc, kept with this project's changes in `runtime/eden` (see its README and LICENSE.txt) | GPL-3.0-or-later |
 | [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) (via Eden) | Frame-generation integration in `runtime/src/nnsdk/nvn/lsfg/` (loads the user's own `Lossless.dll`; no Lossless Scaling code or shaders are included) | GPL-3.0-or-later |
 | [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Upscaling shaders (`runtime/src/nnsdk/nvn/shaders/`, compiled into `spirv.h`) | MIT, Copyright (c) 2021 Advanced Micro Devices, Inc. |
+| [AMD FidelityFX CAS](https://github.com/GPUOpen-Effects/FidelityFX-CAS) | Contrast-adaptive sharpening in `runtime/src/nnsdk/nvn/shaders/filters.comp` | MIT, Copyright (c) 2020 Advanced Micro Devices, Inc. |
 | [Snapdragon Game Super Resolution 1](https://github.com/SnapdragonStudios/snapdragon-gsr) | Single-pass upscaling in `runtime/src/nnsdk/nvn/shaders/sgsr_present.frag` | BSD-3-Clause, Copyright (c) 2025 Qualcomm Innovation Center, Inc. See SGSR-1.txt in the APK licenses. |
 | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | SPIR-V optimizer, built from the copy shipped in the Android NDK | Apache-2.0 (see `runtime/recompiler/LICENSE.SPIRV-Tools`) |
 | [sirit v1.0.5](https://github.com/eden-emulator/sirit/tree/v1.0.5) | SPIR-V emitter used by the shader recompiler | Its source files carry BSD-3-Clause notices. The fork also ships [LICENSE](https://github.com/eden-emulator/sirit/blob/v1.0.5/LICENSE) and [LICENSE.txt](https://github.com/eden-emulator/sirit/blob/v1.0.5/LICENSE.txt). |
@@ -15,6 +16,7 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
 | [Boost](https://www.boost.org/) (headers) | Used by Eden's shader recompiler | BSL-1.0 |
 | Android NDK `native_app_glue` | NativeActivity glue | Apache-2.0 |
 | [Lua](https://www.lua.org/license.html) 5.4.9 | Script runtime for mods | MIT |
+| [klark231/mhrise-recomp](https://github.com/klark231/mhrise-recomp/tree/test-hud) | Display and controller settings, PC resource conversion, Action Sound FX support and the built-in Quest Loader. Prefab handling follows [MHR Port Tool](https://github.com/klark231/mhr-port-tool) and its predecessor by Silver KA. | GPL-3.0-or-later |
 | [Dear ImGui](https://github.com/ocornut/imgui) | MOD UI and HUD | MIT |
 | [FreeType](https://freetype.org/license.html) 2.13.3 | Font rendering for the MOD UI | FreeType Project License (FTL) |
 | [JSON for Modern C++](https://github.com/nlohmann/json) 3.11.3 | Lua mod configuration and data | MIT |
@@ -36,9 +38,10 @@ This repository does not contain or distribute the original game's source code, 
 
 The launcher uses artwork supplied for this fork. The project's GPL grant covers the port code.
 
-AMD FidelityFX FSR 1 license (MIT):
+AMD FidelityFX FSR 1 and CAS license (MIT)
 
 ```
+Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
 Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
