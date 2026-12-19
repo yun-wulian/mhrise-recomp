@@ -66,7 +66,7 @@
 #include "nnsdk/nvn/lsfg/framegen.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/runtime.h"
-#include "nnsdk/nvn/flags.h"
+#include "nnsdk/os.h"
 #include "nnsdk/nvn/formats.h"
 #include "nnsdk/nvn/records_file.h"
 #include "nnsdk/nvn/shaders/spirv.h"
@@ -4949,7 +4949,7 @@ void Executor::apply(const Command& c) {
                     run_stamps_++;
                     slot.stamps.push_back({q, v.address, end ? stamp_extra_ : 0, end});
                 } else {
-                    asm volatile("mrs %0, cntvct_el0" : "=r"(report[1]));
+                    report[1] = static_cast<uint64_t>(nn::os::GetSystemTick().value);
                     if (v.address) before_uma_cpu_write(v.address, sizeof report);
                     memcpy(reinterpret_cast<void*>(v.address), report, sizeof report);
                 }

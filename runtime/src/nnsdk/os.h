@@ -7,6 +7,7 @@
 
 namespace nn::os {
 
+Tick GetSystemTick();
 void SignalEvent(EventType* e);
 void ClearEvent(EventType* e);
 void LockMutex(MutexType* m);

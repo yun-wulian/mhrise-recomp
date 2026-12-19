@@ -32,6 +32,7 @@
 #include "nnsdk/activity.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/os.h"
+#include "nnsdk/tick_source.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/types.h"
 
@@ -1463,7 +1464,7 @@ void SetTlsValue(TlsSlot slot, uintptr_t value) {
     if (slot.inner < kTlsSlotCount) tls_table().values[slot.inner] = value;
 }
 
-// --- Tiempo: el contador virtual de ARM, igual que en la Switch (19.2 MHz en ambas) ---
+// The game assumes Switch ticks even on devices whose ARM counter runs at another rate.
 
 namespace {
 inline uint64_t read_cntvct_ordered() {
@@ -1477,19 +1478,49 @@ inline uint64_t read_cntvct_ordered() {
     }
     return v;
 }
+
+const nnsdk::TickSource& tick_source() {
+    static const auto source = [] {
+        uint64_t reported;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(reported));
+        const bool force_clock = NVN_FLAG("tick_clock");
+        const bool force_counter = NVN_FLAG("tick_counter");
+        int64_t measured = 0;
+        if (!force_clock && !force_counter) {
+            timespec a{}, b{};
+            if (clock_gettime(CLOCK_MONOTONIC_RAW, &a) == 0) {
+                const auto start = read_cntvct_ordered();
+                usleep(20'000);
+                const auto end = read_cntvct_ordered();
+                if (clock_gettime(CLOCK_MONOTONIC_RAW, &b) == 0 && end >= start) {
+                    const int64_t ns = (b.tv_sec - a.tv_sec) * 1'000'000'000LL + b.tv_nsec - a.tv_nsec;
+                    if (ns > 0) measured = static_cast<int64_t>(static_cast<__int128>(end - start) * 1'000'000'000 / ns);
+                }
+            }
+        }
+        auto selected = nnsdk::TickSource::select(reported, measured, force_clock, force_counter);
+        printf("[os] tick: reported %llu Hz, measured %lld Hz, using %s at %lld Hz\n",
+               static_cast<unsigned long long>(reported), static_cast<long long>(measured),
+               selected.use_clock ? "CLOCK_MONOTONIC" : "ARM counter", static_cast<long long>(selected.frequency));
+        return selected;
+    }();
+    return source;
+}
 }  // namespace
 
 Tick GetSystemTick() {
+    if (tick_source().use_clock) return Tick{nnsdk::TickSource::from_ns(now_ns())};
     return Tick{static_cast<int64_t>(read_cntvct_ordered())};
 }
-// El SDK lee CNTPCT_EL0 entre barreras; en Android EL0 solo puede leer el virtual (mismo ritmo).
 Tick GetSystemTickOrdered() {
+    if (tick_source().use_clock) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return Tick{nnsdk::TickSource::from_ns(now_ns())};
+    }
     return Tick{static_cast<int64_t>(read_cntvct_ordered())};
 }
 int64_t GetSystemTickFrequency() {
-    uint64_t f;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    return static_cast<int64_t>(f);
+    return tick_source().frequency;
 }
 TimeSpan ConvertToTimeSpan(Tick tick) {
     __int128 ns = static_cast<__int128>(tick.value) * 1'000'000'000 / GetSystemTickFrequency();
