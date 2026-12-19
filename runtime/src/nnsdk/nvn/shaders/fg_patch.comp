@@ -5,7 +5,7 @@
 // now and moves it by the least-squares answer to where it lines up. Gradients and differences are taken around their
 // patch means: a patch that only got brighter or darker still matches.
 // The start: the best fit of the coarser level's flow at the patch's middle and corners (doubled: its texels are twice
-// these) and no motion; on the coarsest level (flags 2), the best whole-texel offset within +-4 instead.
+// these) and no motion; on the coarsest level (flags 2), the best offset within +-4 instead.
 // Out: (motion in texels, what's left of the mean-normalised difference per texel, 1).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0, r32f) uniform readonly image2D i0;
@@ -23,7 +23,21 @@ const int kCandidates = 6;  // coarser flow at the middle and 4 corners, and no 
 shared vec4 sums[64];
 shared float templ[64];
 shared vec2 starts[1];
-shared float costs[81];  // (the coarsest level's search)
+// Include half-texel offsets around the centre. A short pan between integer samples can otherwise
+// lose to a much longer match one period away on a repeating texture.
+const int kWhole = (2 * kRadius + 1) * (2 * kRadius + 1);
+const int kSearch = kWhole + 4 * 3 * 2 + 4 * 4;  // 121 candidates, at most two per thread
+shared float costs[kSearch];
+
+vec2 offset_for(int c) {
+    if (c < kWhole) return vec2(c % 9 - kRadius, c / 9 - kRadius);
+    c -= kWhole;
+    // Half steps in x, y, or both, inside [-1.5, 1.5] on each axis.
+    float half_step = float(c % 4) - 1.5;
+    if (c < 12) return vec2(half_step, c / 4 - 1);
+    if (c < 24) return vec2(c / 4 - 4, half_step);
+    return vec2(half_step, float((c - 24) / 4) - 1.5);
+}
 
 float t0(ivec2 c) { return imageLoad(i0, clamp(c, ivec2(0), p.src_size - 1)).r; }
 float t1(ivec2 c) { return imageLoad(i1, clamp(c, ivec2(0), p.src_size - 1)).r; }
@@ -68,13 +82,13 @@ void main() {
     // The start
     vec2 u = vec2(0.0);
     if ((p.flags & 2) != 0) {
-        for (int c = int(i); c < 81; c += 64) costs[c] = fit(o, vec2(c % 9 - kRadius, c / 9 - kRadius));
+        for (int c = int(i); c < kSearch; c += 64) costs[c] = fit(o, offset_for(c));
         barrier();
         if (i == 0u) {
             int best = 40;  // (no motion first: on a flat patch every offset ties)
-            for (int c = 0; c < 81; c++)
+            for (int c = 0; c < kSearch; c++)
                 if (costs[c] < costs[best] - 1e-6) best = c;
-            starts[0] = vec2(best % 9 - kRadius, best / 9 - kRadius);
+            starts[0] = offset_for(best);
         }
         barrier();
         u = starts[0];

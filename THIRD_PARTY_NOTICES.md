@@ -6,6 +6,7 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
 |---|---|---|
 | [Eden](https://git.eden-emu.dev/eden-emu/eden) | Shader recompiler (`src/shader_recompiler`, `src/common`) at commit 060026dc, kept with this project's changes in `runtime/eden` (see its README and LICENSE.txt) | GPL-3.0-or-later |
 | [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) (via Eden) | Frame-generation integration in `runtime/src/nnsdk/nvn/lsfg/` (loads the user's own `Lossless.dll`; no Lossless Scaling code or shaders are included) | GPL-3.0-or-later |
+| [Bloodframe](https://github.com/ducvd89/bloodframe) | Motion vector median filtering and HUD detection in the built-in generator, adapted via klark231/mhrise-recomp | MIT, Copyright (c) 2025 lsfg-vk, Copyright (c) 2026 Cid (ducvd89) |
 | [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Upscaling shaders (`runtime/src/nnsdk/nvn/shaders/`, compiled into `spirv.h`) | MIT, Copyright (c) 2021 Advanced Micro Devices, Inc. |
 | [AMD FidelityFX CAS](https://github.com/GPUOpen-Effects/FidelityFX-CAS) | Contrast-adaptive sharpening in `runtime/src/nnsdk/nvn/shaders/filters.comp` | MIT, Copyright (c) 2020 Advanced Micro Devices, Inc. |
 | [Snapdragon Game Super Resolution 1](https://github.com/SnapdragonStudios/snapdragon-gsr) | Single-pass upscaling in `runtime/src/nnsdk/nvn/shaders/sgsr_present.frag` | BSD-3-Clause, Copyright (c) 2025 Qualcomm Innovation Center, Inc. See SGSR-1.txt in the APK licenses. |
@@ -38,11 +39,13 @@ This repository does not contain or distribute the original game's source code, 
 
 The launcher uses artwork supplied for this fork. The project's GPL grant covers the port code.
 
-AMD FidelityFX FSR 1 and CAS license (MIT)
+AMD FidelityFX FSR 1, CAS and Bloodframe (MIT)
 
 ```
 Copyright (c) 2020 Advanced Micro Devices, Inc. All rights reserved.
 Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+Copyright (c) 2025 lsfg-vk
+Copyright (c) 2026 Cid (ducvd89)
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
