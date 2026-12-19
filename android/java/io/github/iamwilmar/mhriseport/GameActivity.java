@@ -216,6 +216,10 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         super.onCreate(state);
         // Expand into the cutout (Settings → Display): the game's window over the strip beside the camera too
         File cutoutFolder = SettingsMenu.gameFolder(this);
+        if (cutoutFolder != null && luaBuild(this)) {
+            Ini ini = new Ini(cutoutFolder);
+            if (ini.on("hud_parts_editing")) new HudLayout(ini, cutoutFolder).setEditing(false);
+        }
         if (cutoutFolder != null && new Ini(cutoutFolder).on("cutout")) {
             WindowManager.LayoutParams attrs = getWindow().getAttributes();
             attrs.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
@@ -433,6 +437,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     @Override
     protected void onDestroy() {
+        closeHudEditor();
         // NativeActivity will tear down the runtime. Let parked threads finish cleanup with audio paused.
         RuntimeLifecycle.update(false, true);
         if (modUi != null) modUi.dispose();
@@ -471,6 +476,45 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         showCapture();
         pad.setModsAvailable(luaScripts());
         applyTurbo(true);
+    }
+
+    private HudEditor hudEditor;
+
+    void editHud(File folder) {
+        View decor = getWindow().getDecorView();
+        if (hudEditor != null || isFinishing() || decor.getWindowToken() == null) return;
+        if (pad != null) pad.releaseAll();
+        hudEditor = new HudEditor(this, new Ini(folder), folder, MenuLanguage.usesChinese(this), new HudEditor.Host() {
+            @Override public void hudEditorClosed() { closeHudEditor(); }
+
+            @Override public android.graphics.Rect gameArea() {
+                int[] at = new int[2];
+                decor.getLocationOnScreen(at);
+                return new android.graphics.Rect(at[0], at[1], at[0] + decor.getWidth(), at[1] + decor.getHeight());
+            }
+        });
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS | overlayAcceleration(), PixelFormat.TRANSLUCENT);
+        lp.token = decor.getWindowToken();
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        lp.setTitle("HUD editor");
+        try {
+            getWindowManager().addView(hudEditor, lp);
+        } catch (WindowManager.BadTokenException e) {
+            hudEditor.close();
+            hudEditor = null;
+            Toast.makeText(this, MenuLanguage.usesChinese(this) ? "无法打开 HUD 编辑器" : "Could not open HUD editor",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void closeHudEditor() {
+        if (hudEditor == null) return;
+        hudEditor.close();
+        if (hudEditor.getParent() != null) getWindowManager().removeView(hudEditor);
+        hudEditor = null;
     }
 
     void startEditing() {

@@ -199,7 +199,7 @@ def main():
                     families = ("TouchPad", "Controls") if args.touch_panel_only else SETUP_CLASSES
                     if args.settings_update:
                         families += ("SettingsMenu", "GameActivity", "SaveData", "SaveFiles", "BugReport", "TextPrompt",
-                                     "TouchPad", "Controls", "ModUi", "DriverActivity",
+                                     "TouchPad", "Controls", "ModUi", "DriverActivity", "+HudEditor", "+HudLayout",
                                      "PcLooseMod", "PcPakConverter", "PakSlotManager", "RisePak")
                         replacements[LOADER_ENTRY] = build/"libnier.so"
                     replacements["classes.dex"] = merge_classes(root, staging, args.baseline_apk, dex, jdk, families)

@@ -175,6 +175,36 @@ final class SettingsMenu {
         }
     }
 
+    private void buildHudLayout() {
+        HudLayout hud = new HudLayout(ini, folder);
+        header(tr("HUD layout", "HUD 布局"));
+        toggle(tr("Custom HUD layout", "自定义 HUD 布局"),
+                tr("Move and resize individual panels, including the HP gauge, item bar and minimap.",
+                        "调整体力条、道具栏、小地图等界面元素的位置和大小。"),
+                () -> hud.enabled() ? 1 : 0, v -> hud.setEnabled(v == 1));
+        action(tr("Drag to edit", "拖动编辑"),
+                tr("In the village or a quest, drag a frame to move it. Pinch or drag a handle to resize.",
+                        "进入村庄或任务后，拖动边框移动位置，双指或拖动控制点缩放。"), () -> {
+            int status = ModUi.runtime();
+            if (status == 0) {
+                hud.setEnabled(true);
+                build();
+                dropDown(tr("Restart to enable HUD editing? Unsaved progress will be lost.",
+                                "重启游戏以启用 HUD 编辑？未保存的进度将丢失。"),
+                        new String[] {tr("Later", "稍后"), tr("Restart now", "立即重启")}, -1,
+                        k -> { if (k == 1) activity.restartGame(); });
+            } else if (status == 1) {
+                android.widget.Toast.makeText(activity, tr("Enter the village or a quest first.", "请先进入村庄或任务。"),
+                        android.widget.Toast.LENGTH_LONG).show();
+            } else {
+                dialog.dismiss();
+                activity.editHud(folder);
+            }
+        });
+        action(tr("Reset HUD layout", "重置 HUD 布局"), tr("Restore all panels to their original positions and sizes.",
+                "恢复所有界面元素的原始位置和大小。"), hud::resetAll);
+    }
+
     private void buildDisplay() {
         header(tr("Menu", "菜单"));
         String language = tr("Menu language", "菜单语言");
@@ -207,6 +237,7 @@ final class SettingsMenu {
                     ini.reset(SWITCHES);
                     build();
                 });
+        if (folder != null && GameActivity.luaBuild(activity)) buildHudLayout();
         header(tr("Resolution", "分辨率"));
         note(tr("The game's 3D resolution. On the handheld console it's 960x540 inside a 720p picture, which is then scaled "
                         + "to the screen. Higher: sharper, and more work for the GPU.", "掌机模式原本以 960×540 绘制 3D 场景，再将 720p 输出缩放至屏幕。提高分辨率会让画面更清晰，也会增加 GPU 负载。"));
@@ -2145,6 +2176,7 @@ final class SettingsMenu {
         "resolution_432", "resolution_480", "resolution_576", "resolution_648", "resolution_720", "shadow_cache",
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
         "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
+        "hud_layout", "hud_parts_editing", "cpu_profile",
     };
 
     private boolean has(String name) {

@@ -1,5 +1,6 @@
 #include "loader/tdb_lua.h"
 #include "adaptive_gui.h"
+#include "loader/hud_layout.h"
 #include "loader/application_lua.h"
 #include "loader/class_injector.h"
 #include "loader/imports.h"
@@ -529,6 +530,8 @@ bool load_scripts(lua_State *L, const fs::path &directory) {
         lua_pushnumber(L, adaptive_gui_aspect);
       return status;
     }, 1);
+  if (resident_frame && directory.filename() == "autorun")
+    load("hud_layout.lua", [&] { return mod_lua::load_hud_layout(L, adaptive_gui_aspect); }, 4);
   for (const auto &path : scripts)
     load(path, [&] { return luaL_loadfilex(L, path.c_str(), "t"); });
   return ok;
@@ -805,7 +808,8 @@ bool run_tdb_autorun(Module &main, const fs::path &directory, double adaptive_as
   try {
     auto roots = mod_lua::framework_roots(directory.parent_path());
     adaptive_gui_aspect = adaptive_aspect;
-    if (adaptive_aspect <= 0 && !nnsdk::ini::on("object_explorer") && std::none_of(roots.begin(), roots.end(), [](const auto &r) {
+    if (adaptive_aspect <= 0 && !nnsdk::ini::on("object_explorer") && !nnsdk::ini::on("hud_layout") &&
+        std::none_of(roots.begin(), roots.end(), [](const auto &r) {
           return fs::is_directory(r / "autorun") || fs::is_directory(r / "classinjector");
         })) {
       report("No autorun directory");
