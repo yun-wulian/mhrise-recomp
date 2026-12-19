@@ -260,10 +260,10 @@ final class SettingsMenu {
                         "GPU 来不及完成一帧时逐级降低分辨率，有余力时再升高。标准：最低为基础分辨率的 73%，从满分辨率开始。宽范围：最低为一半，每次加载后从低分辨率开始，GPU 跟得上时逐步升高（适合停在 73% 的弱机）。关闭：固定为基础分辨率。立即生效。"),
                 new String[] {tr("Standard (73-100 %)", "标准（73-100%）"), tr("Wide (50-100 %)", "宽范围（50-100%）"), tr("Off", "关")},
                 new String[] {null, "dynres_wide", "no_dynamic_resolution"});
-        flag(tr("FSR upscaling", "FSR 超分辨率"),
-                tr("AMD FSR 1 takes the 720p picture to the screen sharper than a plain scale. Off: linear scaling, a "
-                        + "little cheaper.", "使用 AMD FSR 1 将 720p 画面放大至屏幕。关闭后采用开销较低的线性缩放。"),
-                "no_fsr", true);
+        exclusive(tr("Upscaler", "超分辨率"),
+                tr("FSR 1 sharpens in two passes. SGSR 1 scales in a single pass. Linear uses simple filtering.",
+                        "FSR 1 分两步放大和锐化，SGSR 1 一次完成缩放，线性缩放采用简单滤波。"),
+                new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, new String[] {null, "sgsr", "no_fsr"});
 
         header(tr("Picture", "图像"));
         final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps"};
@@ -2138,7 +2138,7 @@ final class SettingsMenu {
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
-        "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",
+        "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "sgsr", "no_fxaa", "no_god_rays",
         "no_gpu_occlusion", "no_int_attribs", "no_lens_flare", "no_motion_blur", "no_quad_derivatives", "no_readback_copies",
         "no_return_mali", "no_return_qualcomm", "no_robust", "no_count_check", "no_safe_translation", "no_shadows", "no_short_subgroups",
         "no_shuffle_qualcomm", "no_spirv_opt_brx", "no_tess", "tess_accurate", "tess_fast", "no_area", "no_deferred_clear", "no_store_ops", "no_ubwc", "no_warmup", "perf_stats", "resolution_240", "resolution_360",

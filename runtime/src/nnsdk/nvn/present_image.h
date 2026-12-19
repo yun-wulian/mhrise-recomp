@@ -35,7 +35,12 @@ inline void order_present_writes(VkCommandBuffer cmd, VkImage image) {
 // Both frame producers supply a GENERAL source and an optional view eligible for FSR.
 VkRect2D picture_rect(VkExtent2D screen, VkExtent2D picture);
 VkRect2D picture_crop(VkExtent2D source, VkRect2D requested);
-enum class PicturePath { Clear, Blit, Fsr };
+namespace sgsr {
+bool record(VkCommandBuffer cmd, VkImageView src, VkExtent2D size, VkExtent2D viewport, VkImage dst,
+            VkFormat format, VkExtent2D screen, VkRect2D rect);
+void release(VkImage image);
+}
+enum class PicturePath { Clear, Blit, Fsr, Sgsr };
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,
                      VkImage target, VkFormat format, VkExtent2D extent);
 } // namespace nvn

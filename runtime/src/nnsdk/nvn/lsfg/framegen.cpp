@@ -733,7 +733,7 @@ void FrameGen::present(Window& w, ResourceRef<Texture> source) {
         return;
     }
 
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si[2] = {{VK_STRUCTURE_TYPE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SUBMIT_INFO}};
     si[0].commandBufferCount = 1;
     si[0].pCommandBuffers = &s.cmd;
@@ -839,7 +839,7 @@ void FrameGen::present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t fir
             w.rebuild = true;
             return;
         }
-        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSubmitInfo si[2] = {{VK_STRUCTURE_TYPE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SUBMIT_INFO}};
         si[0].commandBufferCount = 1;
         si[0].pCommandBuffers = &e.cmd;

@@ -40,13 +40,17 @@ VkRect2D picture_crop(VkExtent2D source, VkRect2D crop) {
 PicturePath compose_picture(VkCommandBuffer cmd, VkImage source, VkImageView fsr_view, VkExtent2D size, VkRect2D crop,
                      VkImage target, VkFormat format, VkExtent2D extent) {
     const auto out = picture_rect(extent, crop.extent);
+    const bool use_sgsr = fsr_view && NVN_FLAG("sgsr") && !NVN_FLAG("no_fsr");
+    if (use_sgsr && sgsr::record(cmd, fsr_view, size, crop.extent, target, format, extent, out))
+        return PicturePath::Sgsr;
     constexpr VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     if (out.extent.width != extent.width || out.extent.height != extent.height) {
         const VkClearColorValue black{};
         vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &color);
         order_present_writes(cmd, target);
     }
-    if (fsr_view && fsr::record(cmd, fsr_view, size, crop.extent, target, format, out.extent, out.offset)) return PicturePath::Fsr;
+    if (fsr_view && !use_sgsr && fsr::record(cmd, fsr_view, size, crop.extent, target, format, out.extent, out.offset))
+        return PicturePath::Fsr;
     sync_image(cmd, source, color, prior_writes, transfer_read);
     VkImageBlit b{};
     b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

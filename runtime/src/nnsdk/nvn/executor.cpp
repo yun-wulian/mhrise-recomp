@@ -13271,7 +13271,7 @@ PicturePath Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkForm
     // Con el frame del juego por encima de ~28,5 ms ya no caben los 33,3 ms: entonces el blit lineal (~0,5 ms), con
     // histéresis para no cambiar de nitidez a cada frame. <datos>/fsr_always: FSR siempre, como antes.
     bool fsr_ok = true;
-    if (!NVN_FLAG("fsr_always")) {
+    if (!NVN_FLAG("fsr_always") && !NVN_FLAG("sgsr")) {
         const int64_t gpu = frame_gpu_ns_.load(std::memory_order_relaxed);
         // (por lo que dura el frame ahora: 30 y 60 con sus medidas; otro límite del menú, dejando sitio a los ~4,8 ms del FSR)
         const int64_t period = frame_period_ns();

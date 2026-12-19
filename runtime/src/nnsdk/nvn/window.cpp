@@ -240,6 +240,7 @@ void destroy_swapchain(nvn::Window& w) {
     if (!c) return;
     for (auto& image : w.images) {
         if (image.pending) vkWaitForFences(c->device, 1, &image.released, VK_TRUE, UINT64_MAX);
+        nvn::sgsr::release(image.image);
         vkDestroyFence(c->device, image.released, nullptr);
         vkDestroySemaphore(c->device, image.ready, nullptr);
     }
@@ -838,7 +839,7 @@ bool submit_present(nvn::Window& w, const nvn::ResourceRef<nvn::Texture>& source
     if ((r = vkEndCommandBuffer(slot.cmd)) != VK_SUCCESS ||
         (r = vkResetFences(c->device, 1, &slot.done)) != VK_SUCCESS) return abandon(r);
 
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &slot.acquired;

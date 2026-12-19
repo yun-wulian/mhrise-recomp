@@ -48,6 +48,21 @@ PY
     fi
     rm -f "$DIR/$name.err"
   done
+  # Graphics stages (the present pass in fsr.cpp): k_<name>_vert_spv / k_<name>_frag_spv. They have to compile.
+  for src in "$DIR"/*.vert "$DIR"/*.frag; do
+    [ -e "$src" ] || continue
+    base=$(basename "$src")
+    name="${base%.*}_${base##*.}"
+    echo "#define HAVE_${name}_SPV 1"
+    if ! "$GLSLC" -O --target-env=vulkan1.1 "$src" -o "$DIR/$name.spv" 2> "$DIR/$name.err"; then
+      cat "$DIR/$name.err" >&2
+      exit 1
+    fi
+    echo "inline constexpr uint32_t k_${name}_spv[] = {"
+    python3 -c "import struct,sys; d=open('$DIR/$name.spv','rb').read(); w=struct.unpack('<%dI'%(len(d)//4),d); print(','.join('0x%08x'%x for x in w))"
+    echo "};"
+    rm -f "$DIR/$name.spv" "$DIR/$name.err"
+  done
 } > "$TMP"
 mv "$TMP" "$OUT"
 trap - EXIT

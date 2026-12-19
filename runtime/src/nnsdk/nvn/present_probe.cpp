@@ -107,7 +107,8 @@ void log_layers(const PresentProbe& p) {
     }
     NVN_LOG("present samples ns=%llu path=%s buttons=%llx sticks=%d,%d,%d,%d guest_rgb=%016llx window_rgb=%016llx "
             "dark=%u,%u darker=%u brighter=%u of %d\n", (unsigned long long)p.time_ns,
-            p.path == nvn::PicturePath::Fsr ? "fsr" : "blit", (unsigned long long)p.buttons,
+            p.path == nvn::PicturePath::Sgsr ? "sgsr" : p.path == nvn::PicturePath::Fsr ? "fsr" : "blit",
+            (unsigned long long)p.buttons,
             p.sticks[0], p.sticks[1], p.sticks[2], p.sticks[3], (unsigned long long)hash[0],
             (unsigned long long)hash[1], dark[0], dark[1], darker, brighter, kProbeW * kProbeH);
 }

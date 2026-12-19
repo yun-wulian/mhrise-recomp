@@ -32,6 +32,9 @@ def notices(*, vendor=None, lua_deps=None):
             "json.txt": lua_deps / "rise_json-src/LICENSE.MIT",
         })
     result = {name: path.read_bytes() for name, path in files.items()}
+    sgsr = (ROOT / "runtime/src/nnsdk/nvn/shaders/sgsr_present.frag").read_text(encoding="utf-8")
+    notice = sgsr[sgsr.index("Copyright (c)"):sgsr.index("precision mediump")].rstrip()
+    result["SGSR-1.txt"] = (notice.replace("\n//", "\n") + "\n").encode("utf-8")
     if lua_deps is not None:
         header = (lua_deps / "lua54-src/src/lua.h").read_bytes()
         start = header.rindex(b"/*")
