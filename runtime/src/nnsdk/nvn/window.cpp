@@ -26,6 +26,7 @@
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
 #include "nnsdk/nvn/present_probe.h"
+#include "nnsdk/nvn/present_grid.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
 #include "nnsdk/runtime.h"
@@ -59,6 +60,54 @@ struct Presenter {
 };
 
 Presenter g_presenter;
+struct GridPacer {
+    nvn::PresentGrid grid;
+    VkSwapchainKHR swap = VK_NULL_HANDLE;
+    PFN_vkGetPastPresentationTimingGOOGLE past = nullptr;
+    PFN_vkGetRefreshCycleDurationGOOGLE refresh = nullptr;
+    int64_t next_refresh = 0, next_past = 0;
+    uint32_t counter = 0;
+
+    bool next(nvn::VkContext& c, VkSwapchainKHR current, int64_t frame_ns, VkPresentTimeGOOGLE& when) {
+        if (!c.display_timing || !NVN_FLAG("present_grid") || NVN_FLAG("lsfg")) {
+            swap = VK_NULL_HANDLE;
+            return false;
+        }
+        if (swap != current) {
+            swap = current;
+            grid = {};
+            next_refresh = next_past = 0;
+            past = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+                vkGetDeviceProcAddr(c.device, "vkGetPastPresentationTimingGOOGLE"));
+            refresh = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+                vkGetDeviceProcAddr(c.device, "vkGetRefreshCycleDurationGOOGLE"));
+        }
+        if (!past || !refresh) return false;
+        const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (now >= next_refresh) {
+            VkRefreshCycleDurationGOOGLE cycle{};
+            const auto result = refresh(c.device, swap, &cycle);
+            grid.refresh(result == VK_SUCCESS ? static_cast<int64_t>(cycle.refreshDuration) : 0, now);
+            next_refresh = now + 2'000'000'000;
+        }
+        if (now >= next_past) {
+            // Drain half a second of feedback even at the 120 FPS cap.
+            VkPastPresentationTimingGOOGLE times[64];
+            uint32_t count = static_cast<uint32_t>(std::size(times));
+            const VkResult r = past(c.device, swap, &count, times);
+            if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+                for (uint32_t i = 0; i < count; ++i)
+                    grid.shown(times[i].presentID, static_cast<int64_t>(times[i].actualPresentTime), now);
+            next_past = now + 500'000'000;
+        }
+        // Odd IDs with the high bit set do not look like LSFG's real frames.
+        when.presentID = 0x80000001u | (counter++ << 1);
+        when.desiredPresentTime = static_cast<uint64_t>(grid.next(when.presentID, now, frame_ns));
+        return true;
+    }
+};
+GridPacer g_grid_pacer;
 // Un present cada vez (g_presenter, su pool y el ritmo). No es el del ejecutor: esperar al fence de hace
 // kPresentSlots frames o a una imagen del swapchain no para a los hilos del juego ni a una reproducción.
 std::mutex g_present_mutex;
@@ -238,6 +287,7 @@ bool build_swapchain(nvn::Window& w) {
 void destroy_swapchain(nvn::Window& w) {
     auto* c = nvn::vk();
     if (!c) return;
+    if (g_grid_pacer.swap == w.swapchain) g_grid_pacer.swap = VK_NULL_HANDLE;
     for (auto& image : w.images) {
         if (image.pending) vkWaitForFences(c->device, 1, &image.released, VK_TRUE, UINT64_MAX);
         nvn::sgsr::release(image.image);
@@ -863,10 +913,13 @@ bool submit_present(nvn::Window& w, const nvn::ResourceRef<nvn::Texture>& source
     out = {};
     out.image = image;
     if (generated_ns && c->display_timing) {
+        g_grid_pacer.swap = VK_NULL_HANDLE;
         out.has_when = true;
         out.when.presentID = generated_id + 1;  // par: el real detrás del generado generated_id
         out.when.desiredPresentTime =
             static_cast<uint64_t>(generated_ns + lsfg::spacing_ns() + g_lsfg_pacer.margin_ns(c->device, w.swapchain));
+    } else if (!generated_ns) {
+        out.has_when = g_grid_pacer.next(*c, w.swapchain, frame_period_ns(), out.when);
     }
     return true;
 }

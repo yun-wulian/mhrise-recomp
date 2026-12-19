@@ -321,6 +321,10 @@ final class SettingsMenu {
                 }, v -> {
                     for (int i = 1; i < caps.length; i++) put(caps[i], i == v);
                 });
+        flag(tr("Even frame pacing", "均匀帧间隔"),
+                tr("Align frames with the display when the refresh rate is a multiple of the FPS limit. May add input delay. Inactive during frame generation.",
+                        "当屏幕刷新率是帧率上限的整数倍时，按刷新节奏显示画面。可能增加输入延迟，插帧时不生效。"),
+                "present_grid", false);
         flag(tr("FPS counter", "帧率计数器"), tr("The number in the corner.", "在屏幕角落显示帧率。"), "no_fps",
                 true);
 
@@ -2385,7 +2389,7 @@ final class SettingsMenu {
         "resolution_432", "resolution_480", "resolution_576", "resolution_648", "resolution_720", "shadow_cache",
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
         "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
-        "hud_layout", "hud_parts_editing", "cpu_profile", "no_quest_loader_ui", "no_compute_skip",
+        "hud_layout", "hud_parts_editing", "cpu_profile", "no_quest_loader_ui", "no_compute_skip", "present_grid",
     };
 
     private boolean has(String name) {
