@@ -94,6 +94,7 @@ final class LooseNatives {
             File romfs = new File(ready, "romfs");
             Files.createDirectories(romfs.toPath());
             if (name.equals(PC_MOD)) {
+                now.setProperty("conversion", "2");
                 List<File> paks = PakSlotManager.listModPaks(romfs);
                 if (paks.size() > 1) throw new IOException("Unexpected extra PAK in " + mod);
                 if (paks.size() == 1 && now.equals(before)) return;

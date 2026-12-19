@@ -13,7 +13,7 @@ from mod_archive_dependency import prepare as prepare_mod_archives
 
 RENDERER_ENTRY = "lib/arm64-v8a/libnnsdk.so"
 LOADER_ENTRY = "lib/arm64-v8a/libnier.so"
-SETUP_CLASSES = ("SetupActivity", "DumpScanner", "ModFiles", "+LooseNatives", "RiseTexture")
+SETUP_CLASSES = ("SetupActivity", "DumpScanner", "ModFiles", "+LooseNatives", "RiseTexture", "PcLooseMod", "PcPakConverter", "+PcPrefabs", "+RiseRsz")
 EXPECTED_NDK_REVISION = "28.2.13676358"
 
 
@@ -200,7 +200,7 @@ def main():
                     if args.settings_update:
                         families += ("SettingsMenu", "GameActivity", "SaveData", "SaveFiles", "BugReport", "TextPrompt",
                                      "TouchPad", "Controls", "ModUi", "DriverActivity", "+Rumble", "+HudEditor", "+HudLayout",
-                                     "PcLooseMod", "PcPakConverter", "PakSlotManager", "RisePak")
+                                     "PakSlotManager", "RisePak")
                         replacements[LOADER_ENTRY] = build/"libnier.so"
                     replacements["classes.dex"] = merge_classes(root, staging, args.baseline_apk, dex, jdk, families)
             extras = {"assets/licenses/" + name: data for name, data in notices().items()}

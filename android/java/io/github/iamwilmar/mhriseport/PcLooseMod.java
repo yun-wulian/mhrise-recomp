@@ -76,6 +76,7 @@ final class PcLooseMod {
 
     static Map<String, File> convertEntries(Map<String, File> input, File romfs, File work,
             boolean tolerantCustom, List<String> failedOut) throws IOException {
+        input = PcPrefabs.apply(input);
         Set<Long> wanted = new HashSet<>();
         for (String rel : input.keySet())
             if (rel.endsWith(".tex.28")) {
@@ -86,7 +87,10 @@ final class PcLooseMod {
         for (String rel : input.keySet())
             if (rel.endsWith(".bnk.2.x64"))
                 wanted.add(RisePak.hash(NSW + switchBank(rel)));
+        for (String rel : input.keySet())
+            if (RiseRsz.supported(rel)) wanted.add(RisePak.hash(NSW + rel));
         Map<Long, RisePak.Entry> originals = RisePak.find(romfs, wanted);
+        Map<Integer, Integer> crcs = RiseRsz.switchLayouts(input, originals, romfs, work);
         Map<String, File> result = new TreeMap<>();
         File compressed = new File(work, "base-entry");
         for (Map.Entry<String, File> e : input.entrySet()) {
@@ -108,6 +112,20 @@ final class PcLooseMod {
                     }
                     result.put(NSW + rel, converted);
                     continue;
+                }
+                if (RiseRsz.supported(rel) && !crcs.isEmpty()) {
+                    byte[] bytes = Files.readAllBytes(file.toPath());
+                    if (RiseRsz.update(bytes, crcs) > 0) {
+                        file = File.createTempFile("rsz-", ".bin", work);
+                        Files.write(file.toPath(), bytes);
+                    }
+                } else if (PcPrefabs.isMaterial(rel)) {
+                    byte[] bytes = Files.readAllBytes(file.toPath());
+                    byte[] fixed = PcPrefabs.fixMaterial(bytes);
+                    if (fixed != bytes) {
+                        file = File.createTempFile("mdf2-", ".bin", work);
+                        Files.write(file.toPath(), fixed);
+                    }
                 }
                 if (!rel.endsWith(".tex.28")) {
                     result.put(NSW + rel, file);

@@ -60,6 +60,21 @@ final class PcPakConverter {
         pathSource = source;
     }
 
+    // Look up nearby Switch resources using the same relative paths as PC PAK classification.
+    static Set<Long> nearbyRsz(Set<String> scopes) throws IOException {
+        Set<Long> keys = new LinkedHashSet<>();
+        PathSource source = pathSource;
+        if (source == null) return keys;
+        try (BufferedReader in = new BufferedReader(
+                new InputStreamReader(new GZIPInputStream(source.open(), 65536), StandardCharsets.UTF_8), 65536)) {
+            for (String rel; (rel = in.readLine()) != null;) {
+                if (RiseRsz.supported(rel) && scopes.contains(RiseRsz.scope(rel)))
+                    keys.add(RisePak.hash("natives/NSW/" + rel));
+            }
+        }
+        return keys;
+    }
+
     static final class ConversionResult {
         final boolean isPcPak;
         final boolean needsConfirmation;
