@@ -99,6 +99,7 @@ final class Controls {
     int touchDeadzone = 8;      // % del radio del stick táctil
     boolean stickPress = true;  // un toque corto en un stick es L3 / R3
     boolean cameraSwipe = true; // dragging on the game (away from the controls) turns the camera
+    static final int MAX_SWIPE_SPEED = 500;
     int swipeSpeed = 100;       // %: how far the camera turns for a drag
     final float[][] place = new float[Ctl.values().length][3];
     final boolean[] shown = new boolean[Ctl.values().length];
@@ -190,7 +191,7 @@ final class Controls {
         touchDeadzone = prefs.getInt("zona_tactil", touchDeadzone);
         stickPress = prefs.getBoolean("toque_stick", stickPress);
         cameraSwipe = prefs.getBoolean("camera_swipe", cameraSwipe);
-        swipeSpeed = prefs.getInt("swipe_speed", swipeSpeed);
+        swipeSpeed = clampInt(prefs.getInt("swipe_speed", swipeSpeed), 25, MAX_SWIPE_SPEED);
         padDeadzone = prefs.getInt("zona_mando", padDeadzone);
         trigger = prefs.getInt("gatillo", trigger);
         rightAxes = prefs.getInt("stick_derecho", rightAxes);
@@ -334,7 +335,7 @@ final class Controls {
         slide = o.optBoolean("slide", slide);
         stickPress = o.optBoolean("stickPress", stickPress);
         cameraSwipe = o.optBoolean("cameraSwipe", cameraSwipe);
-        swipeSpeed = clampInt(o.optInt("swipeSpeed", swipeSpeed), 25, 300);
+        swipeSpeed = clampInt(o.optInt("swipeSpeed", swipeSpeed), 25, MAX_SWIPE_SPEED);
         touchDeadzone = clampInt(o.optInt("touchDeadzone", touchDeadzone), 0, 50);
         org.json.JSONObject controls = o.getJSONObject("controls");
         for (Ctl c : Ctl.values()) {
