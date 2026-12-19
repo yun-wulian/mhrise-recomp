@@ -656,8 +656,12 @@ private:
         }
         if (!NVN_FLAG("no_hud_shaders")) {
             const int building = g_building.load(std::memory_order_relaxed);
-            snprintf(lines[n].text, sizeof lines[n].text, "SHADERS %d", std::max(building, 0));
-            lines[n++].color = building > 0 ? kWarn : kDim;
+            // Keep the row stable across short gaps in a burst of pipeline builds.
+            if (building > 0) shaders_until_ = last_real_ + 2'000'000'000LL;
+            if (last_real_ < shaders_until_) {
+                snprintf(lines[n].text, sizeof lines[n].text, "SHADERS %d", std::max(building, 0));
+                lines[n++].color = building > 0 ? kWarn : kDim;
+            }
         }
         // Debug → Detailed log or GPU breadcrumbs left on: the game runs at a third of its speed or less with either,
         // which looks like stutter and a low frame rate. Said here, so it isn't taken for the port being slow.
@@ -763,7 +767,7 @@ private:
     std::deque<int64_t> reals_, generated_;  // en el último segundo
     uint64_t gpu_serial_ = 0;
     int64_t last_gpu_ns_ = 0, last_gpu_at_ = 0;
-    int64_t last_real_ = 0, text_at_ = 0;
+    int64_t last_real_ = 0, text_at_ = 0, shaders_until_ = 0;
     int shown_ = 0;
 };
 

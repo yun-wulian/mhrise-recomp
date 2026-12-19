@@ -273,6 +273,12 @@ extern "C" int bench() {
         const int height = getenv("WSI_TALL") ? 252 : 216;
         bool ok = composed_frames(generated, height, ref ? ref : "");
         if (ok && getenv("WSI_RESIZE")) ok = composed_frames(generated, 252, ref ? ref : "");
+        if (const char* expected = getenv("WSI_EXPECT_FPS")) {
+            const int fps = atoi(expected);
+            const int64_t period = nvn::frame_period_ns();
+            printf("WSI expected %d FPS, frame period %lld ns\n", fps, static_cast<long long>(period));
+            if (fps <= 0 || period != 1'000'000'000LL / fps) return 4;
+        }
         return ok ? 0 : 3;
     }
     const bool first = exercise(input, 1152, 384, host.window_state);

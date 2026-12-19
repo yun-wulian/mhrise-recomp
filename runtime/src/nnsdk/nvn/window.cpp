@@ -642,11 +642,13 @@ void log_pace(const nvn::Window& w) {
     frames = slow = worst_ns = 0;
 }
 
-// Límite de FPS (el menú de opciones; en vivo): <datos>/fps_20, fps_25, fps_40, fps_45 o 60fps. Sin ninguno, lo del juego
+// Límite de FPS del menú, en vivo. Sin ninguno, lo del juego
 // (30 jugando, 60 en las cargas). El paso del juego es variable (ver GameClock): entre 7,5 y 60 fps va a su velocidad, así
 // que bajar el límite ahorra GPU y batería sin cámara lenta; subirlo pide más. En las cargas el juego pide 60 y se le deja
 // (un límite bajo las alargaría).
 int fps_cap() {
+    if (NVN_FLAG("fps_120")) return 120;
+    if (NVN_FLAG("fps_90")) return 90;
     if (NVN_FLAG("60fps")) return 60;
     if (NVN_FLAG("fps_45")) return 45;
     if (NVN_FLAG("fps_40")) return 40;
@@ -668,7 +670,7 @@ float game_max_fps(int cap) {
     if (ours == 0.0f || now != ours) wanted = now;  // lo ha cambiado el juego
     float target = wanted;
     if (cap) {
-        target = wanted >= 60.0f ? 60.0f : static_cast<float>(cap);
+        target = static_cast<float>(wanted >= 60.0f ? std::max(60, cap) : cap);
         if (now != target) max_fps = target;
         ours = target;
     } else if (ours != 0.0f) {

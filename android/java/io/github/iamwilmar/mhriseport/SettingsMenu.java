@@ -297,13 +297,12 @@ final class SettingsMenu {
                 new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, new String[] {null, "sgsr", "no_fsr"});
 
         header(tr("Picture", "图像"));
-        final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps"};
+        final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps", "fps_90", "fps_120"};
         choice(tr("FPS limit", "帧率上限"),
-                tr("The game measures how long each frame takes, so between 20 and 60 fps it runs at its normal speed: "
-                        + "fewer fps save GPU, heat and battery with no slow motion. 30 is the game's own (loading screens "
-                        + "always ask for 60). 40 is even on 120 Hz screens; on a 60 Hz one, 40 and 45 judder a little. "
-                        + "Applies at once.", "20 至 60 帧之间游戏保持正常速度。限制帧率可降低功耗与发热。游戏默认 30 帧，加载画面请求 60 帧。40 帧适合 120 Hz 屏，在 60 Hz 屏上 40 和 45 帧可能轻微抖动。立即生效。"),
-                new String[] {tr("30 (the game's)", "30（游戏默认）"), "20", "25", "40", "45", "60"}, () -> {
+                tr("Lower limits reduce power use. 40 fps fits 120 Hz displays. If the game speeds up at 90 or 120 fps, switch back to 60.",
+                        "较低的帧率上限可降低功耗。40 帧适合 120 Hz 屏幕。若 90 或 120 帧时游戏速度异常，请切回 60 帧。"),
+                new String[] {tr("30 (the game's)", "30（游戏默认）"), "20", "25", "40", "45", "60",
+                        tr("90 (experimental)", "90（实验性）"), tr("120 (experimental)", "120（实验性）")}, () -> {
                     for (int i = caps.length - 1; i > 0; i--)
                         if (has(caps[i])) return i;
                     return 0;
@@ -328,8 +327,8 @@ final class SettingsMenu {
                 "no_hud_power", true);
         flag(tr("Heat", "发热"), tr("How close the phone is to slowing itself down from heat (Android's own measure, Android 12 and "
                 + "later): at 100 % it throttles hard. Yellow from 80 %, red from 95 %.", "Android 12 及以上显示系统热压力。80% 起为黄色，95% 起为红色，达到 100% 时会明显降频。"), "no_hud_heat", true);
-        flag(tr("Shaders building", "正在编译着色器"), tr("Pipelines being made in the background right now. Above 0, a new effect or area is "
-                + "being prepared: short hitches then are that.", "正在后台构建的管线数量。大于零时正在准备新区域或特效，可能出现短暂停顿。"), "no_hud_shaders", true);
+        flag(tr("Shaders building", "正在编译着色器"), tr("Show the pipeline count during compilation and for two seconds afterwards.",
+                "显示后台编译的管线数量，编译结束两秒后隐藏。"), "no_hud_shaders", true);
     }
 
     private void buildGraphics() {
@@ -2165,7 +2164,7 @@ final class SettingsMenu {
         "60fps", "adreno_turbo", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
-        "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu", "no_hud_power",
+        "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu", "no_hud_power",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
