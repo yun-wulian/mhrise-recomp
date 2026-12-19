@@ -25,6 +25,7 @@
 
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/hint_threads.h"
 #include "nnsdk/nvn/nvn.h"
 
 namespace nvn {
@@ -37,6 +38,7 @@ struct APerformanceHintSession;
 struct Adpf {
     APerformanceHintManager* (*get_manager)() = nullptr;
     APerformanceHintSession* (*create_session)(APerformanceHintManager*, const int32_t*, size_t, int64_t) = nullptr;
+    void (*close_session)(APerformanceHintSession*) = nullptr;
     int (*update_target)(APerformanceHintSession*, int64_t) = nullptr;
     int (*report)(APerformanceHintSession*, int64_t) = nullptr;
     int (*set_threads)(APerformanceHintSession*, const pid_t*, size_t) = nullptr;  // (Android 14)
@@ -50,12 +52,13 @@ const Adpf& adpf() {
         if (lib) {
             a.get_manager = reinterpret_cast<decltype(a.get_manager)>(dlsym(lib, "APerformanceHint_getManager"));
             a.create_session = reinterpret_cast<decltype(a.create_session)>(dlsym(lib, "APerformanceHint_createSession"));
+            a.close_session = reinterpret_cast<decltype(a.close_session)>(dlsym(lib, "APerformanceHint_closeSession"));
             a.update_target =
                 reinterpret_cast<decltype(a.update_target)>(dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
             a.report = reinterpret_cast<decltype(a.report)>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
             a.set_threads = reinterpret_cast<decltype(a.set_threads)>(dlsym(lib, "APerformanceHint_setThreads"));
         }
-        a.ok = a.get_manager && a.create_session && a.update_target && a.report;
+        a.ok = a.get_manager && a.create_session && a.close_session && a.update_target && a.report;
         NVN_LOG("performance hints (ADPF): %s\n", a.ok ? "yes" : "no (Android older than 13)");
         return a;
     }();
@@ -65,7 +68,7 @@ const Adpf& adpf() {
 std::atomic<APerformanceHintSession*> g_session{nullptr};
 std::atomic<bool> g_busy{false};  // hay un hilo creando la sesión o cambiando sus hilos
 std::atomic<bool> g_cpu_capped{false};  // OEM skin/battery thermal engine lowered scaling_max_freq
-std::vector<pid_t> g_in_session;  // los de la sesión (solo el hilo que presenta)
+std::vector<pid_t> g_in_session;  // published by the worker when g_busy becomes false
 int64_t g_target = 0;
 
 long read_sysfs_long(const char* path) {
@@ -99,14 +102,23 @@ void regroup(std::vector<pid_t> tids, int64_t target) {
     std::thread([tids = std::move(tids), target] {
         pthread_setname_np(pthread_self(), "PistasADPF");
         const Adpf& a = adpf();
-        if (APerformanceHintSession* s = g_session.load()) {
-            if (a.set_threads) a.set_threads(s, tids.data(), tids.size());
-        } else if (APerformanceHintManager* m = a.get_manager()) {
-            std::vector<int32_t> ids(tids.begin(), tids.end());
-            APerformanceHintSession* made = a.create_session(m, ids.data(), ids.size(), target);
-            NVN_LOG("performance hints: session %s with %zu threads, target %.1f ms\n", made ? "created" : "refused",
-                    ids.size(), target / 1e6);
-            g_session = made;
+        if (auto* manager = a.get_manager()) {
+            auto create = [&](const int32_t* ids, size_t count) {
+                return a.create_session(manager, ids, count, target);
+            };
+            auto* session = g_session.load();
+            auto apply = [&](const std::vector<int32_t>& ids) {
+                if (session) return a.set_threads(session, ids.data(), ids.size()) == 0;
+                session = create(ids.data(), ids.size());
+                return session != nullptr;
+            };
+            auto accepted = hint_threads(tids, apply, create, a.close_session);
+            NVN_LOG("performance hints: accepted %zu of %zu threads, target %.1f ms\n",
+                    accepted.size(), tids.size(), target / 1e6);
+            if (!accepted.empty()) {
+                g_in_session = std::move(accepted);
+                g_session = session;
+            }
         }
         g_busy = false;
     }).detach();
@@ -117,7 +129,7 @@ void regroup(std::vector<pid_t> tids, int64_t target) {
 void perf_hint_frame(int64_t period_ns) {
     static std::unordered_map<pid_t, int64_t> last_cpu;
     static bool given_up = false;
-    if (given_up || NVN_FLAG("no_adpf")) return;
+    if (given_up || NVN_FLAG("no_adpf") || g_busy.load()) return;
     const Adpf& a = adpf();
     if (!a.ok) {
         given_up = true;
@@ -130,12 +142,14 @@ void perf_hint_frame(int64_t period_ns) {
 
     // Los hilos: la sesión se crea con los que haya; si cambian, se rehace (sin setThreads, Android 13, se queda con los
     // primeros: los tres críticos viven todo el juego)
-    if (!tids.empty() && tids != g_in_session && !g_busy.load() && (!s || a.set_threads)) {
+    // Remember the full request separately so a rejected thread won't cause a retry every frame.
+    static std::vector<pid_t> requested;
+    if (!tids.empty() && tids != requested && (!s || a.set_threads)) {
         static int tries = 0;
         if (s || tries++ < 3) {
-            g_in_session = tids;
-            g_target = target;
-            regroup(tids, target);
+            requested = tids;
+            if (!s) g_target = target;
+            regroup(std::move(tids), target);
         }
         return;
     }
