@@ -1,6 +1,8 @@
 // Link with lsfg/motion.cpp and volk. Runs the built-in generator with no window, APK, game data or model files.
 #include "nnsdk/nvn/lsfg/motion.h"
+#include "nnsdk/nvn/lsfg/constants.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +36,9 @@ static bool run(float quality) {
     auto& c = nvn::ctx;
     constexpr uint32_t w = 321, h = 185, pixels = w * h, bytes = pixels * 4;
     constexpr int shift = 12;
+    constexpr VkDeviceSize stride = 256;
+    constexpr VkDeviceSize blocks = stride * nvn::lsfg::kUboCount;
+    static_assert(blocks < bytes);
     nvn::lsfg::Motion motion;
     std::string why;
     if (!motion.create({w, h}, VK_FORMAT_R8G8B8A8_UNORM, quality, &why)) {
@@ -41,8 +46,8 @@ static bool run(float quality) {
         return false;
     }
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = bytes * 5;
-    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.size = bytes * 5 + 4 * blocks;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     VkBuffer buffer;
     check(vkCreateBuffer(c.device, &bi, nullptr, &buffer));
     VkMemoryRequirements req;
@@ -61,7 +66,9 @@ static bool run(float quality) {
     check(vkBindBufferMemory(c.device, buffer, memory, 0));
     void* mapped;
     check(vkMapMemory(c.device, memory, 0, VK_WHOLE_SIZE, 0, &mapped));
-    auto* data = static_cast<uint32_t*>(mapped);
+    auto* data = static_cast<uint32_t*>(mapped) + blocks / sizeof(uint32_t);
+    // Stage three LSFG updates on the same queue without a CPU wait, capturing each aligned block.
+    std::fill_n(static_cast<uint32_t*>(mapped), blocks / sizeof(uint32_t), 0u);
     // A moving grayscale texture behind a fixed, narrow red HUD line.
     auto scene = [](int x, int y) {
         int v = int(128 + 60 * std::sin(x * .19 + y * .06) + 38 * std::cos(y * .17 - x * .08)
@@ -86,23 +93,30 @@ static bool run(float quality) {
     check(vkAllocateCommandBuffers(c.device, &ci, &cmd));
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     check(vkBeginCommandBuffer(cmd, &begin));
+    for (int k = 1; k <= 3; ++k) {
+        nvn::lsfg::update_timestamps(cmd, buffer, stride, k * .25f);
+        barrier(cmd);
+        VkBufferCopy copy{0, 5 * bytes + k * blocks, blocks};
+        vkCmdCopyBuffer(cmd, buffer, buffer, 1, &copy);
+        barrier(cmd);
+    }
     motion.record_init(cmd);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
     for (int n = 0; n < 2; ++n) {
-        region.bufferOffset = n * bytes;
+        region.bufferOffset = blocks + n * bytes;
         vkCmdCopyBufferToImage(cmd, buffer, motion.input(n).image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
         barrier(cmd);
         motion.record_shared(cmd, n);
         barrier(cmd);
     }
     for (int k = 1; k <= 3; ++k) {
-        motion.set_time(k * .25f);
+        motion.record_time(cmd, k * .25f);
         if (k == 1) motion.record_generate(cmd, 1);
         else motion.record_again(cmd, 1);
         barrier(cmd);
-        region.bufferOffset = (k + 1) * bytes;
+        region.bufferOffset = blocks + (k + 1) * bytes;
         vkCmdCopyImageToBuffer(cmd, motion.output().image, VK_IMAGE_LAYOUT_GENERAL, buffer, 1, &region);
         barrier(cmd);
     }
@@ -118,6 +132,14 @@ static bool run(float quality) {
     check(vkQueueWaitIdle(c.queue));
     bool ok = true;
     for (int k = 1; k <= 3; ++k) {
+        auto* saved = data + 5 * pixels + (k - 1) * blocks / 4;
+        for (size_t word = 0; word < blocks / 4; ++word) {
+            const bool timestamp = word * 4 >= stride && (word * 4) % stride == 28;
+            if (saved[word] != (timestamp ? std::bit_cast<uint32_t>(k * .25f) : 0u)) {
+                fprintf(stderr, "Wrong LSFG constants at step %d word %zu\n", k, word);
+                ok = false;
+            }
+        }
         int moved = 0, lost = 0, leak = 0, error = 0;
         for (uint32_t i = 0; i < pixels; ++i) {
             const uint32_t rgba = data[(k + 1) * pixels + i];

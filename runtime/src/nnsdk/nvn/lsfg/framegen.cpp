@@ -117,13 +117,11 @@ private:
     void poll_job();
     bool compile(std::string* why, bool* missing);
     void log_stats(Clock::time_point now);
-    bool record_lsfg(int index, const Texture& t, const VkRect2D& crop, uint64_t n, bool generate);
+    bool record_lsfg(int index, const Texture& t, const VkRect2D& crop, uint64_t n, bool generate, float time);
     bool record_blit(hud::Uploads& uploads, VkCommandBuffer blit, const Window& w, VkImage image);
-    bool wait_generations(uint64_t timeout_ns);
     int64_t refresh_ns(const Window& w);
     void present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t first_ns);
     int multiplier_ = 2, wanted_ = 2, wanted_frames_ = 0;  // pictures per real frame, the real one included
-    float chain_time_ = 0.5f;
     int64_t spacing_ns_ = 16666667, refresh_ns_ = 0;
     VkSwapchainKHR refresh_of_ = VK_NULL_HANDLE;
 
@@ -482,7 +480,7 @@ void FrameGen::log_stats(Clock::time_point now) {
     gpu_n_ = 0;
 }
 
-bool FrameGen::record_lsfg(int index, const Texture& t, const VkRect2D& crop, uint64_t n, bool generate) {
+bool FrameGen::record_lsfg(int index, const Texture& t, const VkRect2D& crop, uint64_t n, bool generate, float time) {
     Slot& s = slots_[index];
     VkCommandBuffer cmd = s.cmd;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -530,7 +528,10 @@ bool FrameGen::record_lsfg(int index, const Texture& t, const VkRect2D& crop, ui
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
     }
-    if (n >= 1) chain_->record_shared(cmd, n);
+    if (n >= 1) {
+        chain_->record_time(cmd, time);
+        chain_->record_shared(cmd, n);
+    }
     if (generate) {
         chain_->record_generate(cmd, n);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};  // la salida, lista para el blit
@@ -710,28 +711,17 @@ void FrameGen::present(Window& w, ResourceRef<Texture> source) {
     const uint64_t n = warm_;
     bool generate = false;
     uint32_t image = 0;
-    // The first picture's time (1 / m; 0.5 for 2x). LSFG's constants can only change once the GPU is done with the
-    // last generation; if that takes too long, this frame goes without.
     const float t0 = 1.0f / static_cast<float>(std::max(m, 2));
-    bool timed = true;
-    if (n >= kWarmFrames && t0 != chain_time_) {
-        if (chain_->name()[0] == 'L' && !wait_generations(kSlotWaitNs)) {
-            timed = false;
-            skip_busy_++;
-        } else if (chain_->set_time(t0)) {
-            chain_time_ = t0;
-        }
-    }
-    if (n >= kWarmFrames && timed) {
+    if (n >= kWarmFrames) {
         VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, kAcquireNs, s.acquired, VK_NULL_HANDLE, &image);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) generate = true;
         else if (r == VK_TIMEOUT || r == VK_NOT_READY || r == VK_ERROR_OUT_OF_DATE_KHR) skip_image_++;
         else return disable(std::string("vkAcquireNextImageKHR: ") + vk_result_name(r));
-    } else if (n < kWarmFrames) {
+    } else {
         warming_++;
     }
     // Sin imagen se graba igual la copia y lo compartido: la historia sigue llena para el frame siguiente.
-    if (!record_lsfg(index, *t, crop, n, generate) ||
+    if (!record_lsfg(index, *t, crop, n, generate, t0) ||
         (generate && !record_blit(s.hud, s.blit, w, w.images[image].image))) {
         if (generate) w.rebuild = true;
         return;
@@ -775,18 +765,6 @@ void FrameGen::present(Window& w, ResourceRef<Texture> source) {
     if (m > 2) present_extras(w, s, n, m, queued_ns);
 }
 
-// Every submit still reading the generator (the GPU has to be done before LSFG's constants change)
-bool FrameGen::wait_generations(uint64_t timeout_ns) {
-    VkFence fences[kSlots * (1 + kMaxExtra)];
-    uint32_t count = 0;
-    for (Slot& s : slots_) {
-        if (s.pending && s.chain == chain_) fences[count++] = s.done;
-        for (Extra& e : s.extra)
-            if (e.pending) fences[count++] = e.done;
-    }
-    return !count || vkWaitForFences(vk()->device, count, fences, VK_TRUE, timeout_ns) == VK_SUCCESS;
-}
-
 // How long the screen shows each picture (VK_GOOGLE_display_timing's refresh cycle; 60 Hz without it)
 int64_t FrameGen::refresh_ns(const Window& w) {
     if (w.swapchain != refresh_of_) {
@@ -807,17 +785,11 @@ int64_t FrameGen::refresh_ns(const Window& w) {
 
 // The pictures after the first between the same pair (m - 2 of them), at 2 / m, 3 / m...: the flows (or LSFG's shared
 // passes) are kept, so each is only the last part of the generation, its blit and its present, spaced spacing_ns_
-// apart. One that can't get a swapchain image (or, with LSFG, waits too long for the one before) ends the run; the
-// real frame follows as always.
+// apart. If a swapchain image isn't available, the real frame follows as usual.
 void FrameGen::present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t first_ns) {
     VkContext* c = vk();
-    const bool lsfg = chain_->name()[0] == 'L';
     for (int k = 2; k < m && k - 2 < kMaxExtra; k++) {
         Extra& e = s.extra[k - 2];
-        const VkFence before = k == 2 ? s.done : s.extra[k - 3].done;
-        if (lsfg && vkWaitForFences(c->device, 1, &before, VK_TRUE, kSlotWaitNs) != VK_SUCCESS) return;
-        if (!chain_->set_time(static_cast<float>(k) / static_cast<float>(m))) return;
-        chain_time_ = static_cast<float>(k) / static_cast<float>(m);
         uint32_t image = 0;
         VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, kAcquireNs, e.acquired, VK_NULL_HANDLE, &image);
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
@@ -833,6 +805,7 @@ void FrameGen::present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t fir
         mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(e.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
                              nullptr, 0, nullptr);
+        chain_->record_time(e.cmd, static_cast<float>(k) / static_cast<float>(m));
         chain_->record_again(e.cmd, n);
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;

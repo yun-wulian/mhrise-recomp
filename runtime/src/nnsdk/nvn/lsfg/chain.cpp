@@ -5,11 +5,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Port de lsfg_common/mipmaps/alpha/beta/gamma/delta/generate/chain de Eden. Cambios respecto a Eden: Vulkan a
-// pelo; una sola generación (2x) y un solo destino (nuestra imagen de salida); una imagen 1x1 a cero en vez de
+// pelo; un solo destino (nuestra imagen de salida); una imagen 1x1 a cero en vez de
 // descriptores nulos; y una barrera de memoria global entre dispatches dependientes en vez de una por imagen
 // (todas son de compute a compute: en el Adreno cuestan lo mismo).
 
 #include "nnsdk/nvn/lsfg/chain.h"
+#include "nnsdk/nvn/lsfg/constants.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -24,19 +25,6 @@ namespace {
 constexpr VkFormat kColor = VK_FORMAT_R8G8B8A8_UNORM, kFlow = VK_FORMAT_R8_UNORM;
 constexpr VkFormat kMotion = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr VkImageUsageFlags kChainUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-
-// Las constantes de cada pasada (el UBO de 48 bytes de Eden y lsfg-vk). SDR, ui_threshold 0.5 como Eden.
-struct Constants {
-    uint32_t input_offset[2];
-    uint32_t first_iter, first_iter_s, advanced_color_kind, hdr_support;
-    float resolution_inv_scale, timestamp, ui_threshold;
-    uint32_t padding[3];
-};
-static_assert(sizeof(Constants) == 48);
-
-// Las variantes que usa 2x: mipmaps (timestamp 0), el resto (0.5), gamma del primer nivel (first_iter) y delta
-// del primero (first_iter_s).
-enum Ubo { kUboMipmaps, kUboHalf, kUboFirstGamma, kUboFirstDelta, kUboCount };
 
 // Lo que espera cada shader, en orden de binding: UBO, samplers, imágenes muestreadas, imágenes de storage.
 struct Layout {
@@ -415,7 +403,7 @@ bool Chain::build_images(std::string* why) {
     ubo_stride_ = (sizeof(Constants) + align - 1) / align * align;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = ubo_stride_ * kUboCount;
-    bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (VkResult r = vkCreateBuffer(c->device, &bi, nullptr, &ubo_); r != VK_SUCCESS)
         return fail(std::string("vkCreateBuffer: ") + vk_result_name(r));
     VkMemoryRequirements req;
@@ -437,7 +425,7 @@ bool Chain::build_images(std::string* why) {
         k.ui_threshold = 0.5f;
         memcpy(static_cast<uint8_t*>(mapped) + v * ubo_stride_, &k, sizeof k);
     }
-    ubo_mapped_ = static_cast<uint8_t*>(mapped);  // (host-coherent: stays mapped for set_time)
+    vkUnmapMemory(c->device, ubo_memory_);
 
     sampler_ = make_sampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_COMPARE_OP_NEVER, false);
     border_sampler_ = make_sampler(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, VK_COMPARE_OP_NEVER, true);
@@ -657,7 +645,6 @@ void Chain::destroy() {
         if (s) vkDestroySampler(c->device, s, nullptr);
     if (pool_) vkDestroyDescriptorPool(c->device, pool_, nullptr);  // con él, sus sets
     memory_ = ubo_memory_ = VK_NULL_HANDLE;
-    ubo_mapped_ = nullptr;
     time_ = 0.5f;
     ubo_ = VK_NULL_HANDLE;
     sampler_ = border_sampler_ = edge_sampler_ = VK_NULL_HANDLE;
@@ -730,17 +717,10 @@ void Chain::dispatch_delta(VkCommandBuffer cmd, int j, uint64_t n) const {
     for (int s = 6; s < kDeltaStages; s++) run(cmd, p.get(shader::kDelta[s]), d.sets[s - 2], e, 3);
 }
 
-// Every variant but the mipmaps' carries the generated picture's time: 0.5 for 2x, k / m for the k-th of m - 1
-bool Chain::set_time(float t) {
-    if (!ubo_mapped_) return false;
-    if (t == time_) return true;
-    for (int v = 0; v < kUboCount; v++) {
-        if (v == kUboMipmaps) continue;
-        Constants* k = reinterpret_cast<Constants*>(ubo_mapped_ + v * ubo_stride_);
-        k->timestamp = t;
-    }
+void Chain::record_time(VkCommandBuffer cmd, float t) {
+    if (t == time_) return;  // fixed 2x already has 0.5 in all three blocks
+    update_timestamps(cmd, ubo_, ubo_stride_, t);
     time_ = t;
-    return true;
 }
 
 void Chain::record_generate(VkCommandBuffer cmd, uint64_t n) const {

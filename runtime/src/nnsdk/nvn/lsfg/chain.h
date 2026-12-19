@@ -6,8 +6,8 @@
 
 #pragma once
 // La cadena de compute de LSFG (modo rendimiento), port de Eden (src/video_core/renderer_vulkan/present/
-// lsfg_{common,mipmaps,alpha,beta,gamma,delta,generate,chain}) a Vulkan a pelo sobre nuestro VkContext. Solo
-// 2x: un frame generado (timestamp 0.5) entre cada par de frames reales, escrito en una imagen nuestra del
+// lsfg_{common,mipmaps,alpha,beta,gamma,delta,generate,chain}) a Vulkan a pelo sobre nuestro VkContext.
+// Cada frame generado (timestamp k/m) se escribe en una imagen nuestra del
 // tamaño de la ventana del juego. Mismos tamaños de grupo, orden de dispatches y orden de descriptores que Eden.
 // Sin nullDescriptor: las entradas que faltan (la primera iteración) apuntan a una imagen 1x1 a cero.
 
@@ -70,7 +70,7 @@ public:
     const Image& output() const override { return output_; }
     void record_shared(VkCommandBuffer cmd, uint64_t n) const override;
     void record_generate(VkCommandBuffer cmd, uint64_t n) const override;
-    bool set_time(float t) override;
+    void record_time(VkCommandBuffer cmd, float t) override;
     void record_again(VkCommandBuffer cmd, uint64_t n) const override { record_generate(cmd, n); }
 
     VkExtent2D extent() const override { return extent_; }
@@ -117,7 +117,6 @@ private:
     VkBuffer ubo_ = VK_NULL_HANDLE;
     VkDeviceMemory ubo_memory_ = VK_NULL_HANDLE;
     VkDeviceSize ubo_stride_ = 0;
-    uint8_t* ubo_mapped_ = nullptr;  // (kept mapped: set_time rewrites the timestamps)
     float time_ = 0.5f;
     VkSampler sampler_ = VK_NULL_HANDLE, border_sampler_ = VK_NULL_HANDLE, edge_sampler_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
