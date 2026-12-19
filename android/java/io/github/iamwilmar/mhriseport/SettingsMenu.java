@@ -1817,6 +1817,8 @@ final class SettingsMenu {
         note(tr("Each mod is a folder in ", "每个 MOD 的目录位于 ") + ModFiles.modsDir(folder) + tr(", laid out as for Eden: romfs/ with the game files it "
                 + "replaces, cheats/ with its cheat files. Scripts and cheats apply right away; game files the next time the "
                 + "game starts.", "。目录结构与 Eden 相同：romfs/ 放替换的游戏资源，cheats/ 放金手指。脚本和金手指立即生效，游戏资源需重启游戏。"));
+        note(tr("For loose files, use natives/NSW (Switch) or natives/STM (PC) in the data folder. Restart to sync.",
+                "散装资源放到数据目录的 natives/NSW（Switch）或 natives/STM（PC），重启游戏后同步。"));
         action(tr("Add a mod (archive or PAK)", "添加 MOD（压缩包或 PAK）"),
                 tr("ZIP, 7z, RAR, TAR or PAK. Auto-creates a folder, converts PC resources/PAKs, and orders patches. Restart to apply.",
                         "支持 ZIP、7z、RAR、TAR 与 PAK。自动建独立目录、转换 PC 资源与 PAK 并自动排号。重启游戏生效。"),

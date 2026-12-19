@@ -33,8 +33,9 @@ class MergeAndroidClasses {
         for (var definition : baseline.getClasses()) merged.put(definition.getType(), definition);
         var families = new TreeSet<String>();
         for (int i = 3; i < args.length; ++i) {
-            var family = "Lio/github/iamwilmar/mhriseport/" + args[i];
-            if (!merged.containsKey(family + ";")) throw new IOException("Missing baseline " + family);
+            boolean added = args[i].startsWith("+");
+            var family = "Lio/github/iamwilmar/mhriseport/" + (added ? args[i].substring(1) : args[i]);
+            if (!added && !merged.containsKey(family + ";")) throw new IOException("Missing baseline " + family);
             families.add(family);
         }
         merged.keySet().removeIf(type -> selected(type, families));

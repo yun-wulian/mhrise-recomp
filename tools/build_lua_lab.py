@@ -13,7 +13,7 @@ from mod_archive_dependency import prepare as prepare_mod_archives
 
 RENDERER_ENTRY = "lib/arm64-v8a/libnnsdk.so"
 LOADER_ENTRY = "lib/arm64-v8a/libnier.so"
-SETUP_CLASSES = ("SetupActivity", "DumpScanner")
+SETUP_CLASSES = ("SetupActivity", "DumpScanner", "ModFiles", "+LooseNatives", "RiseTexture")
 EXPECTED_NDK_REVISION = "28.2.13676358"
 
 
@@ -199,7 +199,7 @@ def main():
                     families = ("TouchPad", "Controls") if args.touch_panel_only else SETUP_CLASSES
                     if args.settings_update:
                         families += ("SettingsMenu", "GameActivity", "SaveData", "SaveFiles", "BugReport", "TextPrompt",
-                                     "TouchPad", "Controls", "ModFiles", "ModUi", "DriverActivity",
+                                     "TouchPad", "Controls", "ModUi", "DriverActivity",
                                      "PcLooseMod", "PcPakConverter", "PakSlotManager", "RisePak")
                         replacements[LOADER_ENTRY] = build/"libnier.so"
                     replacements["classes.dex"] = merge_classes(root, staging, args.baseline_apk, dex, jdk, families)

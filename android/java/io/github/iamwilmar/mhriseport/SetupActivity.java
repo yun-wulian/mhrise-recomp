@@ -471,15 +471,37 @@ public final class SetupActivity extends Activity {
                 }
                 prefs.edit().putBoolean(migration, true).apply();
             }
-            try {
-                ModFiles.prepareForLaunch(data);
-            } catch (IOException e) {
-                showResult();
-                android.widget.Toast.makeText(this, tr("Could not prepare PC mod patches: ", "无法准备 PC MOD 补丁：") + e.getMessage(),
-                        android.widget.Toast.LENGTH_LONG).show();
+            File natives = LooseNatives.source(data);
+            if (natives != null || LooseNatives.hasMirrors(data)) {
+                showBusy(tr("PREPARING MODS…", "正在准备 MOD…"), new File(data, "natives").getPath());
+                new Thread(() -> prepareMods(data, natives), "LooseNatives").start();
                 return;
             }
+            prepareMods(data, null);
+            return;
         }
+        launchGame();
+    }
+
+    private void prepareMods(File data, File natives) {
+        try {
+            String warning = ModFiles.prepareForLaunch(data, natives);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (warning != null)
+                    android.widget.Toast.makeText(this, tr("Could not sync natives: ", "无法同步散装 MOD：") + warning,
+                            android.widget.Toast.LENGTH_LONG).show();
+                launchGame();
+            });
+        } catch (IOException e) {
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                showResult(() -> tr("Could not prepare PC mod patches: ", "无法准备 PC MOD 补丁：") + e.getMessage(), ALERT);
+            });
+        }
+    }
+
+    private void launchGame() {
         startActivity(new Intent(this, GameActivity.class));
         overridePendingTransition(0, 0);
         finish();

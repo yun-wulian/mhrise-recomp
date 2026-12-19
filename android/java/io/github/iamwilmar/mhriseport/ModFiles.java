@@ -108,8 +108,8 @@ final class ModFiles {
         return ok;
     }
 
-    private static boolean deleteTree(File f) {
-        File[] kids = f.listFiles();
+    static boolean deleteTree(File f) {
+        File[] kids = Files.isSymbolicLink(f.toPath()) ? null : f.listFiles();
         if (kids != null)
             for (File k : kids) deleteTree(k);
         return f.delete();
@@ -209,8 +209,17 @@ final class ModFiles {
         return d;
     }
 
-    static synchronized void prepareForLaunch(File data) throws IOException {
+    static synchronized String prepareForLaunch(File data, File natives) throws IOException {
+        String warning = null;
+        if (natives != null || LooseNatives.hasMirrors(data)) {
+            try {
+                LooseNatives.sync(data, natives);
+            } catch (IOException | IllegalArgumentException e) {
+                warning = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+        }
         PakSlotManager.prepareForLaunch(data);
+        return warning;
     }
 
     static ImportResult importArchive(ContentResolver cr, Uri uri, File data) throws IOException {
