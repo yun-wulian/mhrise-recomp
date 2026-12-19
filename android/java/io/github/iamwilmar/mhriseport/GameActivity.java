@@ -49,7 +49,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         static native boolean powerRequested();
         static native void powerSample(int plugged, int status, int microamps, int millivolts);
     }
-    private boolean resumed;
+    private volatile boolean resumed;
+    private Rumble rumbler;
     private PowerSampler powerSampler;
 
     // Keep battery service calls off the UI and presentation threads.
@@ -226,6 +227,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
             getWindow().setAttributes(attrs);
         }
         controls = new Controls(this);
+        rumbler = new Rumble(this);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
         applyPad();
         pad = new TouchPad(this, controls, this);
@@ -358,6 +360,8 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     @Override
     protected void onPause() {
+        resumed = false;
+        if (rumbler != null) rumbler.stop();
         if (powerSampler != null) {
             powerSampler.stop();
             powerSampler = null;
@@ -366,7 +370,6 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         applyTurbo(false);
         if (pad != null) pad.releaseAll();  // (un dedo que se queda en un botón al irse la app no lo deja pulsado)
         if (controls != null) controls.saveNow();  // (the app may not come back: swiped away from recents, killed for memory)
-        resumed = false;
         RuntimeLifecycle.update(false, false);
         super.onPause();
     }
@@ -469,6 +472,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     }
 
     void refresh() {
+        pad.refreshControllers();
         controls.save();
         applyPad();
         pad.setRedrawFps(touchFps());
@@ -476,6 +480,20 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         showCapture();
         pad.setModsAvailable(luaScripts());
         applyTurbo(true);
+    }
+
+    void rumble(float low, float high) {
+        Rumble r = rumbler;
+        Controls c = controls;
+        if (resumed && r != null && c != null) r.set(low, high, c.rumble, c.rumblePhone);
+    }
+
+    // Settings' Test button: a short pulse at the chosen strength. False: no controller with a motor is connected.
+    boolean rumbleTest() {
+        Rumble r = rumbler;
+        if (r == null || !r.available(controls.rumblePhone)) return false;
+        r.test(controls.rumble, controls.rumblePhone);
+        return true;
     }
 
     private HudEditor hudEditor;

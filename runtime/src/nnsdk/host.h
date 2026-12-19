@@ -26,6 +26,11 @@ struct NnsdkInput {
     std::atomic<uint64_t> hud_gesture{0};
 };
 
+struct NnsdkRumble {
+    std::atomic<float> low{0.0f}, high{0.0f};
+    std::atomic<int64_t> ns{0};
+};
+
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.
 // La escribe el loader (APP_CMD_TERM_WINDOW / INIT_WINDOW, serial + 1 en cada cambio); el presentador (window.cpp)
 // deja de usar la vieja, crea la superficie y el swapchain en la nueva y apunta en done el serial que ya atendió.

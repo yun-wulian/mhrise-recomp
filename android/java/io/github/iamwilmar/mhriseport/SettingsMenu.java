@@ -1169,6 +1169,15 @@ final class SettingsMenu {
 
     }
 
+    private int iniInt(String name, int lo, int hi, int def) {
+        try {
+            final String v = ini.get(name);
+            if (v != null && !v.trim().isEmpty()) return Math.max(lo, Math.min(hi, Integer.parseInt(v.trim())));
+        } catch (NumberFormatException ignored) {
+        }
+        return def;
+    }
+
     private void buildController() {
         header(tr("Controller", "实体手柄"));
         number(tr("Dead zone", "死区"), tr("How far a controller stick moves before it counts (both sticks).", "实体手柄左右摇杆离开中心多远后开始响应。"), 0, 40, 1, " %",
@@ -1181,6 +1190,41 @@ final class SettingsMenu {
                         + "triggers on Z/RZ) on many generic ones. Change it if the camera won't move or moves on its own.", "选择读取右摇杆的轴。自动模式下，Android 和 Xbox 手柄使用 Z/RZ，部分通用手柄使用 RX/RY。镜头不动或自行移动时可调整。"),
                 new String[] {tr("By controller", "按手柄识别"), "Z / RZ", "RX / RY"}, () -> cfg.rightAxes,
                 v -> cfg.rightAxes = v);
+
+        toggle(tr("Hide touch controls with a controller", "连接手柄时隐藏触控按键"),
+                tr("The settings button stays visible.", "保留设置按钮。"),
+                () -> cfg.hideOnPad ? 1 : 0, v -> cfg.hideOnPad = v != 0);
+
+        header(tr("Haptic feedback", "手柄震动"));
+        number(tr("Strength", "强度"), tr("How strongly the controller vibrates, as a share of the game's own vibration: 100 is as the game "
+                + "asks, 0 turns it off. Raise it if your controller's motors feel weak.", "手柄震动相对于游戏原始震动的强度：100 为游戏原值，0 为关闭。若手柄马达偏弱可调高。"),
+                0, 200, 10, " %", () -> cfg.rumble, v -> cfg.rumble = v);
+        toggle(tr("Vibrate the phone", "手机震动"), tr("When no controller with a motor is connected, play the game's vibration on the phone itself.", "未连接带马达的手柄时，用手机自身播放游戏的震动。"),
+                () -> cfg.rumblePhone ? 1 : 0, v -> cfg.rumblePhone = v == 1);
+        action(tr("Test vibration", "测试震动"), tr("A short pulse on the connected controller at this strength.", "以当前强度让已连接的手柄短暂震动一下。"), () -> {
+            if (!activity.rumbleTest())
+                android.widget.Toast.makeText(activity, tr("No vibration motor found.", "未找到可用的震动马达。"),
+                        android.widget.Toast.LENGTH_SHORT).show();
+        });
+
+        header(tr("Motion controls", "体感操控"));
+        toggle(tr("Gyro aiming", "体感瞄准"), tr("Use the phone's gyroscope as the console controller's motion sensor, for the game's gyro aiming "
+                + "(turn on gyro in the game's own options too). Hold the phone with both hands in landscape.",
+                "将手机陀螺仪作为主机手柄的体感传感器，用于游戏的体感瞄准（需同时在游戏内选项中开启体感）。请双手横向握持手机。"),
+                () -> iniInt("gyro", 0, 1, 0), v -> ini.set("gyro", String.valueOf(v)));
+        number(tr("Gyro sensitivity", "体感灵敏度"), tr("How far the view turns for a given turn of the phone. 100 is one to one.", "手机转动时视角的转动幅度，100 为一比一。"),
+                25, 300, 25, " %", () -> iniInt("gyro_sensitivity", 25, 300, 100), v -> ini.set("gyro_sensitivity", String.valueOf(v)));
+        number(tr("Gyro dead zone", "体感死区"), tr("Turns slower than this are ignored, so the hand's tremor doesn't drift the view.", "低于此速度的转动会被忽略，避免手抖带动视角。"),
+                0, 100, 5, " %", () -> iniInt("gyro_deadzone", 0, 100, 13), v -> ini.set("gyro_deadzone", String.valueOf(v)));
+        number(tr("Gyro smoothing", "体感平滑"), tr("Evens out jerky motion. More is steadier but a little slower to answer.", "使抖动的动作更平稳。数值越高越稳，但响应略慢。"),
+                0, 90, 10, " %", () -> iniInt("gyro_smoothing", 0, 90, 60), v -> ini.set("gyro_smoothing", String.valueOf(v)));
+        toggle(tr("Ignore knocks", "忽略撞击"), tr("Mutes the gyro for a moment when the phone is bumped, such as by pressing a clamped controller's trigger.", "手机受到撞击（如按下夹持手柄的扳机）时暂时屏蔽体感。"),
+                () -> iniInt("gyro_shock", 0, 1, 1), v -> ini.set("gyro_shock", String.valueOf(v)));
+        toggle(tr("Invert horizontal", "水平反向"), tr("Turn the view the other way when the phone turns left and right.", "手机左右转动时视角反向。"),
+                () -> iniInt("gyro_invert_yaw", 0, 1, 0), v -> ini.set("gyro_invert_yaw", String.valueOf(v)));
+        toggle(tr("Invert vertical", "垂直反向"), tr("Turn the view the other way when the phone tilts up and down.", "手机上下倾斜时视角反向。"),
+                () -> iniInt("gyro_invert_pitch", 0, 1, 0), v -> ini.set("gyro_invert_pitch", String.valueOf(v)));
+        note(tr("Needs a phone with a gyroscope. Changes apply within a second.", "需要带陀螺仪的手机。设置在一秒内生效。"));
 
         header(tr("Button mapping", "按键映射"));
         note(tr("Tap a Switch button, then press the controller button you want for it. Everything else keeps its usual "

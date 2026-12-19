@@ -94,6 +94,9 @@ final class Controls {
     boolean touchOn = true;     // los controles en pantalla (apagados: solo el botón del menú)
     int opacity = 70;           // %
     int size = 100;             // %
+    volatile int rumble = 100;
+    volatile boolean rumblePhone;
+    boolean hideOnPad = true;
     int vibration = 2;          // 0 apagada, 1 suave, 2 media, 3 fuerte
     boolean slide = true;       // un dedo que pasa de un botón a otro suelta el primero y pulsa el segundo
     int touchDeadzone = 8;      // % del radio del stick táctil
@@ -187,6 +190,9 @@ final class Controls {
         opacity = prefs.getInt("opacidad", opacity);
         size = prefs.getInt("tamano", size);
         vibration = prefs.getInt("vibracion", vibration);
+        rumble = clampInt(prefs.getInt("rumble", rumble), 0, 200);
+        rumblePhone = prefs.getBoolean("rumble_phone", rumblePhone);
+        hideOnPad = prefs.getBoolean("hide_on_pad", hideOnPad);
         slide = prefs.getBoolean("deslizar", slide);
         touchDeadzone = prefs.getInt("zona_tactil", touchDeadzone);
         stickPress = prefs.getBoolean("toque_stick", stickPress);
@@ -258,6 +264,7 @@ final class Controls {
                     .append(outline[c.ordinal()]).append(',').append(fit[c.ordinal()] ? '1' : '0').append(';');
         }
         SharedPreferences.Editor e = prefs.edit();
+        e.putBoolean("rumble_phone", rumblePhone).putInt("rumble", rumble).putBoolean("hide_on_pad", hideOnPad);
         e.putBoolean("tactil", touchOn).putInt("opacidad", opacity).putInt("tamano", size).putInt("vibracion", vibration)
                 .putBoolean("deslizar", slide).putInt("zona_tactil", touchDeadzone).putBoolean("toque_stick", stickPress)
                 .putInt("zona_mando", padDeadzone).putInt("gatillo", trigger).putInt("stick_derecho", rightAxes)

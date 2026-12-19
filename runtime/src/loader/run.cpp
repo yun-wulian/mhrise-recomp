@@ -251,6 +251,11 @@ int nier_run(const RunConfig& cfg) {
     if (!host.game_malloc || !host.game_free || !host.game_new || !host.game_delete)
         die("main no exporta malloc/free/new/delete");
     reinterpret_cast<void (*)(const NnsdkHost*)>(nnsdk_symbol("nnsdk_attach"))(&host);
+    if (cfg.rumble) {
+        auto attach = reinterpret_cast<void (*)(NnsdkRumble*)>(nnsdk_symbol("nnsdk_attach_rumble"));
+        if (attach) attach(cfg.rumble);
+        else fprintf(stderr, "[hid] controller vibration unavailable in this renderer\n");
+    }
 
     uint32_t stack = std::max<uint32_t>(npdm_stack_size(cfg.exefs + "/main.npdm"), 1 << 20);
     printf("hilo principal con %u KB de pila\n", stack / 1024);

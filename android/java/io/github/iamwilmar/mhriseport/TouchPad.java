@@ -684,8 +684,8 @@ final class TouchPad extends View implements InputManager.InputDeviceListener {
         return false;
     }
 
-    private void refreshControllers() {
-        boolean connected = hasPhysicalController();
+    void refreshControllers() {
+        boolean connected = cfg.hideOnPad && hasPhysicalController();
         if (controllerConnected == connected) return;
         controllerConnected = connected;
         if (editing) return;

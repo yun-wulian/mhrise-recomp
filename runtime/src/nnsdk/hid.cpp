@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "nnsdk/motion.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/types.h"
 #include "nnsdk/nvn/flags.h"
@@ -388,16 +389,27 @@ void StartSixAxisSensor(const SixAxisSensorHandle&) {}
 void StopSixAxisSensor(const SixAxisSensorHandle&) {}
 void SetGyroscopeZeroDriftMode(const SixAxisSensorHandle&, const GyroscopeZeroDriftMode&) {}
 
-// En reposo y plano: solo la gravedad (-1 G en z), sin giro y con los ejes del mando alineados con los del mundo. Así
-// GetQuaternion da la identidad y nada que use el giroscopio se mueve solo.
+// With motion on (mhr.ini "gyro") the phone's sensors; otherwise at rest and flat: only gravity (-1 G on z), no turn and
+// the controller's axes aligned with the world's, so GetQuaternion gives the identity and nothing that uses the gyroscope
+// moves by itself.
 void GetSixAxisSensorState(SixAxisSensorState* out, const SixAxisSensorHandle& handle) {
     memset(out, 0, sizeof *out);
     out->sampling_number = sample_clock();
     out->delta_time = 5'000'000;
     if ((handle.storage >> 8 & 0xFF) != player_id() || !handheld_connected()) return;
+    out->attributes = 1;
+    nnsdk::motion::Reading r;
+    int64_t delta_ns = 0;
+    if (nnsdk::motion::read(&r, &delta_ns)) {
+        memcpy(out->acceleration, r.acceleration, sizeof out->acceleration);
+        memcpy(out->angular_velocity, r.angular_velocity, sizeof out->angular_velocity);
+        memcpy(out->angle, r.angle, sizeof out->angle);
+        memcpy(out->direction, r.direction, sizeof out->direction);
+        out->delta_time = delta_ns;
+        return;
+    }
     out->acceleration[2] = -1.0f;
     out->direction[0] = out->direction[4] = out->direction[8] = 1.0f;
-    out->attributes = 1;
 }
 
 // La misma cuenta que el SDK: las cuatro estimaciones de (x, y, z, w) a partir de la matriz de dirección, se queda la

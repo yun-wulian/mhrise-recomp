@@ -4,7 +4,7 @@
 // mezcladores hasta un VibrationTarget por actuador. Un hilo suyo llama a VibrationNode::Update() cada
 // DefaultVibrationSampleInterval (5 ms, main+0x6f8ba28), y desde el juego se lee de vuelta GetCurrentVibration,
 // IsPlaying y GetCurrentPosition para saber cuánto queda de cada vibración. Por eso el grafo se calcula entero como en
-// el SDK; lo único que no existe es el motor: VibrationTarget no manda el valor a ningún mando.
+// el SDK; la actividad de Android aplica las amplitudes a los motores del mando.
 //
 // Las clases tienen la disposición del SDK (0x40, 0x48, 0x50, 0xd0 y 0x38 bytes, vtable con los destructores y
 // OnNextSampleRequired) porque el juego las reserva con esos tamaños. Un solo mutex recursivo guarda todo el grafo: el
@@ -14,7 +14,9 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <time.h>
 
+#include "nnsdk/host.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/types.h"
 
@@ -292,6 +294,17 @@ Result parse_vibration_file(VibrationFileInfo* info, const uint8_t** data, int32
 
 }  // namespace
 
+namespace {
+
+NnsdkRumble* motors = nullptr;
+float g_acc_low = 0.0f, g_acc_high = 0.0f;
+
+float clamp01(float v) { return v != v ? 0.0f : v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
+}  // namespace
+
+extern "C" void nnsdk_attach_rumble(NnsdkRumble* output) { motors = output; }
+
 namespace nn::hid {
 
 // --- VibrationNode ---
@@ -335,9 +348,16 @@ void VibrationNode::SyncSampleNumber() {
 void VibrationNode::Update() {
     std::lock_guard lock(graph_mutex());
     ++g_sample;
+    g_acc_low = g_acc_high = 0.0f;
     detail::ListNode& head = all_nodes();
     for (detail::ListNode* n = head.next; n != &head; n = n->next) static_cast<VibrationNode*>(n)->SyncSampleNumber();
-    // Aquí el SDK manda a los mandos lo que dejaron los VibrationTarget: la Flip no tiene dónde.
+    if (motors) {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        motors->low.store(clamp01(g_acc_low), std::memory_order_relaxed);
+        motors->high.store(clamp01(g_acc_high), std::memory_order_relaxed);
+        motors->ns.store(static_cast<int64_t>(ts.tv_sec) * 1000000000ll + ts.tv_nsec, std::memory_order_release);
+    }
 }
 
 // --- VibrationNodeConnection ---
@@ -457,7 +477,10 @@ bool VibrationTarget::IsVibrationDeviceHandleSet() const {
 // Sin handle conserva el último valor, como el SDK. Con handle mezcla; el SDK además lo encola para el mando.
 void VibrationTarget::OnNextSampleRequired(VibrationValue* value, detail::ListNode* inputs) {
     std::lock_guard lock(graph_mutex());
-    if (handle_set_) VibrationMixer::OnNextSampleRequired(value, inputs);
+    if (!handle_set_) return;
+    VibrationMixer::OnNextSampleRequired(value, inputs);
+    g_acc_low = std::fmax(g_acc_low, value->amplitude_low);
+    g_acc_high = std::fmax(g_acc_high, value->amplitude_high);
 }
 
 // --- VibrationWriter: el valor que escribe el juego, tal cual ---

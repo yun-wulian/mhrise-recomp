@@ -99,6 +99,7 @@ add_library(nnsdk SHARED
   src/nnsdk/err.cpp
   src/nnsdk/friends.cpp
   src/nnsdk/hid_vibration.cpp
+  src/nnsdk/motion.cpp
   src/nnsdk/image.cpp
   src/nnsdk/ldn.cpp
   src/nnsdk/libc_file.cpp

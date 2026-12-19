@@ -127,6 +127,7 @@ bool start_log_pipe() {
     return true;
 }
 NnsdkInput g_input;
+NnsdkRumble g_rumble;
 // Lo que suma cada fuente; publish() los junta en g_input. Atómicos: los toques llegan desde el hilo de la interfaz de
 // Java (GameActivity), las teclas y los ejes desde el de android_main.
 std::atomic<uint64_t> g_key_buttons{0}, g_axis_buttons{0};
@@ -951,6 +952,43 @@ void read_hotkey() {
     }
 }
 
+void* rumble_pusher(void*) {
+    pthread_setname_np(pthread_self(), "Rumble");
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs attach{JNI_VERSION_1_6, "Rumble", nullptr};
+    if (!g_activity || g_activity->vm->AttachCurrentThread(&env, &attach) != JNI_OK || !env) return nullptr;
+    jclass cls = env->GetObjectClass(g_activity->clazz);
+    jmethodID rumble = cls ? env->GetMethodID(cls, "rumble", "(FF)V") : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear(), rumble = nullptr;
+    if (!rumble) {  // (an app without haptics)
+        g_activity->vm->DetachCurrentThread();
+        return nullptr;
+    }
+    constexpr int64_t kStaleNs = 200ll * 1000000, kRenewNs = 40ll * 1000000;
+    float sent_low = 0.0f, sent_high = 0.0f;
+    int64_t sent_ns = 0;
+    for (;;) {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const int64_t now = static_cast<int64_t>(ts.tv_sec) * 1000000000ll + ts.tv_nsec;
+        float low = 0.0f, high = 0.0f;
+        if (now - g_rumble.ns.load(std::memory_order_acquire) < kStaleNs) {
+            low = g_rumble.low.load(std::memory_order_relaxed);
+            high = g_rumble.high.load(std::memory_order_relaxed);
+        }
+        const bool on = low > 0.0f || high > 0.0f, was_on = sent_low > 0.0f || sent_high > 0.0f;
+        const bool changed = on != was_on || std::fabs(low - sent_low) >= 0.03f || std::fabs(high - sent_high) >= 0.03f;
+        if (changed || (on && now - sent_ns >= kRenewNs)) {
+            env->CallVoidMethod(g_activity->clazz, rumble, static_cast<jfloat>(low), static_cast<jfloat>(high));
+            if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); }
+            sent_low = low;
+            sent_high = high;
+            sent_ns = now;
+        }
+        usleep(on ? 10000 : 16000);
+    }
+}
+
 void* mod_ui_toggler(void*) {
     pthread_setname_np(pthread_self(), "MOD UI");
     JNIEnv* env = nullptr;
@@ -1091,6 +1129,10 @@ void android_main(android_app* app) {
     // la SD cada vez): solo con <datos>/verbose_log.
     g_cfg.watchdog_seconds = access((g_data + "/verbose_log").c_str(), F_OK) == 0 ? 15 : 0;
     g_cfg.input = &g_input;
+    g_cfg.rumble = &g_rumble;
+    pthread_t rumble_thread;
+    if (pthread_create(&rumble_thread, nullptr, rumble_pusher, nullptr) == 0) pthread_detach(rumble_thread);
+    else fprintf(stderr, "[hid] could not start rumble thread\n");
     g_cfg.window_state = &g_window_state;
     g_cfg.text_input = &g_text;
     g_cfg.ask_text = ask_text;

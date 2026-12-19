@@ -10,6 +10,7 @@ struct RunConfig {
     int watchdog_seconds = 15;       // <= 0: sin watchdog
     void* native_window = nullptr;   // ANativeWindow* en la APK; nullptr en la terminal
     int window_width = 0, window_height = 0;
+    struct NnsdkRumble* rumble = nullptr;
     struct NnsdkInput* input = nullptr;  // mando (APK)
     struct NnsdkWindow* window_state = nullptr;  // la ventana cuando cambia (APK)
     struct NnsdkText* text_input = nullptr;          // el teclado (APK)
