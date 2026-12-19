@@ -652,6 +652,10 @@ final class SettingsMenu {
                 tr("The three threads that build each frame go on the fast cores (if the phone has at least three). Off: "
                         + "Android places them.", "设备至少有三个高性能核心时，将三个主要帧处理线程绑定至大核。关闭后由 Android 调度。"),
                 "no_affinity", true);
+        flag(tr("Skip repeated compute binds", "跳过重复的计算绑定"),
+                tr("Reuse unchanged compute bindings. Turn off if graphics glitch.",
+                        "复用未变化的计算管线和资源绑定。画面异常时可关闭。"),
+                "no_compute_skip", true);
         header(tr("Memory and shaders", "内存与着色器"));
         String[] layouts = {"4", "6", "8"};
         pick(tr("Game memory", "游戏内存"),
@@ -2381,7 +2385,7 @@ final class SettingsMenu {
         "resolution_432", "resolution_480", "resolution_576", "resolution_648", "resolution_720", "shadow_cache",
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
         "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
-        "hud_layout", "hud_parts_editing", "cpu_profile", "no_quest_loader_ui",
+        "hud_layout", "hud_parts_editing", "cpu_profile", "no_quest_loader_ui", "no_compute_skip",
     };
 
     private boolean has(String name) {

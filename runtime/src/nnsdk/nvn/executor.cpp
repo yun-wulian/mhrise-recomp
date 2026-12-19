@@ -53,6 +53,7 @@
 #include "nnsdk/nvn/queue_state.h"
 #include "nnsdk/nvn/bindless_access.h"
 #include "nnsdk/nvn/count_check.h"
+#include "nnsdk/nvn/compute_bindings.h"
 #include "nnsdk/nvn/face_nan_probe.h"
 #include "nnsdk/nvn/hunt_cache_path.h"
 #include "nnsdk/nvn/hunt_cpu.h"
@@ -1769,6 +1770,8 @@ private:
     // primera vez que se ven (tirones al entrar en cada zona).
     DriverPipelineCache driver_cache_;
     VkPipeline bound_graphics_ = VK_NULL_HANDLE;  // el enlazado en cmd_
+    ComputeBindings bound_compute_;
+    bool skip_compute_ = true;
     struct DynamicState {
         VkViewport viewport;
         VkRect2D scissor;
@@ -2963,6 +2966,7 @@ private:
         uint64_t pool_scans = 0, pool_visits = 0, pool_memo = 0;
         uint64_t sets_memo = 0, sets_map = 0, sets_new = 0, set_writes = 0, set_templates = 0;
         uint64_t set_alloc_ns = 0, set_update_ns = 0, set_bind_ns = 0, set1_skipped = 0;
+        uint64_t compute_pipeline_skipped = 0, compute_set1_skipped = 0;
         uint64_t pipe_lookups = 0, pipe_memo = 0, pipe_binds = 0, layout_memo = 0, bindless_fast = 0;
         BufferCache::Prof vtx;
     };
@@ -3357,6 +3361,7 @@ void Executor::begin() {
     submit_dispatches_ = 0;
     fault_history_.begin(submitted_.load(std::memory_order_relaxed) + 1, frame_);
     bound_graphics_ = VK_NULL_HANDLE;  // un command buffer nuevo no tiene nada enlazado
+    bound_compute_ = {};
     bound_set0_ = VK_NULL_HANDLE;
     bound_set0_layout_ = VK_NULL_HANDLE;
     bound_dynamic_offsets_.clear();
@@ -4527,6 +4532,7 @@ void Executor::read_flags() {
     cache_sets_ = !NVN_FLAG("no_set_cache");
     templates_ = NVN_FLAG("templates");
     skip_set1_ = !NVN_FLAG("no_skip_set1");
+    skip_compute_ = !NVN_FLAG("no_compute_skip");
     memo_layout_ = !NVN_FLAG("no_layout_memo");
     buffer_cache_.watch = NVN_FLAG("watch_vertices");
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
@@ -5544,6 +5550,7 @@ bool Executor::gpu_unswizzle(const Texture& t, uint32_t level, uint32_t layer, c
     const uint32_t gx = std::min<uint32_t>(groups, 65535), gy = (groups + gx - 1) / gx;
     const uint32_t params[9] = {row_bytes / 16, rows, lv.height_blocks, bh, bd, block_size, block_row_size, slice_size, gx};
     note_gpu_work();
+    bound_compute_ = {};
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, unswizzle_pipeline_);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, unswizzle_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd_, unswizzle_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
@@ -5564,6 +5571,7 @@ bool Executor::bc_gpu_decode(const Texture& t, const LevelLayout& lv, VkBuffer b
     const uint32_t per_chunk = static_cast<uint32_t>(std::max<size_t>(1, kStagingChunk / std::max<size_t>(pitch * 4, 1)));
     LoadTimer timer(*this, kLdDeswizzle, size_t{lv.width} * lv.height * 4);
     note_gpu_work();
+    bound_compute_ = {};
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bc_pipeline_);
     bool any = false;
     for (uint32_t z = 0; z < std::max(lv.depth, 1u); z++) {
@@ -13199,9 +13207,19 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         dispatch_access.access |= transfer_write.access;
     }
     sync_memory(cmd_, prior_writes, dispatch_access);
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, 1, &set, 0, nullptr);
-    if (bindless) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, nvnshader::kBindlessSet, 1, &bindless, 0, nullptr);
+    static_assert(nvnshader::kBindlessSet == 1);
+    if (!skip_compute_) bound_compute_ = {};
+    const auto changes = bound_compute_.update(p, l.pipeline, bindless);
+    if (changes.pipeline) vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    const VkDescriptorSet sets[]{set, bindless};
+    const bool both = skip_compute_ && changes.bindless;
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, both ? 2 : 1, sets, 0, nullptr);
+    if (!skip_compute_ && bindless)
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 1, 1, &bindless, 0, nullptr);
+    if (prof_timing_) {
+        fine_.compute_pipeline_skipped += !changes.pipeline;
+        fine_.compute_set1_skipped += bindless && !changes.bindless;
+    }
     prof_gpu_mark("compute");
     if (crumbs_on_) {
         char label[64];
@@ -14491,6 +14509,8 @@ void Executor::profile_frame() {
                 f.set_alloc_ns / timed, f.set_update_ns / timed, f.set_bind_ns / timed, f.set1_skipped / frames,
                 f.pipe_lookups / frames, f.pipe_memo / frames, f.pipe_binds / frames, f.layout_memo / frames,
                 f.bindless_fast / frames);
+        NVN_LOG("compute binds skipped per frame: pipelines %.0f, set 1 %.0f\n",
+                f.compute_pipeline_skipped / frames, f.compute_set1_skipped / frames);
         fine_ = FineProf{};
         memset(prof_split_ns_, 0, sizeof prof_split_ns_);
     }
