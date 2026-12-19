@@ -39,8 +39,52 @@ public final class RiseTextureSizingTest {
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError();
     }
+    private static byte[] padded(byte[] packed, int alignment) {
+        ByteBuffer src = RisePak.le(packed);
+        int levels = Byte.toUnsignedInt(src.get(15)) / 16;
+        int bytes = 40 + levels * 16;
+        for (int i = 0; i < levels; i++) {
+            int pitch = src.getInt(48 + i * 16), rows = src.getInt(52 + i * 16) / pitch;
+            bytes += ((pitch + alignment - 1) / alignment) * alignment * rows;
+        }
+        int offset = 40 + levels * 16;
+        byte[] result = Arrays.copyOf(packed, bytes);
+        Arrays.fill(result, offset, bytes, (byte) 0xa5);
+        ByteBuffer dst = RisePak.le(result);
+        for (int i = 0; i < levels; i++) {
+            int record = 40 + i * 16, pitch = src.getInt(record + 8), rows = src.getInt(record + 12) / pitch;
+            int stride = ((pitch + alignment - 1) / alignment) * alignment;
+            dst.putLong(record, offset).putInt(record + 8, stride).putInt(record + 12, rows * stride);
+            for (int row = 0; row < rows; row++) {
+                System.arraycopy(packed, (int) src.getLong(record) + row * pitch, result, offset, pitch);
+                offset += stride;
+            }
+        }
+        return result;
+    }
+    private static void checkPadded(File dir, byte[] packed) throws IOException {
+        check(Arrays.equals(convert(dir, packed, null, false), convert(dir, padded(packed, 256), null, false)));
+    }
+    private static void rejectMip(File dir, byte[] data) throws IOException {
+        try {
+            convert(dir, data, null, false);
+            throw new AssertionError("Invalid mip layout accepted");
+        } catch (IOException expected) {
+            check(expected.getMessage().contains("Invalid PC texture mip"));
+        }
+    }
     public static void main(String[] args) throws IOException {
         File dir = Files.createTempDirectory(new File(args[0]).toPath(), "tex-sizing-").toFile();
+        byte[] bc = bc7Texture(32, 17, 3, 98);
+        checkPadded(dir, bc);
+        checkPadded(dir, rgbaTexture(33, 17, 3, 28));
+        checkPadded(dir, rgbaTexture(269, 259, 2, 29));
+        checkPadded(dir, rgbaTexture(2047, 2048, 1, 29));
+        rejectMip(dir, padded(rgbaTexture(17, 11, 1, 28), 128));
+        byte[] truncated = padded(bc, 256);
+        rejectMip(dir, Arrays.copyOf(truncated, truncated.length - 1));
+        RisePak.le(truncated).putInt(52, 128 * 5);
+        rejectMip(dir, truncated);
         byte[] full = texture(6144, 13, 6, 0);
         byte[] custom = convert(dir, full, null, false);
         check(Arrays.equals(custom, convert(dir, texture(384, 9, 6, 4), null, false)));

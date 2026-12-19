@@ -228,35 +228,41 @@ final class RiseTexture {
                 for (int i = first; i < first + count; i++) {
                     int srcMipW = Math.max(1, w >> i), srcMipH = Math.max(1, y >> i);
                     int srcRows = div(srcMipH, srcBlock), srcWidth = div(srcMipW, srcBlock);
-                    int srcPitch = Math.multiplyExact(srcWidth, bpp);
+                    int packedPitch = Math.multiplyExact(srcWidth, bpp);
                     int slices = Math.max(1, depth >> i), record = 16 * (image * levels + i);
+                    // PC mips can have D3D12 row padding. Only the source advances by that stride.
+                    int srcPitch = srcMips.getInt(record + 8);
                     long srcSliceSize = (long) srcPitch * srcRows, srcSize = srcSliceSize * slices;
                     long offset = srcMips.getLong(record);
-                    if (srcSize > Integer.MAX_VALUE || srcMips.getInt(record + 8) != srcPitch
+                    if (srcPitch < packedPitch || (srcPitch != packedPitch && srcPitch % 256 != 0)
+                            || srcSize > Integer.MAX_VALUE
                             || srcMips.getInt(record + 12) != srcSliceSize || offset < HEADER + table.length
                             || offset > in.length() - srcSize)
-                        throw new IOException("Invalid PC texture mip " + i);
+                        throw new IOException("Invalid PC texture mip " + i + " (" + srcMipW + "x" + srcMipH
+                                + ", pitch " + srcPitch + " for rows of " + packedPitch + " bytes)");
                     ByteBuffer rawPixels = in.getChannel().map(FileChannel.MapMode.READ_ONLY, offset, srcSize);
                     ByteBuffer pixels;
-                    int rows, width, pitch;
+                    int rows, width, pitch, readStride;
                     if (compressToBc3) {
                         int mipW = Math.max(1, srcMipW >> extraDownscaleShift);
                         int mipH = Math.max(1, srcMipH >> extraDownscaleShift);
                         byte[] encoded;
                         if (extraDownscaleShift > 0) {
-                            byte[] down = downsampleRgba(rawPixels, srcMipW, srcMipH, extraDownscaleShift);
-                            encoded = encodeBc3(ByteBuffer.wrap(down), mipW, mipH);
+                            byte[] down = downsampleRgba(rawPixels, srcMipW, srcMipH, srcPitch, extraDownscaleShift);
+                            encoded = encodeBc3(ByteBuffer.wrap(down), mipW, mipH, mipW * 4);
                         } else {
-                            encoded = encodeBc3(rawPixels, mipW, mipH);
+                            encoded = encodeBc3(rawPixels, mipW, mipH, srcPitch);
                         }
                         rows = div(mipH, outBlock);
                         width = div(mipW, outBlock);
                         pitch = Math.multiplyExact(width, outBpp);
+                        readStride = pitch;
                         pixels = ByteBuffer.wrap(encoded);
                     } else {
                         rows = srcRows;
                         width = srcWidth;
-                        pitch = srcPitch;
+                        pitch = packedPitch;
+                        readStride = srcPitch;
                         pixels = rawPixels;
                     }
                     int bh = 1 << baseHeight;
@@ -281,7 +287,7 @@ final class RiseTexture {
                                             int z = slab * bd + dz;
                                             if (z >= slices || row >= rows || x >= pitch)
                                                 continue;
-                                            pixels.position((z * rows + row) * pitch + x);
+                                            pixels.position((z * rows + row) * readStride + x);
                                             pixels.get(gob, s, Math.min(16, pitch - x));
                                         }
                                         for (int j = 511; j >= 0; j--)
@@ -311,10 +317,12 @@ final class RiseTexture {
         }
     }
 
-    private static byte[] downsampleRgba(ByteBuffer src, int w, int h, int shift) {
+    private static byte[] downsampleRgba(ByteBuffer src, int w, int h, int stride, int shift) {
         byte[] cur = new byte[Math.multiplyExact(w, Math.multiplyExact(h, 4))];
-        src.position(0);
-        src.get(cur);
+        for (int row = 0; row < h; row++) {
+            src.position(row * stride);
+            src.get(cur, row * w * 4, w * 4);
+        }
         int cw = w, ch = h;
         for (int step = 0; step < shift; step++) {
             int nw = Math.max(1, cw >> 1), nh = Math.max(1, ch >> 1);
@@ -343,7 +351,7 @@ final class RiseTexture {
     // Pure-Java BC3 (DXT5) encoder: 8-byte interpolated alpha block + 8-byte 4-color RGB565 block.
     // Preserves 8-bit alpha fidelity (choosing 8-level vs 6-level+0/255 mode per block) and ignores
     // fully transparent pixels when fitting RGB endpoints to prevent dark edge halos on VFX sprites.
-    private static byte[] encodeBc3(ByteBuffer rgba, int width, int height) {
+    private static byte[] encodeBc3(ByteBuffer rgba, int width, int height, int stride) {
         int blocksW = div(width, 4), blocksH = div(height, 4);
         byte[] out = new byte[Math.multiplyExact(blocksW, Math.multiplyExact(blocksH, 16))];
         int[] br = new int[16], bg = new int[16], bb = new int[16], ba = new int[16];
@@ -356,7 +364,7 @@ final class RiseTexture {
                 int baseX = bx * 4;
                 for (int dy = 0; dy < 4; dy++) {
                     int py = Math.min(baseY + dy, height - 1);
-                    int rowOff = py * width * 4;
+                    int rowOff = py * stride;
                     for (int dx = 0; dx < 4; dx++) {
                         int px = Math.min(baseX + dx, width - 1);
                         int p = rowOff + px * 4;
