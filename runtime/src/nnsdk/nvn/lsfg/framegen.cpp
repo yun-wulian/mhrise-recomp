@@ -38,6 +38,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/present_image.h"
+#include "nnsdk/nvn/filters.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/chain.h"
 #include "nnsdk/nvn/lsfg/dll.h"
@@ -553,8 +554,11 @@ bool FrameGen::record_blit(hud::Uploads& uploads, VkCommandBuffer blit, const Wi
         return disable(std::string("vkBeginCommandBuffer: ") + vk_result_name(r)), false;
     present_image_barrier(blit, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const Image& out = chain_->output();
-    compose_picture(blit, out.image, out.view, out.extent, {{0,0}, out.extent}, image, w.format, w.extent);
-    hud::record(uploads, blit, image, w.extent, w.format, w.display_extent);
+    VkImage src = out.image;
+    VkImageView sampled = out.view;
+    filters::apply_generated(blit, out.view, out.view_format ? out.view_format : out.format, out.extent, src, sampled);
+    compose_picture(blit, src, sampled, out.extent, {{0,0}, out.extent}, image, w.format, w.extent);
+    hud::record(uploads, blit, image, w.extent, w.format, w.display_extent, w.capture_layers);
     present_image_barrier(blit, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (VkResult r = vkEndCommandBuffer(blit); r != VK_SUCCESS)
         return disable(std::string("vkEndCommandBuffer: ") + vk_result_name(r)), false;

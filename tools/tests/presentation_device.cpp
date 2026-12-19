@@ -149,11 +149,12 @@ bool composed_frames(bool generated, int height, const std::string& reference) {
     }
     if (!nvnCommandBufferInitialize(&cb, nullptr)) return false;
     void* target = &tex[0];
-    const float red[]{1, 0, 0, 1};
+    const bool warm = getenv("WSI_EXPECT_WARM") != nullptr;
+    const float red[]{1, 0, 0, 1}, gray[]{0.5f, 0.5f, 0.5f, 1};
     const CopyRegion full{0,0,0,128,72,1};
     nvnCommandBufferBeginRecording(&cb);
     nvnCommandBufferSetRenderTargets(&cb, 1, &target, nullptr, nullptr, nullptr);
-    nvnCommandBufferClearColor(&cb, 0, red, 15);
+    nvnCommandBufferClearColor(&cb, 0, warm ? gray : red, 15);
     nvnCommandBufferSetRenderTargets(&cb, 0, nullptr, nullptr, nullptr, nullptr);
     nvnCommandBufferCopyTextureToTexture(&cb, target, nullptr, &full, &tex[1], nullptr, &full, 0);
     auto* list = reinterpret_cast<CommandList*>(nvnCommandBufferEndRecording(&cb));
@@ -221,6 +222,9 @@ bool composed_frames(bool generated, int height, const std::string& reference) {
                 const uint8_t r = inside ? 255 : 0;
                 ++checked;
                 bool correct = bytes[at] == r && !bytes[at+1] && !bytes[at+2];
+                if (warm && inside)
+                    correct = bytes[at] > bytes[at+1] + 3 && bytes[at+1] > bytes[at+2] + 5 &&
+                              bytes[at+1] >= 123 && bytes[at+1] <= 133;
                 if (!golden.empty()) correct = std::equal(bytes+at, bytes+at+4, golden.data()+i) &&
                     (!inside ? bytes[at] == 0 : bytes[at] >= 254) && !bytes[at+1] && !bytes[at+2];
                 if (!correct) {

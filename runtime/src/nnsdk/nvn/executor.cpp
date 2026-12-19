@@ -60,6 +60,7 @@
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/page_watch/block_watch.h"
 #include "nnsdk/nvn/present_image.h"
+#include "nnsdk/nvn/filters.h"
 #include "nnsdk/nvn/texture_region.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
@@ -13292,8 +13293,11 @@ PicturePath Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkForm
         fsr_guard_off_ = false, fsr_guard_frames_ = 0;
     }
     const VkExtent2D size{static_cast<uint32_t>(t.desc.width), static_cast<uint32_t>(t.desc.height)};
-    const VkImageView fsr_view = fsr_ok && crop.offset.x == 0 && crop.offset.y == 0 ? view(t, {}, ViewUse::Sampled) : VK_NULL_HANDLE;
-    return compose_picture(cmd, t.image, fsr_view, size, crop, dst, format, extent);
+    const bool scale = fsr_ok && crop.offset.x == 0 && crop.offset.y == 0;
+    VkImage src = t.image;
+    VkImageView sampled = scale || filters::enabled() ? view(t, {}, ViewUse::Sampled) : VK_NULL_HANDLE;
+    filters::apply(cmd, sampled, t.vk_format, size, src, sampled);
+    return compose_picture(cmd, src, scale ? sampled : VK_NULL_HANDLE, size, crop, dst, format, extent);
 }
 
 // DEPURACIÓN: copia una textura de color a RGBA8 en la CPU y la guarda como PPM en <datos>/volcados.

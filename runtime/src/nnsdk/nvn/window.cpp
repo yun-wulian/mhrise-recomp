@@ -200,7 +200,7 @@ bool build_swapchain(nvn::Window& w) {
     info.imageArrayLayers = 1;
     info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     const bool capture_layers = NVN_FLAG("capture_layers");
-    w.capture_layers = capture_layers && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    w.capture_layers = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
     if (w.capture_layers) info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     else if (capture_layers) NVN_LOG("capture_layers: surface does not allow swapchain readback\n");
     info.preTransform = transform;
@@ -835,7 +835,7 @@ bool submit_present(nvn::Window& w, const nvn::ResourceRef<nvn::Texture>& source
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(slot.cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     }
-    hud::record(slot.hud, slot.cmd, target.image, w.extent, w.format, w.display_extent);
+    hud::record(slot.hud, slot.cmd, target.image, w.extent, w.format, w.display_extent, w.capture_layers);
     const auto final_layout = slot.probe.record(slot.cmd, t, crop, w, target.image, path);
     present_image_barrier(slot.cmd, target.image, final_layout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if ((r = vkEndCommandBuffer(slot.cmd)) != VK_SUCCESS ||

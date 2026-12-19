@@ -38,9 +38,9 @@ void shader_done();
 struct Buffer;
 // Held by the submission slot until its fence completes.
 struct Uploads {
-    std::shared_ptr<Buffer> counter, panel;
+    std::shared_ptr<Buffer> counter, panel, under;
 };
 void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format,
-            VkExtent2D display_extent = {});
+            VkExtent2D display_extent = {}, bool readable = false);
 
 }  // namespace nvn::hud

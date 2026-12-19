@@ -296,6 +296,17 @@ final class SettingsMenu {
                         "FSR 1 分两步放大和锐化，SGSR 1 一次完成缩放，线性缩放采用简单滤波。"),
                 new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, new String[] {null, "sgsr", "no_fsr"});
 
+        choice(tr("Picture filter", "画面滤镜"),
+                tr("Apply a filter before scaling, including generated frames.", "在缩放前应用滤镜，同时处理插帧画面。"),
+                new String[] {tr("Off", "关闭"), tr("Balanced", "均衡"), tr("Sharpen", "锐化"), tr("Clarity", "清晰"),
+                        tr("Vivid", "鲜艳"), tr("Cinematic", "电影"), tr("Bright", "明亮"), tr("Warm", "暖色"),
+                        tr("Cool", "冷色")}, () -> iniInt("picture_filter", 0, 8, 0), v -> ini.set("picture_filter", String.valueOf(v)));
+        choice(tr("Filter strength", "滤镜强度"), tr("Adjust the selected filter.", "调整当前滤镜的强度。"),
+                new String[] {tr("Light", "弱"), tr("Medium", "中"), tr("Strong", "强")}, () -> {
+                    int n = iniInt("filter_strength", 0, 100, 65);
+                    return n < 50 ? 0 : n < 85 ? 1 : 2;
+                }, v -> ini.set("filter_strength", v == 1 ? null : v == 0 ? "35" : "100"));
+
         header(tr("Picture", "图像"));
         final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps", "fps_90", "fps_120"};
         choice(tr("FPS limit", "帧率上限"),
@@ -311,6 +322,28 @@ final class SettingsMenu {
                 });
         flag(tr("FPS counter", "帧率计数器"), tr("The number in the corner.", "在屏幕角落显示帧率。"), "no_fps",
                 true);
+
+        choice(tr("Overlay position", "悬浮窗位置"), tr("Where the counter and the box sit on the screen. Applies at once.", "帧率与指标框在屏幕上的位置。立即生效。"),
+                new String[] {tr("Top left", "左上"), tr("Top middle", "上中"), tr("Top right", "右上"),
+                        tr("Bottom left", "左下"), tr("Bottom middle", "下中"), tr("Bottom right", "右下")},
+                () -> iniInt("hud_pos", 0, 5, 0), v -> ini.set("hud_pos", String.valueOf(v)));
+        choice(tr("Overlay size", "悬浮窗大小"), tr("Size of the text in the box. Applies at once.", "指标框的文字大小。立即生效。"),
+                new String[] {tr("Small", "小"), tr("Normal", "标准"), tr("Large", "大")},
+                () -> iniInt("hud_size", 0, 2, 1), v -> ini.set("hud_size", String.valueOf(v)));
+        choice(tr("Overlay layout", "悬浮窗布局"), tr("Vertical: one line per item. Horizontal: all items in one row along the edge, "
+                        + "like Winlator's. Applies at once.", "纵向：每项一行。横向：所有项目排成一行。立即生效。"),
+                new String[] {tr("Vertical", "纵向"), tr("Horizontal", "横向")},
+                () -> iniInt("hud_horizontal", 0, 1, 0), v -> ini.set("hud_horizontal", String.valueOf(v)));
+        final int[] opacities = {100, 80, 60, 40, 20, 0};
+        choice(tr("Overlay opacity", "悬浮窗不透明度"), tr("How much of the box's background covers the game; the text stays solid. "
+                        + "0 leaves only the text. Applies at once.", "指标框背景遮住游戏画面的程度，文字始终不透明。0：仅显示文字。立即生效。"),
+                new String[] {"100 %", "80 %", "60 %", "40 %", "20 %", "0 %"}, () -> {
+                    final int cur = iniInt("hud_opacity", 0, 100, 100);
+                    int best = 0;
+                    for (int i = 1; i < opacities.length; i++)
+                        if (Math.abs(opacities[i] - cur) < Math.abs(opacities[best] - cur)) best = i;
+                    return best;
+                }, v -> ini.set("hud_opacity", String.valueOf(opacities[v])));
 
         header(tr("Performance overlay", "性能监视"));
         note(tr("More lines under the FPS counter, each on its own. With any of them on, the counter becomes a small box "

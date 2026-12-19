@@ -26,6 +26,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/shaders/spirv.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/ini.h"
 
@@ -51,11 +52,8 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
     return UINT32_MAX;
 }
 
-constexpr uint32_t kW = 44, kH = 26;       // en píxeles del swapchain (1920x1080): solo el número, que no estorbe
-constexpr int32_t kX = 8, kY = 8;          // esquina superior izquierda
-// The overlay with its other lines: a box at most this big (scale-2 text, 12 x 20 pixels a character and a line)
+constexpr int32_t kX = 8;
 constexpr int kStatsLines = 9;
-constexpr uint32_t kStatsW = 360, kStatsH = 20 * kStatsLines + 10;
 std::atomic<bool> g_power_requested{false};
 std::atomic<BatteryPower> g_power{};
 std::atomic<int> g_building{0};  // pipelines in the background threads (shader_queued / shader_done)
@@ -172,7 +170,7 @@ public:
         trim(generated_, last_real_);
     }
     void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format,
-                VkExtent2D display_extent) {
+                VkExtent2D display_extent, bool readable) {
         uploads.panel.reset();
         // The counter goes off with no_fps in mhr.ini (live, as always) or from the panel, which writes that same line:
         // the choice also holds the next time the game opens.
@@ -185,46 +183,145 @@ public:
         if (!bgra && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) return;
         const bool compact = (display_extent.height > 0 && display_extent.height >= (extent.height * 3) / 2) ||
                              extent.height < 960;
-        const int32_t ox = compact ? 4 : kX, oy = compact ? 4 : kY;
-        const bool stats = stats_enabled();
-        if (!hidden_ && stats) {
-            const int stats_scale = compact ? 1 : 2;
-            const uint32_t min_w = compact ? kStatsW / 2 : kStatsW, min_h = compact ? kStatsH / 2 : kStatsH;
-            if (extent.width >= static_cast<uint32_t>(ox) + min_w &&
-                extent.height >= static_cast<uint32_t>(oy) + min_h &&
-                reserve(uploads.counter, kStatsW, kStatsH)) {
-                sample(now);
-                Buffer& b = *uploads.counter;
-                uint32_t bw = 0, bh = 0;
-                draw_stats(reinterpret_cast<Rgba*>(b.data), bgra, stats_scale, &bw, &bh);
-                VkBufferImageCopy region{};
-                region.bufferRowLength = kStatsW;
-                region.bufferImageHeight = kStatsH;
-                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.imageOffset = {ox, oy, 0};
-                region.imageExtent = {bw, bh, 1};
-                overlay_copy(cmd, b, image, region);
-            }
-        } else if (!hidden_) {
-            const uint32_t box_w = compact ? 20 : kW, box_h = compact ? 11 : kH;
-            if (extent.width >= static_cast<uint32_t>(ox) + box_w &&
-                extent.height >= static_cast<uint32_t>(oy) + box_h &&
-                reserve(uploads.counter, kW, kH)) {
-                Buffer& b = *uploads.counter;
-                draw(reinterpret_cast<Rgba*>(b.data), bgra, compact);
-                VkBufferImageCopy region{};
-                region.bufferRowLength = kW;
-                region.bufferImageHeight = kH;
-                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                region.imageOffset = {ox, oy, 0};
-                region.imageExtent = {box_w, box_h, 1};
-                overlay_copy(cmd, b, image, region);
+        if (!hidden_) {
+            refresh_config(now);
+            const bool stats = stats_enabled();
+            if (stats) sample(now);
+            const int margin = compact ? 4 : kX;
+            const int scale = cell_ ? cell_ : compact ? 1 : stats ? 2 : 3;
+            VkBufferImageCopy region{};
+            if (draw_stats(uploads.counter, bgra, scale, stats, static_cast<int>(extent.width) - 2 * margin,
+                           static_cast<int>(extent.height) - 2 * margin, region)) {
+                const auto w = region.imageExtent.width, h = region.imageExtent.height;
+                const int32_t x = anchor_x(extent.width, w, margin);
+                const int32_t y = pos_bottom_ ? static_cast<int32_t>(extent.height - h) - margin : margin;
+                region.imageOffset = {x, y, 0};
+                if (opacity_ < 100 && readable && blend_ready() && reserve(uploads.under, w, h))
+                    blend_record(uploads, cmd, image, region, bgra);
+                else
+                    overlay_copy(cmd, *uploads.counter, image, region);
             }
         }
         record_panel(uploads, cmd, image, extent, bgra, now);
     }
 
 private:
+    struct Blend {
+        VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        PFN_vkCmdPushDescriptorSetKHR push = nullptr;
+        bool tried = false, ok = false;
+    } blend_;
+
+    bool blend_ready() {
+        if (!blend_.tried) {
+            blend_.tried = true;
+            blend_.ok = blend_init();
+            NVN_LOG("hud: translucent overlay %s\n", blend_.ok ? "ready" : "unavailable");
+        }
+        return blend_.ok;
+    }
+
+    bool blend_init() {
+        VkContext* c = vk();
+        if (!c->push_descriptor) return false;
+        blend_.push = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(c->device, "vkCmdPushDescriptorSetKHR"));
+        if (!blend_.push) return false;
+        VkDescriptorSetLayoutBinding bindings[2]{};
+        for (uint32_t k = 0; k < 2; k++) {
+            bindings[k].binding = k;
+            bindings[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[k].descriptorCount = 1;
+            bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+        li.bindingCount = 2;
+        li.pBindings = bindings;
+        if (vkCreateDescriptorSetLayout(c->device, &li, nullptr, &blend_.set_layout) != VK_SUCCESS) return false;
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 5 * sizeof(uint32_t)};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &blend_.set_layout;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &range;
+        if (vkCreatePipelineLayout(c->device, &pli, nullptr, &blend_.layout) != VK_SUCCESS) return false;
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = sizeof k_hud_blend_spv;
+        mi.pCode = k_hud_blend_spv;
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(c->device, &mi, nullptr, &module) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
+        pi.layout = blend_.layout;
+        const VkResult made = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pi, nullptr, &blend_.pipeline);
+        vkDestroyShaderModule(c->device, module, nullptr);
+        return made == VK_SUCCESS;
+    }
+
+    void blend_record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, const VkBufferImageCopy& region, bool bgra) {
+        const uint32_t bw = region.imageExtent.width, bh = region.imageExtent.height;
+        const VkBuffer under = uploads.under->buffer;
+        present_image_barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, under, 1, &region);
+
+        VkMemoryBarrier to_shader{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &to_shader, 0, nullptr, 0, nullptr);
+        const Rgba back = bgra ? Rgba{kBack.b, kBack.g, kBack.r, kBack.a} : kBack;
+        uint32_t backdrop;
+        memcpy(&backdrop, &back, sizeof backdrop);
+        const uint32_t params[5] = {bw, bh, region.bufferRowLength, backdrop, static_cast<uint32_t>(opacity_)};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blend_.pipeline);
+        VkDescriptorBufferInfo infos[2] = {{under, 0, VK_WHOLE_SIZE}, {uploads.counter->buffer, 0, VK_WHOLE_SIZE}};
+        VkWriteDescriptorSet writes[2]{};
+        for (uint32_t i = 0; i < 2; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &infos[i];
+        }
+        blend_.push(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, blend_.layout, 0, 2, writes);
+        vkCmdPushConstants(cmd, blend_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
+        vkCmdDispatch(cmd, (bw + 15) / 16, (bh + 7) / 8, 1);
+
+        VkMemoryBarrier from_shader{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        from_shader.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        from_shader.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &from_shader, 0, nullptr, 0, nullptr);
+        present_image_barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(cmd, under, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+
+    void refresh_config(int64_t now) {
+        if (cfg_at_ && now - cfg_at_ < 500000000) return;
+        cfg_at_ = now;
+        const auto values = nnsdk::ini::read();
+        const auto v = [&](const char* name, int def, int lo, int hi) {
+            const auto it = values.find(name);
+            if (it == values.end() || it->second.empty()) return def;
+            return std::clamp(static_cast<int>(strtol(it->second.c_str(), nullptr, 10)), lo, hi);
+        };
+        const int pos = v("hud_pos", 0, 0, 5);
+        pos_col_ = pos % 3;
+        pos_bottom_ = pos >= 3;
+        cell_ = 1 + v("hud_size", -1, 0, 2);
+        horizontal_ = v("hud_horizontal", 0, 0, 1) != 0;
+        opacity_ = v("hud_opacity", 100, 0, 100);
+    }
+    // Left edge of a box w pixels wide: against the left or right edge (kX away), or centred
+    int32_t anchor_x(uint32_t screen, uint32_t w, int margin) const {
+        if (pos_col_ == 1) return static_cast<int32_t>((screen - w) / 2);
+        return pos_col_ == 2 ? static_cast<int32_t>(screen - w) - margin : margin;
+    }
+    int pos_col_ = 0;  // 0 left, 1 middle, 2 right
+    bool pos_bottom_ = false, horizontal_ = false;
+    int cell_ = 0, opacity_ = 100;
+    int64_t cfg_at_ = 0;
+
     static void overlay_copy(VkCommandBuffer cmd, const Buffer& b, VkImage image, const VkBufferImageCopy& region) {
         order_present_writes(cmd, image);
         vkCmdCopyBufferToImage(cmd, b.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -489,7 +586,7 @@ private:
         Buffer& b = *next;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = size;
-        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         VkMemoryRequirements req;
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         if (vkCreateBuffer(c->device, &bi, nullptr, &b.buffer) != VK_SUCCESS) return fail();
@@ -609,7 +706,8 @@ private:
         }
     }
     // The box: the FPS (in its colour) and each line that's on. bw, bh: the part of the buffer drawn.
-    void draw_stats(Rgba* px, bool bgra, int scale, uint32_t* bw, uint32_t* bh) {
+    bool draw_stats(std::shared_ptr<Buffer>& buffer, bool bgra, int scale, bool stats, int available_w,
+                    int available_h, VkBufferImageCopy& region) {
         if (last_real_ - text_at_ > 250000000 || !text_at_) {
             text_at_ = last_real_;
             shown_ = static_cast<int>(reals_.size() + generated_.size());
@@ -622,7 +720,8 @@ private:
         int n = 0;
         const int target = generated_.empty() ? 30 : 60;
         const Rgba fps_color = shown_ >= target - 1 ? kGood : shown_ >= target * 5 / 6 ? kWarn : kBad;
-        if (generated_.empty()) snprintf(lines[n].text, sizeof lines[n].text, "%d FPS", std::min(shown_, 999));
+        if (!stats) snprintf(lines[n].text, sizeof lines[n].text, "%d", std::min(shown_, 999));
+        else if (generated_.empty()) snprintf(lines[n].text, sizeof lines[n].text, "%d FPS", std::min(shown_, 999));
         else snprintf(lines[n].text, sizeof lines[n].text, "%d FPS  %d REAL", std::min(shown_, 999),
                       static_cast<int>(reals_.size()));
         lines[n++].color = fps_color;
@@ -665,25 +764,44 @@ private:
         }
         // Debug → Detailed log or GPU breadcrumbs left on: the game runs at a third of its speed or less with either,
         // which looks like stutter and a low frame rate. Said here, so it isn't taken for the port being slow.
-        if (n < kStatsLines && (NVN_FLAG("verbose_log") || NVN_FLAG("breadcrumbs") || NVN_FLAG("breadcrumbs_compute") ||
+        if (stats && n < kStatsLines && (NVN_FLAG("verbose_log") || NVN_FLAG("breadcrumbs") || NVN_FLAG("breadcrumbs_compute") ||
                                 NVN_FLAG("breadcrumbs_light"))) {
             snprintf(lines[n].text, sizeof lines[n].text, "DEBUG ON  SLOW");
             lines[n++].color = kBad;
         }
-        size_t longest = 0;
-        for (int k = 0; k < n; k++) longest = std::max(longest, strlen(lines[k].text));
-        const int step = 6 * scale, line_h = 10 * scale, pad = 4 * scale;
-        const int w = std::min<int>(kStatsW, static_cast<int>(longest) * step - scale + 2 * pad);
-        const int h = std::min<int>(kStatsH, n * line_h + 2 * pad - 3 * scale);
+        if (available_w < 1 || available_h < 1) return false;
+        int xs[kStatsLines], ys[kStatsLines], w, h;
+        for (;;) {
+            const int pad = (stats ? 4 : 1) * scale;
+            int x = pad, y = pad;
+            w = 0;
+            for (int k = 0; k < n; ++k) {
+                const int width = static_cast<int>(strlen(lines[k].text)) * 6 * scale - scale;
+                if (k && (!horizontal_ || x + width + pad > available_w)) {
+                    x = pad;
+                    y += 10 * scale;
+                }
+                xs[k] = x;
+                ys[k] = y;
+                w = std::max(w, x + width + pad);
+                x += width + 10 * scale;
+            }
+            h = y + 7 * scale + pad;
+            if (w <= available_w && h <= available_h) break;
+            if (--scale == 0) return false;
+        }
+        if (!reserve(buffer, w, h)) return false;
+        auto* px = reinterpret_cast<Rgba*>(buffer->data);
+        const int step = 6 * scale;
         const auto put = [&](int x, int y, Rgba c) {
             if (x < 0 || y < 0 || x >= w || y >= h) return;
-            px[y * static_cast<int>(kStatsW) + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
+            px[y * w + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
         };
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++) put(x, y, kBack);
         for (int k = 0; k < n; k++) {
-            int x = pad;
-            const int y = pad + k * line_h;
+            int x = xs[k];
+            const int y = ys[k];
             for (const char* s = lines[k].text; *s; s++, x += step) {
                 const Glyph* g = nullptr;
                 for (const Glyph& f : kFont)
@@ -696,46 +814,11 @@ private:
                                 for (int xx = 0; xx < scale; xx++) put(x + b * scale + xx, y + r * scale + yy, lines[k].color);
             }
         }
-        *bw = static_cast<uint32_t>(w);
-        *bh = static_cast<uint32_t>(h);
-    }
-
-    void draw(Rgba* px, bool bgra, bool compact) {
-        const int box_w = compact ? 20 : static_cast<int>(kW), box_h = compact ? 11 : static_cast<int>(kH);
-        const int fps_scale = compact ? 1 : 3;
-        const auto put = [&](int x, int y, Rgba c) {
-            if (x < 0 || y < 0 || x >= box_w || y >= box_h) return;
-            px[y * kW + x] = bgra ? Rgba{c.b, c.g, c.r, c.a} : c;
-        };
-        const auto rect = [&](int x0, int y0, int w, int h, Rgba c) {
-            for (int y = y0; y < y0 + h; y++)
-                for (int x = x0; x < x0 + w; x++) put(x, y, c);
-        };
-        const auto text = [&](int x, int y, int scale, const char* s, Rgba c) {
-            for (; *s; s++, x += 6 * scale) {
-                const Glyph* g = nullptr;
-                for (const Glyph& f : kFont)
-                    if (f.c == *s) g = &f;
-                if (!g) continue;
-                for (int r = 0; r < 7; r++)
-                    for (int b = 0; b < 5; b++)
-                        if (g->rows[r] & (0x10 >> b)) rect(x + b * scale, y + r * scale, scale, scale, c);
-            }
-        };
-        rect(0, 0, box_w, box_h, kBack);
-
-        // El número cambia cuatro veces por segundo, para que se pueda leer.
-        if (last_real_ - text_at_ > 250000000 || !text_at_) {
-            text_at_ = last_real_;
-            shown_ = static_cast<int>(reals_.size() + generated_.size());
-        }
-        // Verde a su ritmo (30, o 60 con LSFG), amarillo si se queda corto, rojo si va mal.
-        const int target = generated_.empty() ? 30 : 60;
-        const Rgba color = shown_ >= target - 1 ? kGood : shown_ >= target * 5 / 6 ? kWarn : kBad;
-        char line[8];
-        snprintf(line, sizeof line, "%d", std::min(shown_, 99));
-        const int width = static_cast<int>(strlen(line)) * 6 * fps_scale - fps_scale;
-        text((box_w - width) / 2, compact ? 2 : 3, fps_scale, line, color);
+        region.bufferRowLength = w;
+        region.bufferImageHeight = h;
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+        return true;
     }
 
     std::shared_ptr<Buffer> panel_;
@@ -793,8 +876,8 @@ void shader_queued() { g_building.fetch_add(1, std::memory_order_relaxed); }
 void shader_done() { g_building.fetch_sub(1, std::memory_order_relaxed); }
 void generated_frame() { g_hud.generated_frame(); }
 void record(Uploads& uploads, VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format,
-            VkExtent2D display_extent) {
-    g_hud.record(uploads, cmd, image, extent, format, display_extent);
+            VkExtent2D display_extent, bool readable) {
+    g_hud.record(uploads, cmd, image, extent, format, display_extent, readable);
 }
 
 }  // namespace nvn::hud
