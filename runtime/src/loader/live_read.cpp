@@ -1,4 +1,5 @@
 #include "loader/live_read.h"
+#include "loader/managed_scope.h"
 #include "loader/class_injector.h"
 #include "loader/lua_native_hooks.h"
 #include "loader/application_lua.h"
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <codecvt>
 #include <cstdio>
+#include <exception>
 #include <limits>
 #include <locale>
 #include <lua.hpp>
@@ -655,7 +657,12 @@ void store_reference(lua_State *L, ReadFrame &f, uint32_t type, std::span<uint8_
 // the old and the replacement reference across calls, including aliased slots.
 Object ref_array(lua_State *L, ReadFrame &f, int index) {
   lua_getiuservalue(L, index, 1);
-  auto array = object(L, -1);
+  auto *handle = static_cast<Object *>(luaL_testudata(L, -1, object_mt));
+  if (!handle || lua_rawlen(L, -1) != sizeof(Object)) {
+    lua_pop(L, 1);
+    throw std::runtime_error("Invalid managed reference slot");
+  }
+  auto array = *handle;
   lua_pop(L, 1);
   if (array.type != f.db.find("System.Object[]") ||
       *reinterpret_cast<const int32_t *>(array.address + 0x1c) != 1)
@@ -720,6 +727,41 @@ uintptr_t invoke_reference_method(lua_State *L, ReadFrame &f, uint32_t method,
   reinterpret_cast<void (*)(InvokeFrame *, uintptr_t)>(wrapper)(&call, ctx);
   return call.exception;
 }
+
+// Lua is built as C. Even pushing a result can longjmp on allocation failure.
+// Keep the VM guard above lua_pcall and unwind C++ errors on our side of it.
+template <class Invoke>
+void protected_invoke(lua_State *L, const Module &main, uintptr_t ctx,
+                      int first, Invoke invoke) {
+  struct Call {
+    Invoke &invoke;
+    std::exception_ptr error{};
+  } call{invoke};
+  int count = lua_gettop(L) - first + 1;
+  if (!lua_checkstack(L, count + 2))
+    throw std::runtime_error("Insufficient Lua stack for managed call");
+  lua_pushcfunction(L, [](lua_State *s) {
+    auto &call = *static_cast<Call *>(lua_touserdata(s, 1));
+    try {
+      return call.invoke(2);
+    } catch (...) {
+      call.error = std::current_exception();
+      return 0;
+    }
+  });
+  lua_pushlightuserdata(L, &call);
+  // Preserve the caller's arguments, including array iteration indices.
+  for (int i = 0; i < count; ++i)
+    lua_pushvalue(L, first + i);
+  ManagedScope scope(main, ctx);
+  if (lua_pcall(L, count + 1, LUA_MULTRET, 0) != LUA_OK) {
+    const char *message = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : nullptr;
+    throw std::runtime_error(message ? message : "Lua error during managed call");
+  }
+  if (call.error)
+    std::rethrow_exception(call.error);
+}
+
 int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
                  uintptr_t receiver, int arg, bool keep_box = false,
                  uint32_t receiver_type = 0) {
@@ -742,10 +784,7 @@ int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
   if (is_static)
     receiver = 0;
   auto ctx = engine_context(f);
-  auto *exception_frame = *reinterpret_cast<uint8_t **>(ctx + 0x50);
-  if (!exception_frame ||
-      *reinterpret_cast<uintptr_t *>(exception_frame + 0x18))
-    throw std::runtime_error("Game VM has a pending exception");
+  auto &exception = ManagedScope::checked_exception(ctx);
   if (!d.plain_parameter(sig, 0))
     throw std::runtime_error("Unmanaged or by-reference return type");
   auto ret = d.parameter_type(sig, 0);
@@ -812,34 +851,43 @@ int managed_call(lua_State *L, ReadFrame &f, uint32_t method,
       throw std::runtime_error("Unmanaged pointer parameter");
     byref |= modifier == 2;
   }
-  uintptr_t result = 0, wrapper_exception = 0;
-  if (!skip && byref)
-    wrapper_exception = invoke_reference_method(L, f, method, receiver, arg, sig, ctx, args);
-  else if (!skip) {
-    for (unsigned i = 0; i < count; ++i)
-      args[i] = method_argument(L, f, arg + i, d.parameter_type(sig, i + 1), true);
-    using Invoke = uintptr_t (*)(uintptr_t, const uint8_t *, uintptr_t,
-                                 const uintptr_t *, uint32_t);
-    result = reinterpret_cast<Invoke>(f.main.addr(0x6b61f2c))(
-        ctx, d.methods.data() + 12ull * method, receiver, args.data(), count);
-  }
-  auto &exception = *reinterpret_cast<uintptr_t *>(exception_frame + 0x18);
-  if (exception || wrapper_exception) {
-    exception = 0;
-    throw std::runtime_error("Managed exception in " + d.full_name(type) + "." +
-                             std::string(d.method(method, type)));
-  }
-  if (result_kind == ValueKind::Void && !hooks)
-    return 0;
-  if (!skip && !result && result_kind != ValueKind::Reference &&
-      result_kind != ValueKind::String && result_kind != ValueKind::Void)
-    throw std::runtime_error("Missing boxed return value");
-  if (result_kind == ValueKind::Void || skip)
+  if (skip) {
     lua_pushnil(L);
-  else if (keep_box)
-    push_obj(L, f, result, ret, 0, true);
-  else
-    read_box(L, f, result, ret, 0, true);
+  } else {
+    protected_invoke(L, f.main, ctx, arg, [&](int first) {
+      uintptr_t result = 0, wrapper_exception = 0;
+      if (byref) {
+        wrapper_exception = invoke_reference_method(L, f, method, receiver, first, sig, ctx, args);
+      } else {
+        for (unsigned i = 0; i < count; ++i)
+          args[i] = method_argument(L, f, first + i, d.parameter_type(sig, i + 1), true);
+        using Invoke = uintptr_t (*)(uintptr_t, const uint8_t *, uintptr_t,
+                                     const uintptr_t *, uint32_t);
+        result = reinterpret_cast<Invoke>(f.main.addr(0x6b61f2c))(
+            ctx, d.methods.data() + 12ull * method, receiver, args.data(), count);
+      }
+      if (exception || wrapper_exception) {
+        exception = 0;
+        throw std::runtime_error("Managed exception in " + d.full_name(type) + "." +
+                                 std::string(d.method(method, type)));
+      }
+      if (result_kind == ValueKind::Void)
+        return 0;
+      if (!result && result_kind != ValueKind::Reference && result_kind != ValueKind::String)
+        throw std::runtime_error("Missing boxed return value");
+      // Copy values or retain objects before the outermost VM exit.
+      if (keep_box)
+        push_obj(L, f, result, ret, 0, true);
+      else
+        read_box(L, f, result, ret, 0, true);
+      return 1;
+    });
+    if (result_kind == ValueKind::Void) {
+      if (!hooks)
+        return 0;
+      lua_pushnil(L);
+    }
+  }
   if (hooks) {
     hooks->after(lua_gettop(L),
                  [&] { normalize_hook_result(L, f, ret, result_kind); });

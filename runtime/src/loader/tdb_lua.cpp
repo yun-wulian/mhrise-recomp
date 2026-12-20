@@ -7,6 +7,7 @@
 #include "loader/class_injector.h"
 #include "loader/imports.h"
 #include "loader/live_read.h"
+#include "loader/managed_scope.h"
 #include "loader/lua_explorer.h"
 #include "nnsdk/ini.h"
 #include "loader/lua_data.h"
@@ -648,6 +649,9 @@ size_t prepare_player_probe(const Module &main, const fs::path &directory) {
     const Bytes text(main.base + main.seg_off[0], main.seg_size[0]);
     if (main.seg_off[0] != 0 || read<uint32_t>(text, 0x6b61f2c) != 0xa9ba6ffc ||
         read<uint32_t>(text, 0x6b621cc) != 0xf8687928 ||
+        read<uint32_t>(text, rise::ManagedScope::enter) != 0xf81d0ff5 ||
+        read<uint32_t>(text, rise::ManagedScope::cleanup) != 0xf81d0ff5 ||
+        read<uint32_t>(text, rise::ManagedScope::leave) != 0xa9be4ff4 ||
         read<uint32_t>(text, update_rva) != 0xd10103ff ||
         read<uint32_t>(text, instance_rva) != 0xf00920a8 ||
         read<uint32_t>(text, find_rva) != 0xf9405428)
@@ -778,14 +782,17 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
     report(("PlayerManager.update on " + std::string(thread) +
             " tid=" + std::to_string(gettid()))
                .c_str());
+    // One-shot probe handles borrow VM objects until this Lua state closes.
+    rise::ManagedScope::checked_exception(context);
+    rise::ManagedScope scope(p.main, context);
+    rise::ReadFrame frame{p.main, p.tdb, context, manager,
+                          p.main.addr(update_rva) - p.encoded(update_method)};
     std::unique_ptr<lua_State, decltype(&lua_close)> state(luaL_newstate(),
                                                            lua_close);
     auto *L = state.get();
     if (!L)
       throw std::runtime_error("Could not create player probe Lua state");
     luaL_openlibs(L);
-    rise::ReadFrame frame{p.main, p.tdb, context, manager,
-                          p.main.addr(update_rva) - p.encoded(update_method)};
     open_live_read(L, frame);
     mod_lua::open_values(L);
     auto autorun = (p.script.parent_path() / "autorun").string();
