@@ -576,9 +576,26 @@ bool initialize_resident(const Module &main, const fs::path &directory,
   mod_lua::add_sound_player(L, directory.parent_path());
   lua_getglobal(L, "package");
   const auto &roots = resident_roots;
+  // Built-in Lua libraries (BuiltInLua.java writes <NIER_INTERNO>/reframework/lib) and any external
+  // <NIER_DATA>/reframework/lib fallback are searched after every mod's own autorun, so a newer copy
+  // shipped inside a mod still takes precedence.
+  std::vector<fs::path> lib_dirs;
+  auto add_lib_dir = [&](const fs::path &dir) {
+    if (!dir.empty() && std::find(lib_dirs.begin(), lib_dirs.end(), dir) == lib_dirs.end())
+      lib_dirs.push_back(dir);
+  };
+  add_lib_dir(directory.parent_path() / "lib");
+  if (const char *interno = std::getenv("NIER_INTERNO"); interno && *interno)
+    add_lib_dir(fs::path(interno) / "reframework" / "lib");
   std::string search;
   for (const auto &root : roots) {
     auto dir = (root / "autorun").string();
+    if (!search.empty())
+      search += ";";
+    search += dir + "/?.lua;" + dir + "/?/init.lua";
+  }
+  for (const auto &lib_dir : lib_dirs) {
+    auto dir = lib_dir.string();
     if (!search.empty())
       search += ";";
     search += dir + "/?.lua;" + dir + "/?/init.lua";
@@ -588,6 +605,11 @@ bool initialize_resident(const Module &main, const fs::path &directory,
   lua_getfield(L, -1, "searchers");
   for (const auto &root : roots) {
     lua_pushstring(L, (root / "autorun").c_str());
+    lua_pushcclosure(L, pc_module_searcher, 1);
+    lua_rawseti(L, -2, lua_rawlen(L, -2) + 1);
+  }
+  for (const auto &lib_dir : lib_dirs) {
+    lua_pushstring(L, lib_dir.c_str());
     lua_pushcclosure(L, pc_module_searcher, 1);
     lua_rawseti(L, -2, lua_rawlen(L, -2) + 1);
   }

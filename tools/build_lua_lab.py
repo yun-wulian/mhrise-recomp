@@ -200,13 +200,18 @@ def main():
                     if args.settings_update:
                         families += ("SettingsMenu", "GameActivity", "SaveData", "SaveFiles", "BugReport", "TextPrompt",
                                      "TouchPad", "Controls", "ModUi", "DriverActivity", "+Rumble", "+HudEditor", "+HudLayout", "+QuestPacks",
-                                     "PakSlotManager", "RisePak")
+                                     "+BuiltInLua", "PakSlotManager", "RisePak")
                         replacements[LOADER_ENTRY] = build/"libnier.so"
                     replacements["classes.dex"] = merge_classes(root, staging, args.baseline_apk, dex, jdk, families)
             extras = {"assets/licenses/" + name: data for name, data in notices().items()}
             stm_paths = root / "android/assets/mhr_stm_paths.gz"
             if stm_paths.is_file():
                 extras["assets/mhr_stm_paths.gz"] = stm_paths.read_bytes()
+            lua_assets = root / "android/assets/lua"
+            if lua_assets.is_dir():
+                for lua_file in sorted(lua_assets.rglob("*")):
+                    if lua_file.is_file():
+                        extras["assets/lua/" + lua_file.relative_to(lua_assets).as_posix()] = lua_file.read_bytes()
             if args.settings_update:
                 extras["assets/lua_build"] = b"1\n"
             replace_entries(args.baseline_apk, base, replacements, extras)
@@ -234,8 +239,13 @@ def main():
             else:
                 with ZipFile(args.release_apk) as original:
                     for name in original.namelist():
-                        if name.startswith(("assets/", "lib/")) and name not in (LOADER_ENTRY, RENDERER_ENTRY, "assets/lua_build") and name not in license_entries:
+                        if name.startswith(("assets/", "lib/")) and not name.startswith("assets/lua/") and name not in (LOADER_ENTRY, RENDERER_ENTRY, "assets/lua_build") and name not in license_entries:
                             apk.writestr(name, original.read(name))
+            lua_assets = root / "android/assets/lua"
+            if lua_assets.is_dir():
+                for lua_file in sorted(lua_assets.rglob("*")):
+                    if lua_file.is_file():
+                        apk.write(lua_file, "assets/lua/" + lua_file.relative_to(lua_assets).as_posix())
             apk.writestr("assets/lua_build", b"1\n")
             apk.write(build/"libnier.so", LOADER_ENTRY)
             apk.write(staging/"lib/arm64-v8a/libarchive-jni.so", "lib/arm64-v8a/libarchive-jni.so")

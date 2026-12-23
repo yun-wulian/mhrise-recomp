@@ -332,10 +332,43 @@ final class ModFiles {
         return new ImportResult("\"" + dest.getName() + "\": " + desc, true, false);
     }
 
+    // Mods whose own plugin copies their game files into natives/ while the game runs (Valor Long Sword's
+    // valor_file_manager.dll copies valor/natives_backup/ there when the mod is on, for FirstNatives to read):
+    // map those files into natives/ up front so they convert like ordinary PC resources.
+    private static final Map<String, String> FILE_MANAGER_FOLDERS =
+            java.util.Collections.singletonMap("valor_file_manager.dll", "valor/natives_backup/");
+
+    static Map<String, File> fileManagerNatives(Map<String, File> files) {
+        String folder = null;
+        for (String n : files.keySet()) {
+            String l = n.toLowerCase(Locale.ROOT);
+            String f = FILE_MANAGER_FOLDERS.get(l.substring(l.lastIndexOf('/') + 1));
+            if (f != null) folder = f;
+        }
+        if (folder == null) return files;
+        boolean hasNatives = files.keySet().stream().anyMatch(n -> n.matches("(?i)(?:.*/)?natives/(?:stm|nsw)/.+"));
+        Map<String, File> out = new java.util.LinkedHashMap<>();
+        int moved = 0;
+        for (Map.Entry<String, File> e : files.entrySet()) {
+            String n = e.getKey(), l = n.toLowerCase(Locale.ROOT);
+            int at = l.indexOf(folder);
+            if (at >= 0 && (at == 0 || l.charAt(at - 1) == '/') && !hasNatives) {
+                out.put(n.substring(0, at) + "natives/" + n.substring(at + folder.length()), e.getValue());
+                moved++;
+            } else {
+                out.put(n, e.getValue());
+            }
+        }
+        if (moved > 0)
+            android.util.Log.i("MHRisePort", "mod: " + moved + " files of " + folder + " taken as its natives/");
+        return out;
+    }
+
     static ImportResult installUnpacked(Map<String, File> files, String filename, File data, File work) throws IOException {
         String baseName = folderName(filename, "Mod");
         File staged = new File(work, "ready");
         Files.createDirectory(staged.toPath());
+        files = fileManagerNatives(files);
         Map<String, File> pc = PcLooseMod.select(files);
         int scripts = stageFramework(files, staged);
         String description;

@@ -69,7 +69,10 @@ cp "$ROOT/android/assets/citrus_curves.bin" "$STAGE/assets/"
 if [ -f "$ROOT/android/assets/mhr_stm_paths.gz" ]; then
   cp "$ROOT/android/assets/mhr_stm_paths.gz" "$STAGE/assets/"
 fi
-if [ "$LUA_LAB" = 1 ]; then echo 1 > "$STAGE/assets/lua_build"; fi
+if [ "$LUA_LAB" = 1 ]; then
+  echo 1 > "$STAGE/assets/lua_build"
+  if [ -d "$ROOT/android/assets/lua" ]; then cp -r "$ROOT/android/assets/lua" "$STAGE/assets/"; fi
+fi
 "$BT/aapt2" compile --dir "$ROOT/android/res" -o "$STAGE/res.zip"
 MANIFEST="$ROOT/android/AndroidManifest.xml" RENAME=()
 if [ -n "$PACKAGE" ]; then
