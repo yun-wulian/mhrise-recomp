@@ -229,28 +229,33 @@ bool create(VkContext& c, bool system_driver) {
             device_ext.push_back(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
             draw_indirect_count = true;
         }
-    // Todo lo que soporte el driver (ASTC y BCn para las texturas del juego, lo que pidan los shaders
-    // traducidos…), menos robustBufferAccess, que cuesta rendimiento y el juego no lo necesita.
+    // Some A8xx Turnip builds report the stock device name. Distinguish the
+    // driver by ID so the workaround stays local to Turnip on Adreno 840.
+    bool turnip_840 = false;
+    if (c.props.vendorID == 0x5143 && strstr(c.props.deviceName, "Adreno (TM) 840")) {
+        VkPhysicalDeviceDriverProperties properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &properties};
+        vkGetPhysicalDeviceProperties2(c.gpu, &p2);
+        turnip_840 = properties.driverID == VK_DRIVER_ID_MESA_TURNIP ||
+                     (!properties.driverID && strstr(c.props.deviceName, "Turnip"));
+    }
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceFeatures(c.gpu, &features);
-    features.robustBufferAccess = VK_FALSE;
     c.depth_bias_clamp = features.depthBiasClamp == VK_TRUE;
     c.multi_viewport = features.multiViewport == VK_TRUE;
     c.multi_draw_indirect = features.multiDrawIndirect == VK_TRUE;
     c.tessellation = features.tessellationShader == VK_TRUE;
     c.fill_non_solid = features.fillModeNonSolid == VK_TRUE;
-    // robustBufferAccess: a read past the end of a buffer gives 0 (as Maxwell's constant buffers do) instead of whatever
-    // memory is there. Adreno shrugs that off; an ARM Mali takes it as a GPU page fault (GROUP_ERROR_FATAL in the log,
-    // status ...02c2: a translation fault), drops the whole batch of work, uploads included, and the picture goes black
-    // or magenta (ASTC that never arrived) until something rebuilds it. So on by default on Mali (vendor 0x13B5);
-    // <datos>/no_robust turns it off there, and <datos>/robusto turns it on anywhere. Read at start-up.
+    // Guard shader buffer reads on devices with observed GPU translation
+    // faults. Index fetches additionally need robustBufferAccess2 below.
     const bool arm = c.props.vendorID == 0x13B5;
-    bool robust = false;
-    if (nnsdk::ini::on("robusto") || (arm && !nnsdk::ini::on("no_robust"))) {
-        features.robustBufferAccess = VK_TRUE;
-        robust = true;
-        NVN_LOG("robustBufferAccess: on (%s)\n", arm ? "Mali" : "robusto");
-    }
+    const bool requested = nnsdk::ini::on("robusto") || ((arm || turnip_840) && !nnsdk::ini::on("no_robust"));
+    const bool robust = requested && features.robustBufferAccess;
+    features.robustBufferAccess = robust;
+    if (robust)
+        NVN_LOG("robustBufferAccess: on (%s)\n", arm ? "Mali" : turnip_840 ? "Turnip Adreno 840" : "robusto");
+    else if (requested)
+        NVN_LOG("robustBufferAccess: unavailable\n");
     NVN_LOG("límites: salidas de vértice %u, entradas de fragmento %u, geometry entradas %u salidas %u vértices %u\n",
             c.props.limits.maxVertexOutputComponents, c.props.limits.maxFragmentInputComponents,
             c.props.limits.maxGeometryInputComponents, c.props.limits.maxGeometryOutputComponents,
@@ -306,8 +311,7 @@ bool create(VkContext& c, bool system_driver) {
             c.present_fences = true;
         }
     }
-    // Con <datos>/robusto, también robustBufferAccess2 (VK_EXT_robustness2): los índices leídos fuera del buffer de
-    // índices (robustBufferAccess no los cubre) dan 0 en vez de un fallo de página.
+    // Enable bounded index fetches when supported.
     VkPhysicalDeviceRobustness2FeaturesEXT robust2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
     if (robust)
         for (const VkExtensionProperties& e : exts)
@@ -324,6 +328,8 @@ bool create(VkContext& c, bool system_driver) {
                     NVN_LOG("robustBufferAccess2: sí\n");
                 }
             }
+    if (robust && !robust2.robustBufferAccess2)
+        NVN_LOG("robustBufferAccess2: unavailable, index fetches are unprotected\n");
     // Extended dynamic state: the rasterizer and depth/stencil state the game changes most often, set per draw. A game
     // state that differs only in those (cull mode, which face is front, depth test/write/compare, the stencil test and
     // its ops) shares one pipeline instead of one each: fewer pipelines to build (the hitches when something new shows
