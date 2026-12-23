@@ -4,8 +4,10 @@
 // VERTEX_UNIFORMS=1 uses texture_views.vert.spv, vertex_overlay.comp.spv, uniform_snapshots.frag.spv and its
 // -DSHORT_PREFIX variant uniform_prefix.frag.spv. Use VERTEX_UNIFORMS=shared with the no_split_tables switch.
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/watch.h"
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 
@@ -168,6 +170,113 @@ bool add_compute(Program& program, const char* path, std::initializer_list<nvnsh
     cs.tried = true;
     cs.spirv_id = spirv_identity(cs.shader);
     return create_shader_module(vk()->device, cs.shader.spirv, &cs.module) == VK_SUCCESS;
+}
+
+// CPU edits fields of an indirect record while the GPU owns its other fields.
+// Use indirect_shadow.comp.spv and offsets from the 10 MiB Rise argument buffer.
+bool indirect_shadow(Program& paint, const cmd::SetRenderTargets& target, void* texture) {
+    Program producer;
+    nvnshader::Resource output{nvnshader::Resource::StorageBuffer, 0, 0, 0x310, 0};
+    output.is_written = true;
+    if (!add_compute(producer, "indirect_shadow.comp.spv", {output})) return false;
+    constexpr size_t bytes = 10u << 20, arg = 0x5035ac, count = 0x504cf4;
+    alignas(16384) static uint32_t guest[bytes / 4]{};
+    const uintptr_t base = uintptr_t(guest);
+    if (getenv("INDIRECT_HEAP")) {
+        nnsdk::watch::init_heap(base, bytes);
+        if (!nnsdk::watch::watchable(base, bytes)) return false;
+    }
+    int pool;
+    struct { void* device; void* storage; size_t size; int flags; } builder{nullptr, guest, bytes, 0};
+    if (!nvnMemoryPoolInitialize(&pool, &builder)) return false;
+    const bool indexed = getenv("INDIRECT_INDEXED") != nullptr;
+    int index_pool;
+    alignas(256) static uint32_t indices[64]{0, 1, 2};
+    auto ib = builder;
+    ib.storage = indices;
+    ib.size = sizeof indices;
+    if (indexed && !nvnMemoryPoolInitialize(&index_pool, &ib)) return false;
+    CommandList init;
+    init.commands = {cmd::BindProgram{&producer, 32}, cmd::BindStorageBuffer{5, 0, {base, bytes}},
+                     cmd::Dispatch{235, 1, 1}, cmd::Barrier{~0}};
+    execute({&init});
+    wait_idle();
+
+    constexpr Words color{11, 22, 33, 44};
+    const Words vertices[]{color, color, color};
+    const BufferRange vb{uintptr_t(vertices), sizeof(vertices)};
+    const VertexStreamState stream{sizeof(Words), 0};
+    VertexAttribState attrs[5]{};
+    attrs[4].format = 0x2f;
+    auto no_spill = [](size_t) -> void* { std::abort(); };
+    CommandList list;
+    auto prepare = [&](unsigned draws) {
+        list.commands = {list.store_indirect(target), cmd::Viewport{0, 0, 0, 16, 8}, cmd::Scissor{0, 0, 0, 16, 8},
+                         cmd::ClearColor{0, {}, 15}, PolygonState{0, 1, 2, 0}, ColorState{0, 0, 8, 0},
+                         ChannelMaskState{15}, cmd::BindVertexAttribs{{attrs, 5, no_spill}},
+                         cmd::BindVertexStreams{{&stream, 1, no_spill}}, cmd::BindVertexBuffers{0, {&vb, 1, no_spill}},
+                         cmd::BindProgram{&paint, 3}};
+        for (unsigned i = 0; i < draws; ++i) {
+            cmd::Draw d{4, -1, 0, 0, 0, 0, 0, 1, base + arg + 256 * (i % 235)};
+            if (indexed) {
+                d.index_type = 2;
+                d.index_address = uintptr_t(indices);
+            }
+            d.draw_count = base + count;
+            d.stride = indexed ? 20 : 16;
+            d.max_draws = 1;
+            list.commands.emplace_back(d);
+        }
+        list.commands.emplace_back(list.store_indirect(cmd::SetRenderTargets{}));
+    };
+    if (const char* benchmark = getenv("INDIRECT_BENCH")) {
+        prepare(650);
+        if (strcmp(benchmark, "patch") == 0) {
+            // Replay the observed patch sizes and offsets relative to the sparse samples.
+            // Use a different sector so the benchmark draws remain identical.
+            alignas(256) static uint8_t src[400]{};
+            list.commands.insert(list.commands.begin(), {
+                cmd::CopyBuffer{uintptr_t(src), base + 0x3035ac, 200},
+                cmd::CopyBuffer{uintptr_t(src), base + 0x30779c, 400},
+                cmd::CopyBuffer{uintptr_t(src), base + 0x302698, 80}});
+        }
+        for (int i = 0; i < 10; ++i) { execute({&list}); wait_idle(); }
+        auto cpu_ns = [] {
+            timespec t{};
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+            return t.tv_sec * 1'000'000'000LL + t.tv_nsec;
+        };
+        const auto start = std::chrono::steady_clock::now();
+        const auto cpu = cpu_ns();
+        for (int i = 0; i < 100; ++i) { execute({&list}); wait_idle(); }
+        const double cpu_ms = (cpu_ns() - cpu) / 1e8;
+        printf("indirect 650 draws: %.3f ms/submit cpu=%.3f\n",
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 100,
+               cpu_ms);
+    }
+    prepare(1);
+    unsigned errors = 0;
+    auto check = [&](bool lit) {
+        execute({&list});
+        wait_idle();
+        const CopyRegion all{0, 0, 0, 16, 8, 1};
+        std::array<Words, 128> pixels{};
+        nvnTextureReadTexels(texture, nullptr, &all, pixels.data());
+        for (auto& pixel : pixels) errors += pixel != (lit ? color : Words{});
+    };
+    check(true);
+    guest[arg / 4] = 1;  // one vertex cannot draw a triangle
+    check(false);
+    guest[arg / 4] = 3;
+    check(true);         // instanceCount still comes from the GPU
+    guest[count / 4] = 1;
+    check(true);
+    guest[count / 4] = 0;
+    check(false);
+    if (indexed) nvnMemoryPoolFinalize(&index_pool);
+    nvnMemoryPoolFinalize(&pool);
+    printf("indirect guest edits: %u/640 incorrect pixels\n", errors);
+    return errors == 0;
 }
 
 // Both producers leave different parts of one index window current. The indirect args and
@@ -800,6 +909,7 @@ extern "C" int bench() {
     cmd::SetRenderTargets target{};
     target.count = 1;
     target.colors[0] = g_textures.get(&key);
+    if (getenv("INDIRECT_SHADOW")) return indirect_shadow(p, target, &key) ? 0 : 9;
     if (uniforms) return uniform_snapshots(target, &key, strcmp(uniforms, "shared") != 0) ? 0 : 8;
     if (getenv("VERTEX_OVERLAY")) return overlay_windows(p, target, &key) ? 0 : 7;
     struct Case {
