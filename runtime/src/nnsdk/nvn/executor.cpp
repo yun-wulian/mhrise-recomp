@@ -99,6 +99,7 @@ void dump_rejected_spirv(const std::string& name, const std::vector<uint32_t>& s
 
 using nvnshader::Resource;
 using nvnshader::Stage;
+bool photo_rows(const Texture& t);
 
 // Dónde espera el compilador de NVN cada cosa (deducido de los shaders traducidos):
 constexpr uint32_t kTextureHandleBank = 2;      // handles de textura: c2[0x168 + 8·i]
@@ -1221,6 +1222,7 @@ public:
         return address < it->first + it->second.first ? it->first : 0;
     }
     std::string describe_memory(uint64_t address, uint64_t size);
+    bool read_photo(uint8_t* out, uint32_t width, uint32_t height);
     bool sync_texture_storage(Texture& t, const Texture::TexelWrite& r);
     enum class Visibility { Storage, CpuFence, Submission, Buffer, QueueFence };
     bool publish_virtual_pool(void* pool, Texture* only = nullptr, Visibility visibility = Visibility::Storage,
@@ -1290,6 +1292,7 @@ private:
     void replace_hdr_backing(Texture& t);
     void log_hdr_view(const Texture& t, VkFormat view);
     enum class PriorContents { Preserve, Replace };
+    bool rows_from_cpu(Texture& t);
     bool prepare_contents(Texture& t, PriorContents prior, bool inspect_guest = false);
     void upload(Texture& t);
     bool decode_level(Texture& t, const LevelLayout& lv, const uint8_t* blocks, uint32_t level, uint32_t layer,
@@ -2529,7 +2532,25 @@ private:
         if (fence_hint_.texture == &t) fence_hint_.written = true;
         if (t.storage && !mirrors_.empty())
             note_gpu_write_vs_mirrors(reinterpret_cast<uintptr_t>(t.storage), t.layout.total_size(), what);
+        const uint64_t before = t.gpu_write_frame;
         t.gpu_write_frame = frame_;
+        t.rows_hash = 0;  // GPU owns fresh pixels; only a subsequent return_linear_textures/publish re-arms CPU photo check
+        static const bool rare_off = NVN_FLAG("no_rare_return");
+        if (!rare_off && photo_rows(t) && t.storage && t.returned < kReturnRareMax && frame_ - before >= kRareGap &&
+            t.desc.width <= 1920 && t.desc.height <= 1080 && std::max(t.desc.levels, 1) == 1 && t.desc.depth <= 1 &&
+            t.layers <= 1 && t.desc.samples <= 1 && (t.aspect & VK_IMAGE_ASPECT_COLOR_BIT) && !t.bcn && !t.astc &&
+            t.layout.bytes_per_block == 4 && t.layout.block_w == 1 && t.layout.block_h == 1 &&
+            std::find(linear_written_.begin(), linear_written_.end(), &t) == linear_written_.end()) {
+            const auto* pool = g_memory_pools.get(t.desc.pool);
+            if (!pool || !pool->reserved || pool->has_cpu_backing(t.desc.offset, t.layout.total_size())) {
+                linear_written_.push_back(&t);
+                static int logged = 0;
+                if (log_state_ && logged++ < 16)
+                    NVN_LOG("block-linear target %dx%d format 0x%x drawn after %llu frames (%s): goes back to its memory at %p\n",
+                            t.desc.width, t.desc.height, t.desc.format, static_cast<unsigned long long>(frame_ - before),
+                            what, static_cast<void*>(t.storage));
+            }
+        }
         if (!dirty && t.layout.linear && t.storage && t.returned < kReturnLinearMax &&
             std::find(linear_written_.begin(), linear_written_.end(), &t) == linear_written_.end()) {
             linear_written_.push_back(&t);
@@ -2545,6 +2566,8 @@ private:
     // keeps being written (more than kReturnLinearMax times) stops: that one isn't for the CPU.
     std::vector<Texture*> linear_written_;
     static constexpr uint32_t kReturnLinearMax = 600;
+    static constexpr uint32_t kReturnRareMax = 100000;
+    static constexpr uint64_t kRareGap = 60;
     void return_linear_textures();
     uint64_t mirror_bytes_ = 0, prof_mirror_bytes_ = 0, prof_mirrors_direct_ = 0, prof_direct_bytes_ = 0;
     // may_upload = false (con el render pass ya empezado): solo uno revisado en este envío.
@@ -5770,7 +5793,8 @@ void Executor::upload(Texture& t) {
             const bool count_zeros = native_astc;
             // Unswizzled by the GPU: niveles medianos/grandes (>= 16 KB, >96% del volumen); las colas de mips pequeñas
             // van más rápido en L1 de la CPU sin consumir miles de descriptor sets ni dispatches de 1 grupo.
-            const bool gpu_rows = !L.linear && !t.bcn && !count_zeros && !upload_v1 && (lv.width_blocks * bpb) % 16 == 0 &&
+            const bool photo = photo_rows(t);
+            const bool gpu_rows = !L.linear && !photo && !t.bcn && !count_zeros && !upload_v1 && (lv.width_blocks * bpb) % 16 == 0 &&
                                   lv.size <= kStagingChunk && linear_size >= (16u << 10) && unswizzle_on_gpu();
             if (bc_gpu || gpu_rows) {
                 a = staging_->alloc(linear_size, std::max<VkDeviceSize>(vk()->props.limits.minStorageBufferOffsetAlignment, 16));
@@ -5790,7 +5814,14 @@ void Executor::upload(Texture& t) {
             // <datos>/upload_v1: como antes (copia trozo a trozo y bloques a cero releídos del staging).
             size_t zeros = 0;
             const bool gpu_done = gpu_rows && gpu_unswizzle(t, level, layer, src, a);
-            if (upload_v1) {
+            if (photo) {
+                memcpy(a.data, src, std::min<size_t>(linear_size, lv.size));
+                static int logged = 0;
+                if (log_state_ && logged++ < 16)
+                    NVN_LOG("[album] textura %dx%d formato 0x%x flags 0x%x en %p subida como filas (%s)\n", t.desc.width,
+                            t.desc.height, t.desc.format, t.desc.flags, static_cast<void*>(t.storage),
+                            partial ? "lo que cambió" : "entera");
+            } else if (upload_v1) {
                 if (L.linear) {
                     for (uint32_t y = 0; y < lv.height_blocks; y++)
                         memcpy(a.data + size_t{y} * lv.width_blocks * bpb, src + size_t{y} * L.stride, lv.width_blocks * bpb);
@@ -7109,9 +7140,10 @@ bool Executor::copy_texel_box(Texture& t, const Texture::TexelWrite& w) {
             if (!a.data) return false;
         }
         const uint8_t* level = t.storage + size_t{w.layer + k} * L.layer_size + lv.offset;
-        if (L.linear) {
+        if (L.linear || photo_rows(t)) {
+            const size_t stride = L.linear ? L.stride : size_t{lv.width} * bpb;
             for (uint32_t y = 0; y < w.box.height; y++)
-                memcpy(a.data + y * row, level + size_t{w.box.y + y} * L.stride + size_t{w.box.x} * bpb, row);
+                memcpy(a.data + y * row, level + size_t{w.box.y + y} * stride + size_t{w.box.x} * bpb, row);
         } else {
             deswizzle_region(lv, bpb, w.box, level, a.data, row, row * w.box.height);
         }
@@ -7569,10 +7601,65 @@ bool Executor::apply_mapping_changes(Texture& t) {
     return true;
 }
 
+// MH Rise's photo targets (1280x720 capture, 960x960 photo, 174x174 thumbnail: single-level 4-byte 2D colour targets):
+// the engine serializes and reloads their guest memory as plain rows rather than swizzled blocks.
+bool photo_rows(const Texture& t) {
+    static const bool off = NVN_FLAG("no_rare_return");
+    const bool odd_size = (t.desc.width == 174 && t.desc.height == 174) || (t.desc.width == 960 && t.desc.height == 960);
+    if (off || t.layout.linear || !((t.desc.flags & kTextureFlagCompressible) || t.owns_level(0) || odd_size) ||
+        std::max(t.desc.levels, 1) != 1 || t.desc.target != kTarget2D || t.desc.samples > 1 || t.bcn || t.astc ||
+        t.layout.bytes_per_block != 4 || t.layout.block_w != 1 || t.layout.block_h != 1 || t.layout.levels.empty())
+        return false;
+    const int w = t.desc.width, h = t.desc.height;
+    return (w == 174 && h == 174) || (w == 960 && h == 960) || (w == 1280 && h == 720);
+}
+
+bool Executor::rows_from_cpu(Texture& t) {
+    if (!t.rows_hash || !photo_rows(t) || t.rows_checked_frame == frame_ || !t.image || !t.storage || t.layout.levels.empty())
+        return true;
+    const LevelLayout& l = t.layout.levels[0];
+    if (const auto* pool = g_memory_pools.get(t.desc.pool);
+        pool && pool->reserved && !pool->covers(size_t(t.desc.offset) + l.offset, l.size))
+        return true;
+    if (!before_guest_access(reinterpret_cast<uintptr_t>(t.storage), t.layout.total_size())) return false;
+    t.rows_checked_frame = frame_;
+    const uint64_t now = range_hash(t.storage + l.offset, l.size) | 1;
+    if (now == t.rows_hash) return true;
+    const uint32_t bpb = t.layout.bytes_per_block;
+    const size_t row = size_t{l.width} * bpb, bytes = row * l.height;
+    Staging::Alloc a = staging_->alloc(bytes, 16);
+    if (!a.data) {
+        t.rows_checked_frame = ~uint64_t{0};
+        return false;
+    }
+    t.rows_hash = now;
+    memcpy(a.data, t.storage + l.offset, std::min<size_t>(bytes, l.size));
+    split_why_ = "la CPU escribió en un render target";
+    end_render_pass();
+    targets_changed_ = true;
+    flush_clears(&t);
+    ++texture_events_;
+    ++t.content_version;
+    barrier();
+    VkBufferImageCopy r{};
+    r.bufferOffset = a.offset;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {l.width, l.height, 1};
+    note_gpu_work();
+    vkCmdCopyBufferToImage(cmd_, a.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    barrier();
+    static int logged = 0;
+    if (log_state_ && logged++ < 16)
+        NVN_LOG("render target %dx%d format 0x%x at %p: the CPU wrote its memory (a photo loaded), up into its image\n",
+                t.desc.width, t.desc.height, t.desc.format, static_cast<void*>(t.storage));
+    return true;
+}
+
 bool Executor::prepare_contents(Texture& t, PriorContents prior, bool inspect_guest) {
     if (!t.storage) return true;
     if (__atomic_load_n(&t.mapping_changed, __ATOMIC_ACQUIRE) && !apply_mapping_changes(t)) return false;
     if (!apply_texel_writes(t)) return false;
+    if (prior == PriorContents::Preserve && t.owns_level(0) && t.rows_hash && !rows_from_cpu(t)) return false;
     if (prior == PriorContents::Replace || t.gpu_levels == size_t{upload_levels(t)} * upload_layers(t)) return true;
     if (!before_guest_access(reinterpret_cast<uintptr_t>(t.storage), t.layout.total_size())) return false;
     if (inspect_guest || cpu_texture_changed(t)) {
@@ -7608,6 +7695,7 @@ bool Executor::prepare_shader_image(const ProgramStage& ps, BoundImage& b) {
             if (m.epoch == sampled_memo_epoch_ && m.key == mkey && m.tex == b.tex && m.smp == b.smp &&
                 (!m.tex || (m.tex->image && m.tex->serial == m.tex_serial &&
                             m.tex->residency.revision == m.tex_revision &&
+                            (!m.tex->rows_hash || m.tex->rows_checked_frame == frame_) &&
                             !m.tex->pending_clears &&
                             !__atomic_load_n(&m.tex->mapping_changed, __ATOMIC_ACQUIRE) &&
                             !__atomic_load_n(&m.tex->pending_texel_writes, __ATOMIC_ACQUIRE)))) {
@@ -15245,15 +15333,18 @@ void Executor::TexelReadback::record(VkCommandBuffer cmd, const Staging::Alloc& 
 }
 
 void Executor::TexelReadback::publish() const {
-    const auto& t = *texture;
+    auto& t = *texture;
     const auto& lv = t.layout.levels[region.level];
     const auto& box = region.box;
     for (uint32_t k = 0; k < region.layers; ++k) {
         auto* dst = t.storage + size_t{region.layer + k} * t.layout.layer_size + lv.offset;
         const auto* src = data + k * layer_bytes;
-        if (t.layout.linear) {
+        if (t.layout.linear || photo_rows(t)) {
+            const size_t stride = t.layout.linear ? t.layout.stride : size_t{lv.width} * t.layout.bytes_per_block;
             for (uint32_t j = 0; j < box.height; ++j)
-                memcpy(dst + size_t{box.y + j} * t.layout.stride + size_t{box.x} * t.layout.bytes_per_block, src + j * row, row);
+                memcpy(dst + size_t{box.y + j} * stride + size_t{box.x} * t.layout.bytes_per_block, src + j * row, row);
+            if (!t.layout.linear && region.level == 0 && k == 0)
+                t.rows_hash = range_hash(t.storage + lv.offset, lv.size) | 1;
         } else {
             swizzle_region(lv, t.layout.bytes_per_block, box, src, row, slice, dst);
         }
@@ -15378,14 +15469,14 @@ void Executor::return_linear_textures() {
     std::vector<Copy> copies;
     begin();
     for (Texture* t : linear_written_) {
+        if (t->pending_clears) flush_clears(t);
         const FormatInfo* f = format_info(t->desc.format);
         if (!t->image || !t->storage || !f || f->block != 1 || f->bytes != t->layout.bytes_per_block || t->bcn || t->astc ||
             !(t->aspect & VK_IMAGE_ASPECT_COLOR_BIT) || t->layout.levels.empty() || t->desc.samples > 1)
             continue;
         const LevelLayout& l = t->layout.levels[0];
         const uint32_t row = l.width * f->bytes;
-        if (t->layout.stride < row || VkDeviceSize{row} * l.height > kStagingChunk) continue;
-        flush_clears(t);
+        if ((t->layout.linear && t->layout.stride < row) || VkDeviceSize{row} * l.height > kStagingChunk) continue;
         if (!t->owns_level(0) || !prepare_contents(*t, PriorContents::Preserve) || !t->owns_level(0)) continue;
         Staging::Alloc a = staging_->alloc(VkDeviceSize{row} * l.height, 16);
         if (!a.data) continue;
@@ -15418,6 +15509,18 @@ void Executor::return_linear_textures() {
         }
         const LevelLayout& l = t.layout.levels[0];
         uint8_t* dst = t.storage + l.offset;
+        if (!t.layout.linear) {
+            nnsdk::watch::before_kernel_write(dst, l.size);
+            if (photo_rows(t))
+                memcpy(dst, c.a.data, std::min<size_t>(size_t{c.row} * l.height, l.size));
+            else
+                nvn::swizzle_region(l, t.layout.bytes_per_block, BlockBox{0, 0, 0, l.width, l.height, 1}, c.a.data, c.row,
+                                    size_t{c.row} * l.height, dst);
+            t.rows_hash = range_hash(dst, l.size) | 1;
+            t.rows_checked_frame = frame_;
+            t.returned++;
+            continue;
+        }
         nnsdk::watch::before_kernel_write(dst, size_t{t.layout.stride} * l.height);
         for (uint32_t y = 0; y < l.height; y++) memcpy(dst + size_t{y} * t.layout.stride, c.a.data + size_t{y} * c.row, c.row);
         if (++t.returned == kReturnLinearMax && log_state_)
@@ -15462,6 +15565,41 @@ std::string Executor::describe_memory(uint64_t address, uint64_t size) {
     return out.empty() ? " nothing of ours (only the CPU's memory)" : out;
 }
 
+bool Executor::read_photo(uint8_t* out, uint32_t width, uint32_t height) {
+    std::lock_guard lock(g_mutex);
+    Texture* best = nullptr;
+    g_textures.for_each([&](Texture& t) {
+        const FormatInfo* f = format_info(t.desc.format);
+        if (t.image && t.owns_level(0) && t.desc.width == static_cast<int>(width) && t.desc.height == static_cast<int>(height) &&
+            f && f->block == 1 && f->bytes == 4 && !t.bcn && !t.astc && (t.aspect & VK_IMAGE_ASPECT_COLOR_BIT) &&
+            t.desc.samples <= 1 && !t.layout.levels.empty() && t.gpu_write_frame + 300 > frame_ &&
+            (!best || t.gpu_write_frame > best->gpu_write_frame))
+            best = &t;
+    });
+    if (!best) return false;
+    const VkDeviceSize row = VkDeviceSize{width} * 4;
+    begin();
+    flush_clears(best);
+    Staging::Alloc a = staging_->alloc(row * height, 16);
+    if (!a.data) {
+        finish();
+        return false;
+    }
+    barrier();
+    VkBufferImageCopy r{};
+    r.bufferOffset = a.offset;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {width, height, 1};
+    note_gpu_work();
+    vkCmdCopyImageToBuffer(cmd_, best->image, VK_IMAGE_LAYOUT_GENERAL, a.buffer, 1, &r);
+    finish(true);
+    memcpy(out, a.data, row * height);
+    NVN_LOG("[album] foto desde la GPU: %ux%u formato 0x%x en %p (frame %llu de %llu)\n", width, height, best->desc.format,
+            static_cast<void*>(best->storage), static_cast<unsigned long long>(best->gpu_write_frame),
+            static_cast<unsigned long long>(frame_));
+    return true;
+}
+
 Executor g_executor;
 
 }  // namespace
@@ -15469,6 +15607,7 @@ Executor g_executor;
 std::string describe_memory(const void* p, size_t size) {
     return g_executor.describe_memory(reinterpret_cast<uint64_t>(p), size);
 }
+bool read_photo(uint8_t* out, uint32_t width, uint32_t height) { return g_executor.read_photo(out, width, height); }
 
 DropStats g_drop_stats;
 void prefetch_compute_pipeline(const ProgramStage& stage) { g_executor.prefetch_compute(stage); }

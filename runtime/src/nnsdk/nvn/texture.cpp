@@ -16,6 +16,13 @@
 #include "nnsdk/nvn/objects.h"
 #include "nnsdk/nvn/texture_region.h"
 
+namespace nvn {
+bool texture_linear(int flags) {
+    static const bool rt_off = NVN_FLAG("no_linear_rt");
+    return (flags & kTextureFlagLinear) || (!rt_off && (flags & kTextureFlagLinearRenderTarget));
+}
+}  // namespace nvn
+
 using nvn::SamplerDesc;
 using nvn::TextureDesc;
 using nvn::TextureViewDesc;
@@ -45,16 +52,16 @@ nvn::TextureLayout layout_of(const TextureDesc& d) {
     // log2 de GOBs. Las texturas sparse de MH Rise traen 03 04 (8 GOBs de alto, pitch a 16: tiles de 64 KB) y el juego
     // escribe sus mips ya swizzleados así, en los offsets que le da GetViewOffset: hay que usar los mismos.
     // <datos>/no_packed_layout (al arrancar: las texturas se crean al cargar): el bloque calculado, como antes.
-    const bool packaged = d.has_packaged_layout && !(d.flags & nvn::kTextureFlagLinear) && !is_3d &&
+    const bool packaged = d.has_packaged_layout && !nvn::texture_linear(d.flags) && !is_3d &&
                           d.packaged_layout[0] <= 5 && d.packaged_layout[1] <= 5 && !NVN_FLAG("no_packed_layout");
     return nvn::compute_layout(d.width * (samples > 1 ? 2 : 1), height * (samples > 2 ? 2 : 1), depth, layers,
-                               d.levels, bpb * (samples > 4 ? 2 : 1), block_w, block_h, d.flags & nvn::kTextureFlagLinear,
+                               d.levels, bpb * (samples > 4 ? 2 : 1), block_w, block_h, nvn::texture_linear(d.flags),
                                d.stride, is_3d, packaged ? d.packaged_layout[0] : -1, packaged ? d.packaged_layout[1] : 0);
 }
 
 int storage_class_of(const TextureDesc& d, bool raw = false) {
     using namespace nvn;
-    if (d.flags & kTextureFlagLinear) return kStorageClassPitch;
+    if (texture_linear(d.flags)) return kStorageClassPitch;
     if (raw || !(d.flags & kTextureFlagCompressible) || d.samples > 1 || d.target == kTargetBuffer) return kStorageClassBlockLinear;
     const auto* fmt = format_info(d.format);
     return fmt && fmt->block == 1 && fmt->bytes ? kStorageClassNativeImage : kStorageClassBlockLinear;

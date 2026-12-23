@@ -93,6 +93,10 @@ struct TextureDesc {
 static_assert(sizeof(TextureDesc) <= 96);
 
 constexpr int kTextureFlagDisplay = 0x1, kTextureFlagImage = 0x4, kTextureFlagCompressible = 0x8, kTextureFlagLinear = 0x10;
+// LINEAR_RENDER_TARGET: pitch-linear render target (rows at builder stride or width aligned to 128 bytes).
+// MH Rise's album decodes saved photo JPEGs into 174x174 / 960x960 targets with this flag. <data>/no_linear_rt disables it.
+constexpr int kTextureFlagLinearRenderTarget = 0x40;
+bool texture_linear(int flags);
 constexpr int kTarget1D = 0, kTarget2D = 1, kTarget3D = 2, kTarget1DArray = 3, kTarget2DArray = 4,
               kTarget2DMultisample = 5, kTarget2DMultisampleArray = 6, kTargetRectangle = 7, kTargetCube = 8,
               kTargetCubeArray = 9, kTargetBuffer = 10;
@@ -169,6 +173,7 @@ struct Texture {
     uint64_t gpu_write_frame = 0;  // last executor frame the GPU wrote it (any way)
     uint64_t content_version = 1;  // image writes invalidate a sampled attachment snapshot
     uint32_t returned = 0;         // times its level 0 went back to its memory (linear: the CPU reads it, executor.cpp)
+    uint64_t rows_hash = 0, rows_checked_frame = 0;  // returned photo target digest and last frame checked for CPU photo loads
     bool rt_recurring = false;
     bool storage_image = false;  // la imagen se creó con STORAGE: se puede enlazar como imagen (ejecutor)
     bool uploaded = false;

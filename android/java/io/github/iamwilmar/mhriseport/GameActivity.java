@@ -218,6 +218,9 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         super.onCreate(state);
         // Expand into the cutout (Settings → Display): the game's window over the strip beside the camera too
         File cutoutFolder = SettingsMenu.gameFolder(this);
+        if (cutoutFolder != null) {
+            SettingsMenu.syncAlbumNomedia(this, cutoutFolder, new Ini(cutoutFolder));
+        }
         if (cutoutFolder != null && luaBuild(this)) {
             Ini ini = new Ini(cutoutFolder);
             if (ini.on("hud_parts_editing")) new HudLayout(ini, cutoutFolder).setEditing(false);

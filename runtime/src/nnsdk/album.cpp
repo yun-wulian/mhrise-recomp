@@ -11,13 +11,17 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
+#include "nnsdk/album_nomedia.h"
+#include "nnsdk/nvn/flags.h"
 #include "nnsdk/types.h"
 
 namespace nvn {
 std::string describe_memory(const void* p, size_t size);
+bool read_photo(uint8_t* out, uint32_t width, uint32_t height);
 }
 
 namespace nn::account {
@@ -40,6 +44,7 @@ std::string capture_dir() {
     const char* data = getenv("NIER_DATA");
     std::string dir = std::string(data ? data : "/sdcard/NieR") + "/capturas";
     mkdir(dir.c_str(), 0775);
+    sync_capture_nomedia(dir, !NVN_FLAG("no_album_nomedia"));
     return dir;
 }
 
@@ -96,6 +101,15 @@ Result save(const void* image, size_t size, ImageSize image_size) {
     for (size_t k = 0; k < size_t(kWidth) * kHeight * 4; k += 4) lit += (px[k] | px[k + 1] | px[k + 2]) != 0;
     printf("[album] photo %p (%zu bytes): %.1f%% of its pixels not black;%s\n", image, size,
            100.0 * double(lit) / (double(kWidth) * kHeight), nvn::describe_memory(image, size).c_str());
+    // The game passes its photo render target's guest memory (plain rows; see executor.cpp photo_rows). Prefer the
+    // latest 1280x720 GPU target for the saved PNG, and backfill the guest buffer if the readback hadn't landed yet.
+    std::vector<uint8_t> from_gpu(size_t(kWidth) * kHeight * 4);
+    if (nvn::read_photo(from_gpu.data(), kWidth, kHeight)) {
+        if (lit * 100 < size_t(kWidth) * kHeight) memcpy(const_cast<void*>(image), from_gpu.data(), from_gpu.size());
+        image = from_gpu.data();
+    } else {
+        printf("[album] no render target of the photo's size from the GPU: saved as the game gave it\n");
+    }
     const time_t now = time(nullptr);
     tm local{};
     localtime_r(&now, &local);

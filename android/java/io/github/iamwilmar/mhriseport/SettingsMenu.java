@@ -236,6 +236,7 @@ final class SettingsMenu {
                     }
                     resetArmed = false;
                     ini.reset(SWITCHES);
+                    syncAlbumNomedia(activity, folder, ini);
                     build();
                 });
         if (folder != null && GameActivity.luaBuild(activity)) buildHudLayout();
@@ -1897,6 +1898,16 @@ final class SettingsMenu {
                     dialog.dismiss();
                     activity.pickSave(i == 1, 1);
                 }));
+
+        header(tr("Photo album", "相册与截图"));
+        toggle(tr("Hide photos from system gallery (.nomedia)", "不在系统相册中显示游戏拍照（.nomedia）"),
+                tr("Keeps a .nomedia marker in capturas/ so in-game camera shots don't clutter Android's system gallery. On by default.",
+                        "在 capturas/ 截图目录保留 .nomedia 标记，避免游戏内拍照污染系统相册。默认开启。"),
+                () -> has("no_album_nomedia") ? 0 : 1,
+                v -> {
+                    put("no_album_nomedia", v == 0);
+                    syncAlbumNomedia(activity, folder, ini);
+                });
     }
 
     private boolean questsOpen;
@@ -2330,6 +2341,33 @@ final class SettingsMenu {
         }
     }
 
+    static void syncAlbumNomedia(android.content.Context context, File folder, Ini ini) {
+        if (folder == null) return;
+        File captures = new File(folder, "capturas");
+        File marker = new File(captures, ".nomedia");
+        boolean hide = ini == null || !ini.on("no_album_nomedia");
+        if (hide) {
+            if (!captures.isDirectory() && !captures.mkdirs()) return;
+            try {
+                boolean created = marker.createNewFile();
+                if (created && context != null) {
+                    android.media.MediaScannerConnection.scanFile(context, new String[] {marker.getAbsolutePath()}, null, null);
+                }
+            } catch (IOException ignored) {
+            }
+        } else {
+            boolean deleted = marker.delete();
+            if (deleted && context != null && captures.isDirectory()) {
+                File[] pngs = captures.listFiles((d, n) -> n.toLowerCase(java.util.Locale.ROOT).endsWith(".png"));
+                if (pngs != null && pngs.length > 0) {
+                    String[] paths = new String[pngs.length];
+                    for (int i = 0; i < pngs.length; i++) paths[i] = pngs[i].getAbsolutePath();
+                    android.media.MediaScannerConnection.scanFile(context, paths, null, null);
+                }
+            }
+        }
+    }
+
     // ---- bug report -------------------------------------------------------------------------------------------------
 
     private static String reportStatus;
@@ -2390,6 +2428,7 @@ final class SettingsMenu {
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
         "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
         "hud_layout", "hud_parts_editing", "cpu_profile", "no_quest_loader_ui", "no_compute_skip", "present_grid",
+        "no_album_nomedia",
     };
 
     private boolean has(String name) {
