@@ -1156,6 +1156,7 @@ public:
     using FlushedRanges = std::map<uint64_t, uint64_t>;  // start -> exclusive end
     bool run(const std::vector<const CommandList*>& lists, const FlushedRanges& flushed);
     void flush_mapped(uint64_t address, uint64_t size);
+    void storage_changed(uint64_t address, uint64_t size, bool remap);
     uint64_t mapped_publications_ = 0, published_overlaps_ = 0;
     uint64_t last_submit() const { return submitted_.load(std::memory_order_acquire); }
     // true si el envío ya terminó (o termina antes del plazo). Sin g_mutex: no espera a la reproducción en curso.
@@ -12443,6 +12444,43 @@ uint32_t Executor::prepare_dispatch_overlays() {
     return snapshot_reads;
 }
 
+// Guest addresses survive pool reuse and virtual remaps. A new mapping can
+// contain exactly the same CPU bytes while the old GPU copy has newer data.
+void Executor::storage_changed(uint64_t address, uint64_t size, bool remap) {
+    if (!address || !size) return;
+    const uint64_t end = address + size;
+    auto it = first_overlay_touching(address);
+    if (it != overlays_.end() && it->first < end) {
+        if (remap) {
+            // Retain GPU results on the untouched pages of a straddling overlay.
+            flush_mapped(address, size);
+        } else {
+            while (it != overlays_.end() && it->first < end) it = erase_overlay(it, false);
+        }
+    }
+    // Preloading a mirror after its pool disappears would read freed guest
+    // memory. Its Vulkan buffer must still live until its last submit retires.
+    for (auto m = mirrors_.begin(); m != mirrors_.end() && m->first < end;) {
+        if (m->first + m->second.size <= address) {
+            ++m;
+            continue;
+        }
+        if (remap) {
+            // Watched mirrors already compare physical page identities. Keep
+            // their tickets so a partial remap uploads only the changed pages.
+            if (!m->second.watched) m->second.pages.clear();
+            m->second.checked = 0;
+            ++m;
+        } else {
+            mirror_bytes_ -= m->second.size * (m->second.direct ? Mirror::kVersions : 1);
+            retired_mirrors_.push_back(std::move(m->second));
+            m = mirrors_.erase(m);
+        }
+    }
+    auto& cache = mixed_indices_cache_;
+    if (cache.valid && cache.address < end && cache.address + cache.size > address) cache.reset();
+}
+
 // A flush publishes even an identical CPU value. A content hash alone cannot tell
 // a re-upload from an untouched GPU-owned range.
 void Executor::flush_mapped(uint64_t address, uint64_t size) {
@@ -12841,7 +12879,6 @@ void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t 
     o.revision = ++overlay_revision_;
     o.device_update = submitted_.load(std::memory_order_relaxed) + 1;
     const uint64_t start = it->first;
-    if (o.indirect) o.indirect->acknowledge(reinterpret_cast<const uint8_t*>(start), address - start, size);
     split_why_ = "parche de overlay (escritura de la CPU)";
     if (hunt_.start_ns) {
         ++hunt_.overlay_patches;
@@ -12859,6 +12896,7 @@ void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t 
             return;
         }
         memcpy(a.data, reinterpret_cast<const void*>(address + done), len);
+        if (o.indirect) o.indirect->acknowledge(a.data, address - start + done, len);
         VkBufferCopy region{a.offset, o.offset + (address - start) + done, len};
         note_gpu_work();
         vkCmdCopyBuffer(cmd_, a.buffer, o.buffer, 1, &region);
@@ -16003,6 +16041,12 @@ void flush_mapped_buffer(const uint8_t* storage, size_t capacity, int64_t offset
     g_submit_queue.publish_range(address, address + bytes);
 }
 void before_buffer_mapping_change() { g_submit_queue.before_mapping_change(); }
+void retire_buffer_storage(const uint8_t* storage, size_t bytes) {
+    g_executor.storage_changed(reinterpret_cast<uintptr_t>(storage), bytes, false);
+}
+void remap_buffer_storage(const uint8_t* storage, size_t bytes) {
+    g_executor.storage_changed(reinterpret_cast<uintptr_t>(storage), bytes, true);
+}
 bool before_guest_texture_access(const void* data, size_t size) {
     return g_executor.guest_access_from_api(reinterpret_cast<uintptr_t>(data), size);
 }

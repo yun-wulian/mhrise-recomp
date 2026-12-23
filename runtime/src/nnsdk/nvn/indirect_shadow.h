@@ -62,12 +62,13 @@ public:
 
     // An explicit guest write has already been sent to the GPU, including
     // partial updates which cross a block boundary.
-    void acknowledge(const uint8_t* guest, size_t offset, size_t length) {
+    void acknowledge(const uint8_t* patch, size_t offset, size_t length) {
         while (length && offset < size_) {
             const size_t at = offset % block_size;
             const auto n = std::min({length, block_size - at, size_ - offset});
             if (auto& block = blocks_[offset / block_size])
-                std::memcpy(block->bytes + at, guest + offset, n);
+                std::memcpy(block->bytes + at, patch, n);
+            patch += n;
             offset += n;
             length -= n;
         }

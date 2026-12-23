@@ -30,8 +30,13 @@ int main() {
     assert(changes().empty());
     // A command patch acknowledges only its own words.
     guest[arg] = guest[arg + 4] = 3;
-    shadow.acknowledge(guest.data(), arg, 4);
+    shadow.acknowledge(guest.data() + arg, arg, 4);
     assert((changes() == std::vector<Range>{{arg + 4, 4}}));
+    // A CPU edit after staging must remain pending for the next submit.
+    const uint32_t staged = 3;
+    guest[arg] = 7;
+    shadow.acknowledge(reinterpret_cast<const uint8_t*>(&staged), arg, sizeof(staged));
+    assert((changes() == std::vector<Range>{{arg, 4}}));
     guest[arg] = 4;
     shadow.changes(guest.data(), [&](size_t at, size_t n, const uint8_t* words) {
         guest[arg] = 5;
@@ -40,7 +45,7 @@ int main() {
     assert((changes() == std::vector<Range>{{arg, 4}}));
     shadow.observe(guest.data(), 2040, 84, 32, 20);
     guest[2040] = guest[2052] = guest[2064] = guest[2080] = guest[2123] = 1;
-    shadow.acknowledge(guest.data(), 2040, 16);
+    shadow.acknowledge(guest.data() + 2040, 2040, 16);
     assert((changes() == std::vector<Range>{{2080, 4}, {2120, 4}}));
     shadow.observe(guest.data(), 4096, 256);
     guest[4096] = guest[4351] = 1;

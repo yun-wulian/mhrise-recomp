@@ -246,7 +246,10 @@ void nvnMemoryPoolFinalize(void* pool) {
         nvn::wait_idle();
         if (!nvn::publish_virtual_pool(pool)) return;
     }
+    // Prevent the submit thread from reading the old backing during teardown.
+    std::lock_guard executor(nvn::executor_mutex());
     if (std::unique_ptr<nvn::MemoryPool> p = nvn::g_memory_pools.take(pool)) {
+        nvn::retire_buffer_storage(p->storage, p->size);
         if (p->uma_buffer) {
             nnsdk::restore_uma_pages(p->storage, p->size);
             nvn::retire_uma_pool(p->uma_buffer, p->uma_memory, p->size);
@@ -340,6 +343,11 @@ nvn::Boolean nvnMemoryPoolMapVirtual(void* pool, int count, const MappingRequest
                 t.note_mapping_change(std::max(first, start) - start, std::min(last, end) - start);
             }
         });
+        // Partial buffer patches can start a command buffer and process readbacks.
+        // Keep the executor lock but release the mapping lock before doing so.
+        mapping.unlock();
+        for (auto [first, last] : changed)
+            nvn::remap_buffer_storage(v->storage + first, last - first);
     }
     return ok ? 1 : 0;
 }

@@ -15,6 +15,14 @@ using namespace nvn;
 extern "C" {
 int nvnMemoryPoolInitialize(void*, const void*);
 void nvnMemoryPoolFinalize(void*);
+uint64_t nvnMemoryPoolGetBufferAddress(const void*);
+struct TestMapping {
+    const void* physical_pool;
+    int64_t physical_offset, virtual_offset;
+    uint64_t size;
+    int32_t storage_class, pad;
+};
+int nvnMemoryPoolMapVirtual(void*, int, const TestMapping*);
 void nvnMemoryPoolFlushMappedRange(const void*, int64_t, size_t);
 int nvnBufferInitialize(void*, const void*);
 void nvnBufferFinalize(void*);
@@ -181,18 +189,22 @@ bool indirect_shadow(Program& paint, const cmd::SetRenderTargets& target, void* 
     if (!add_compute(producer, "indirect_shadow.comp.spv", {output})) return false;
     constexpr size_t bytes = 10u << 20, arg = 0x5035ac, count = 0x504cf4;
     alignas(16384) static uint32_t guest[bytes / 4]{};
-    const uintptr_t base = uintptr_t(guest);
-    if (getenv("INDIRECT_HEAP")) {
+    const bool remap = getenv("INDIRECT_REMAP") != nullptr;
+    uintptr_t base = uintptr_t(guest);
+    if (!remap && getenv("INDIRECT_HEAP")) {
         nnsdk::watch::init_heap(base, bytes);
         if (!nnsdk::watch::watchable(base, bytes)) return false;
     }
     int pool;
     struct { void* device; void* storage; size_t size; int flags; } builder{nullptr, guest, bytes, 0};
+    if (remap) builder.flags = kPoolFlagVirtual;
     if (!nvnMemoryPoolInitialize(&pool, &builder)) return false;
+    if (remap) base = nvnMemoryPoolGetBufferAddress(&pool);
     const bool indexed = getenv("INDIRECT_INDEXED") != nullptr;
     int index_pool;
     alignas(256) static uint32_t indices[64]{0, 1, 2};
     auto ib = builder;
+    ib.flags = 0;
     ib.storage = indices;
     ib.size = sizeof indices;
     if (indexed && !nvnMemoryPoolInitialize(&index_pool, &ib)) return false;
@@ -265,6 +277,29 @@ bool indirect_shadow(Program& paint, const cmd::SetRenderTargets& target, void* 
         for (auto& pixel : pixels) errors += pixel != (lit ? color : Words{});
     };
     check(true);
+    if (remap || getenv("INDIRECT_REUSE")) {
+        // Only the old GPU copy has nonzero arguments and a draw count.
+        if (remap) {
+            // Remapping a neighbouring page of the same overlay must not
+            // discard the draw arguments outside the replacement.
+            const TestMapping other{nullptr, 0, 0x600000, 65536, 0, 0};
+            if (!nvnMemoryPoolMapVirtual(&pool, 1, &other)) return false;
+            check(true);
+            const TestMapping zero{nullptr, 0, 0x500000, 65536, 0, 0};
+            if (!nvnMemoryPoolMapVirtual(&pool, 1, &zero)) return false;
+        } else {
+            nvnMemoryPoolFinalize(&pool);
+            if (!nvnMemoryPoolInitialize(&pool, &builder)) return false;
+        }
+        check(false);
+        execute({&init});
+        wait_idle();
+        check(true);
+        if (indexed) nvnMemoryPoolFinalize(&index_pool);
+        nvnMemoryPoolFinalize(&pool);
+        printf("indirect pool %s: %u/%u incorrect pixels\n", remap ? "remap" : "reuse", errors, remap ? 512u : 384u);
+        return errors == 0;
+    }
     guest[arg / 4] = 1;  // one vertex cannot draw a triangle
     check(false);
     guest[arg / 4] = 3;

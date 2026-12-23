@@ -378,6 +378,9 @@ bool publish_virtual_pool(void* pool, Texture* only = nullptr);
 bool publish_virtual_buffers(void* pool);
 void flush_mapped_buffer(const uint8_t* storage, size_t capacity, int64_t offset, size_t bytes);
 void before_buffer_mapping_change();
+// Called under executor_mutex after the old backing has been published.
+void retire_buffer_storage(const uint8_t* storage, size_t bytes);
+void remap_buffer_storage(const uint8_t* storage, size_t bytes);
 void queue_cpu_fence(void* sync);
 bool before_guest_texture_access(const void* data, size_t size);
 // Perfil de cargas: lo que un hilo del juego esperó a executor_mutex() (el ejecutor lo tiene durante todo un envío).
